@@ -78,8 +78,11 @@ jobs:
           flutter test
 
       - name: Run Kotlin Android JVM security unit tests
-        working-directory: mobile-tv-client/android
-        run: ./gradlew :app:testDebugUnitTest
+        working-directory: mobile-tv-client
+        run: |
+          flutter build apk --config-only
+          cd android
+          ./gradlew :app:testDebugUnitTest
 
   build-android:
     name: Build Android Phone & TV APKs
