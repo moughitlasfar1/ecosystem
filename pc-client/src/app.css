@@ -1,34 +1,30 @@
 :root {
-  color-scheme: dark;
-  /* Pixel Material 3 Expressive Dark Tonal Palette */
-  --md-surface: #10131a;
-  --md-surface-low: #161a23;
-  --md-surface-container: #1c222e;
-  --md-surface-high: #252d3d;
-  --md-surface-highest: #30394d;
-  --md-on-surface: #e3e7f2;
-  --md-on-surface-variant: #9aa5bc;
-  --md-outline-variant: rgba(168, 199, 250, 0.14);
+  color-scheme: light;
+  /* Material 3 Expressive — Periwinkle Indigo, Warm Coral & Deep Teal */
+  --m3-canvas: #e9e8ff;
+  --m3-ink: #1b1b24;
+  --m3-ink-muted: #4a4870;
+  --m3-outline: #6e6c85;
+  --m3-surface: #ffffff;
+  --m3-surface-soft: #f5f4ff;
 
-  --md-primary: #a8c7fa;
-  --md-on-primary: #062e6f;
-  --md-primary-container: #1f3b6e;
-  --md-on-primary-container: #d3e3fd;
+  --m3-primary: #3f43b0;
+  --m3-primary-container: #d6d6fa;
+  --m3-on-primary-container: #0a0c6b;
+  --m3-primary-soft: #e0e0ff;
 
-  --md-secondary-container: #2a3346;
-  --md-on-secondary-container: #d8e2f8;
+  --m3-coral: #a63b1f;
+  --m3-coral-container: #ffdbd0;
+  --m3-on-coral-container: #3a0b00;
+  --m3-coral-muted: #6b2a14;
 
-  --md-tertiary: #6dd58c;
-  --md-tertiary-container: #143624;
-  --md-on-tertiary-container: #c4eed0;
+  --m3-teal: #00696b;
+  --m3-teal-container: #bdf0f1;
+  --m3-on-teal-container: #002021;
+  --m3-teal-muted: #00383a;
 
-  --md-error: #f2b8b5;
-  --md-error-container: #5c1a17;
-
-  --radius-xl: 28px;
-  --radius-lg: 20px;
-  --radius-md: 14px;
-  --radius-pill: 999px;
+  --m3-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --m3-ease: cubic-bezier(0.2, 0, 0, 1);
 }
 
 * {
@@ -39,9 +35,9 @@ html,
 body {
   margin: 0;
   padding: 0;
-  background: var(--md-surface);
-  color: var(--md-on-surface);
-  font-family: 'Google Sans', 'Roboto', 'Inter', system-ui, -apple-system, sans-serif;
+  background: var(--m3-canvas);
+  color: var(--m3-ink);
+  font-family: 'Figtree', 'Plus Jakarta Sans', 'Google Sans', 'Inter', system-ui, -apple-system, sans-serif;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -49,4 +45,12 @@ button,
 input,
 select {
   font-family: inherit;
+}
+
+button {
+  transition: transform 180ms var(--m3-spring), background-color 180ms var(--m3-ease), box-shadow 180ms var(--m3-ease);
+}
+
+button:active:not(:disabled) {
+  transform: scale(0.96);
 }

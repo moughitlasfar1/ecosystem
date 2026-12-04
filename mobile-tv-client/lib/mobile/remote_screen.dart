@@ -28,15 +28,12 @@ class _AppShortcut {
   factory _AppShortcut.fromJson(Map<String, dynamic> json) => _AppShortcut(
         name: json['name'] as String,
         packageName: json['packageName'] as String,
-        bgValue: (json['bgValue'] as num?)?.toInt() ?? 0xFF1F3B6E,
-        fgValue: (json['fgValue'] as num?)?.toInt() ?? 0xFFD3E3FD,
+        bgValue: (json['bgValue'] as num?)?.toInt() ?? 0xFFFFDBD0,
+        fgValue: (json['fgValue'] as num?)?.toInt() ?? 0xFF3A0B00,
       );
 }
 
-/// Pixel Material 3 Expressive Smart TV Remote following Tesler's Law:
-/// - Clean hero ergonomics: sculpted circular D-Pad, plump VOL/CH pill rockers,
-///   prominent Back / Home / Voice / Mute / Play-Pause, and tonal favorite TV app pills
-/// - Progressive disclosure: Numpad (123) and extended media transport expand on 1 tap
+/// Material 3 Expressive Smart TV Remote harmonized with the Warm Terracotta Phone UI.
 class RemoteScreen extends StatefulWidget {
   final String deviceId;
   final EcosystemWsClient wsClient;
@@ -53,73 +50,73 @@ class RemoteScreen extends StatefulWidget {
 
 class _RemoteScreenState extends State<RemoteScreen> {
   static const _storage = FlutterSecureStorage();
-  static const _shortcutsKey = 'ecosystem_tv_app_shortcuts_v2';
+  static const _shortcutsKey = 'ecosystem_tv_app_shortcuts_v3';
 
   static const List<_AppShortcut> _defaultShortcuts = [
     _AppShortcut(
       name: 'YouTube',
       packageName: 'com.google.android.youtube.tv',
-      bgValue: 0xFF4A1B1B,
-      fgValue: 0xFFFFB4AB,
+      bgValue: 0xFFFFDBD0,
+      fgValue: 0xFFA63B1F,
     ),
     _AppShortcut(
       name: 'Netflix',
       packageName: 'com.netflix.ninja',
-      bgValue: 0xFF4E1920,
-      fgValue: 0xFFFFB3B8,
+      bgValue: 0xFF3A0B00,
+      fgValue: 0xFFFFDBD0,
     ),
     _AppShortcut(
       name: 'Prime',
       packageName: 'com.amazon.amazonvideo.livingroom',
-      bgValue: 0xFF11354D,
-      fgValue: 0xFF9CD3FF,
+      bgValue: 0xFFBDF0F1,
+      fgValue: 0xFF004F51,
     ),
     _AppShortcut(
       name: 'Shahid',
       packageName: 'net.mbc.shahidTV',
-      bgValue: 0xFF123829,
-      fgValue: 0xFF8CE6B8,
+      bgValue: 0xFFD9F2E4,
+      fgValue: 0xFF0F4C2E,
     ),
     _AppShortcut(
       name: 'Stremio',
       packageName: 'com.stremio.one',
-      bgValue: 0xFF2E1F4D,
-      fgValue: 0xFFD6BCFF,
+      bgValue: 0xFFE9E8FF,
+      fgValue: 0xFF3F43B0,
     ),
     _AppShortcut(
       name: 'Spotify',
       packageName: 'com.spotify.tv.android',
-      bgValue: 0xFF153821,
-      fgValue: 0xFF96EEAD,
+      bgValue: 0xFFD7F5DD,
+      fgValue: 0xFF105426,
     ),
     _AppShortcut(
       name: 'SmartFlix',
       packageName: 'com.iptvsmartflixplayer',
-      bgValue: 0xFF422D12,
-      fgValue: 0xFFFFD08A,
+      bgValue: 0xFFFFE7C2,
+      fgValue: 0xFF6B3E00,
     ),
     _AppShortcut(
       name: 'YTV Pro',
       packageName: 'com.ytv.pronew',
-      bgValue: 0xFF1A2F52,
-      fgValue: 0xFFADC8FF,
+      bgValue: 0xFFE3ECFF,
+      fgValue: 0xFF1C438A,
     ),
     _AppShortcut(
       name: 'Play Store',
       packageName: 'com.android.vending',
-      bgValue: 0xFF123836,
-      fgValue: 0xFF8BE8E0,
+      bgValue: 0xFFBDF0F1,
+      fgValue: 0xFF00696B,
     ),
     _AppShortcut(
       name: 'Settings',
       packageName: 'com.android.tv.settings',
-      bgValue: 0xFF272F3D,
-      fgValue: 0xFFCFD7E6,
+      bgValue: 0xFFFFFFFF,
+      fgValue: 0xFF3A0B00,
     ),
   ];
 
   List<_AppShortcut> _shortcuts = List.of(_defaultShortcuts);
-  bool _showNumpad = false; // Tesler's Law: clean by default, 1 tap to expand
+  bool _showNumpad = false;
 
   @override
   void initState() {
@@ -209,8 +206,8 @@ class _RemoteScreenState extends State<RemoteScreen> {
       _shortcuts.add(_AppShortcut(
         name: name,
         packageName: pkg,
-        bgValue: 0xFF1F3B6E,
-        fgValue: 0xFFD3E3FD,
+        bgValue: 0xFFFFDBD0,
+        fgValue: 0xFF3A0B00,
       ));
     });
     await _saveShortcuts();
@@ -242,14 +239,12 @@ class _RemoteScreenState extends State<RemoteScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-
     return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
+      padding: const EdgeInsets.only(bottom: 8),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // Tonal Favorite Apps Strip
+          // Tonal Expressive Favorite Apps Strip
           SizedBox(
             height: 44,
             child: ListView.separated(
@@ -259,8 +254,13 @@ class _RemoteScreenState extends State<RemoteScreen> {
               itemBuilder: (_, i) {
                 if (i == _shortcuts.length) {
                   return ActionChip(
-                    avatar: const Icon(Icons.add_rounded, size: 18),
-                    label: const Text('Add'),
+                    avatar: const Icon(Icons.add_rounded, size: 18, color: Color(0xFFA63B1F)),
+                    label: const Text(
+                      'Add',
+                      style: TextStyle(fontWeight: FontWeight.w800, color: Color(0xFF3A0B00)),
+                    ),
+                    backgroundColor: Colors.white,
+                    side: BorderSide.none,
                     shape: const StadiumBorder(),
                     onPressed: _addCustomShortcut,
                   );
@@ -272,7 +272,13 @@ class _RemoteScreenState extends State<RemoteScreen> {
                     style: FilledButton.styleFrom(
                       backgroundColor: Color(app.bgValue),
                       foregroundColor: Color(app.fgValue),
-                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      elevation: 0,
+                      padding: const EdgeInsets.symmetric(horizontal: 18),
+                      shape: const StadiumBorder(),
+                      textStyle: const TextStyle(
+                        fontWeight: FontWeight.w800,
+                        fontSize: 14,
+                      ),
                     ),
                     onPressed: () => _launchApp(app),
                     child: Text(app.name),
@@ -282,68 +288,66 @@ class _RemoteScreenState extends State<RemoteScreen> {
             ),
           ),
 
-          const SizedBox(height: 18),
+          const SizedBox(height: 16),
 
-          // Expressive Top Pills: Power, Voice, Mute, Menu, Source
+          // Expressive Top Pills: Power, Voice, Mute, Menu, Input
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               _circlePill(
                 icon: Icons.power_settings_new_rounded,
                 label: 'Power',
-                bg: const Color(0xFF4A1B1B),
-                fg: const Color(0xFFFFB4AB),
+                bg: const Color(0xFFA63B1F),
+                fg: Colors.white,
                 onTap: () => _sendKey('Power'),
               ),
               _circlePill(
                 icon: Icons.mic_rounded,
                 label: 'Voice',
-                bg: cs.primaryContainer,
-                fg: cs.onPrimaryContainer,
+                bg: const Color(0xFFFFDBD0),
+                fg: const Color(0xFF3A0B00),
                 onTap: () => _sendKey('Voice'),
               ),
               _circlePill(
                 icon: Icons.volume_off_rounded,
                 label: 'Mute',
-                bg: cs.surfaceContainerHigh,
-                fg: cs.onSurface,
+                bg: Colors.white,
+                fg: const Color(0xFF3A0B00),
                 onTap: () => _sendKey('VolumeMute'),
               ),
               _circlePill(
                 icon: Icons.menu_rounded,
                 label: 'Menu',
-                bg: cs.surfaceContainerHigh,
-                fg: cs.onSurface,
+                bg: Colors.white,
+                fg: const Color(0xFF3A0B00),
                 onTap: () => _sendKey('Menu'),
               ),
               _circlePill(
                 icon: Icons.input_rounded,
                 label: 'Input',
-                bg: cs.surfaceContainerHigh,
-                fg: cs.onSurface,
+                bg: Colors.white,
+                fg: const Color(0xFF3A0B00),
                 onTap: () => _sendKey('TvInput'),
               ),
             ],
           ),
 
-          const SizedBox(height: 22),
+          const SizedBox(height: 18),
 
-          // Sculpted Main Deck: VOL Rocker | Circular D-Pad | CH Rocker
+          // Sculpted Main Deck: VOL Rocker | Expressive Circular D-Pad | CH Rocker
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               _rocker(
-                cs: cs,
                 label: 'VOL',
                 topIcon: Icons.add_rounded,
                 bottomIcon: Icons.remove_rounded,
                 onTop: () => _sendKey('VolumeUp'),
                 onBottom: () => _sendKey('VolumeDown'),
               ),
-              _buildExpressiveDpad(cs),
+              _buildExpressiveDpad(),
               _rocker(
-                cs: cs,
                 label: 'CH',
                 topIcon: Icons.keyboard_arrow_up_rounded,
                 bottomIcon: Icons.keyboard_arrow_down_rounded,
@@ -353,38 +357,67 @@ class _RemoteScreenState extends State<RemoteScreen> {
             ],
           ),
 
-          const SizedBox(height: 22),
+          const SizedBox(height: 18),
 
-          // Core Navigation + Media Pills
+          // Asymmetric Expressive Navigation Pills
           Row(
             children: [
               Expanded(
-                child: FilledButton.tonalIcon(
+                child: FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: Colors.white,
+                    foregroundColor: const Color(0xFF3A0B00),
+                    padding: const EdgeInsets.symmetric(vertical: 15),
+                    shape: const RoundedRectangleBorder(
+                      borderRadius: BorderRadius.horizontal(
+                        left: Radius.circular(28),
+                        right: Radius.circular(12),
+                      ),
+                    ),
+                  ),
                   onPressed: () => _sendKey('Back'),
                   icon: const Icon(Icons.arrow_back_rounded, size: 20),
                   label: const Text('Back'),
                 ),
               ),
-              const SizedBox(width: 8),
+              const SizedBox(width: 4),
               Expanded(
-                child: FilledButton.tonalIcon(
+                child: FilledButton.icon(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFFFFDBD0),
+                    foregroundColor: const Color(0xFF3A0B00),
+                    padding: const EdgeInsets.symmetric(vertical: 15),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                  ),
                   onPressed: () => _sendKey('Home'),
                   icon: const Icon(Icons.home_rounded, size: 20),
                   label: const Text('Home'),
                 ),
               ),
-              const SizedBox(width: 8),
+              const SizedBox(width: 4),
               Expanded(
                 child: FilledButton(
                   style: FilledButton.styleFrom(
                     backgroundColor: _showNumpad
-                        ? cs.primary
-                        : cs.secondaryContainer,
+                        ? const Color(0xFFA63B1F)
+                        : Colors.white,
                     foregroundColor: _showNumpad
-                        ? cs.onPrimary
-                        : cs.onSecondaryContainer,
+                        ? Colors.white
+                        : const Color(0xFF3A0B00),
+                    padding: const EdgeInsets.symmetric(vertical: 15),
+                    shape: const RoundedRectangleBorder(
+                      borderRadius: BorderRadius.horizontal(
+                        left: Radius.circular(12),
+                        right: Radius.circular(28),
+                      ),
+                    ),
                   ),
-                  onPressed: () => setState(() => _showNumpad = !_showNumpad),
+                  onPressed: () {
+                    HapticFeedback.selectionClick();
+                    setState(() => _showNumpad = !_showNumpad);
+                  },
                   child: const Text('123'),
                 ),
               ),
@@ -393,37 +426,43 @@ class _RemoteScreenState extends State<RemoteScreen> {
 
           const SizedBox(height: 12),
 
-          // Sculpted Media Bar
+          // Sculpted Media Transport Bar
           Container(
             padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 10),
             decoration: BoxDecoration(
-              color: cs.surfaceContainer,
-              borderRadius: BorderRadius.circular(28),
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(32),
             ),
             child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceEvenly,
               children: [
                 IconButton(
+                  color: const Color(0xFF3A0B00),
                   onPressed: () => _sendKey('MediaPrev'),
                   icon: const Icon(Icons.skip_previous_rounded),
                 ),
                 IconButton(
+                  color: const Color(0xFF3A0B00),
                   onPressed: () => _sendKey('MediaRewind'),
                   icon: const Icon(Icons.fast_rewind_rounded),
                 ),
                 FilledButton(
                   onPressed: () => _sendKey('MediaPlayPause'),
                   style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFFA63B1F),
+                    foregroundColor: Colors.white,
                     shape: const CircleBorder(),
-                    padding: const EdgeInsets.all(16),
+                    padding: const EdgeInsets.all(15),
                   ),
                   child: const Icon(Icons.play_arrow_rounded, size: 28),
                 ),
                 IconButton(
+                  color: const Color(0xFF3A0B00),
                   onPressed: () => _sendKey('MediaFastForward'),
                   icon: const Icon(Icons.fast_forward_rounded),
                 ),
                 IconButton(
+                  color: const Color(0xFF3A0B00),
                   onPressed: () => _sendKey('MediaStop'),
                   icon: const Icon(Icons.stop_rounded),
                 ),
@@ -438,8 +477,8 @@ class _RemoteScreenState extends State<RemoteScreen> {
                 : CrossFadeState.showFirst,
             firstChild: const SizedBox.shrink(),
             secondChild: Padding(
-              padding: const EdgeInsets.only(top: 14),
-              child: _buildNumpad(cs),
+              padding: const EdgeInsets.only(top: 12),
+              child: _buildNumpad(),
             ),
           ),
         ],
@@ -472,10 +511,10 @@ class _RemoteScreenState extends State<RemoteScreen> {
         const SizedBox(height: 5),
         Text(
           label,
-          style: TextStyle(
+          style: const TextStyle(
             fontSize: 11,
-            fontWeight: FontWeight.w500,
-            color: Theme.of(context).colorScheme.onSurfaceVariant,
+            fontWeight: FontWeight.w700,
+            color: Color(0xFF6B4A3F),
           ),
         ),
       ],
@@ -483,7 +522,6 @@ class _RemoteScreenState extends State<RemoteScreen> {
   }
 
   Widget _rocker({
-    required ColorScheme cs,
     required String label,
     required IconData topIcon,
     required IconData bottomIcon,
@@ -491,85 +529,108 @@ class _RemoteScreenState extends State<RemoteScreen> {
     required VoidCallback onBottom,
   }) {
     return Container(
-      width: 62,
+      width: 60,
       padding: const EdgeInsets.symmetric(vertical: 8),
       decoration: BoxDecoration(
-        color: cs.surfaceContainerHigh,
+        color: Colors.white,
         borderRadius: BorderRadius.circular(999),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          IconButton(onPressed: onTop, icon: Icon(topIcon, size: 28)),
+          IconButton(
+            color: const Color(0xFF3A0B00),
+            onPressed: onTop,
+            icon: Icon(topIcon, size: 28),
+          ),
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 6),
             child: Text(
               label,
-              style: TextStyle(
+              style: const TextStyle(
                 fontSize: 11,
-                fontWeight: FontWeight.w700,
-                color: cs.onSurfaceVariant,
+                fontWeight: FontWeight.w800,
+                color: Color(0xFFA63B1F),
               ),
             ),
           ),
-          IconButton(onPressed: onBottom, icon: Icon(bottomIcon, size: 28)),
+          IconButton(
+            color: const Color(0xFF3A0B00),
+            onPressed: onBottom,
+            icon: Icon(bottomIcon, size: 28),
+          ),
         ],
       ),
     );
   }
 
-  Widget _buildExpressiveDpad(ColorScheme cs) {
+  Widget _buildExpressiveDpad() {
     return Container(
-      width: 204,
-      height: 204,
+      width: 196,
+      height: 196,
       decoration: BoxDecoration(
         shape: BoxShape.circle,
-        color: cs.surfaceContainerHigh,
+        color: Colors.white,
+        boxShadow: [
+          BoxShadow(
+            color: const Color(0xFFA63B1F).withValues(alpha: 0.08),
+            blurRadius: 18,
+            offset: const Offset(0, 6),
+          ),
+        ],
       ),
       child: Stack(
         alignment: Alignment.center,
         children: [
           Positioned(
-            top: 6,
+            top: 4,
             child: IconButton(
-              iconSize: 36,
+              iconSize: 34,
+              color: const Color(0xFF3A0B00),
               onPressed: () => _sendKey('DpadUp'),
               icon: const Icon(Icons.keyboard_arrow_up_rounded),
             ),
           ),
           Positioned(
-            bottom: 6,
+            bottom: 4,
             child: IconButton(
-              iconSize: 36,
+              iconSize: 34,
+              color: const Color(0xFF3A0B00),
               onPressed: () => _sendKey('DpadDown'),
               icon: const Icon(Icons.keyboard_arrow_down_rounded),
             ),
           ),
           Positioned(
-            left: 6,
+            left: 4,
             child: IconButton(
-              iconSize: 36,
+              iconSize: 34,
+              color: const Color(0xFF3A0B00),
               onPressed: () => _sendKey('DpadLeft'),
               icon: const Icon(Icons.keyboard_arrow_left_rounded),
             ),
           ),
           Positioned(
-            right: 6,
+            right: 4,
             child: IconButton(
-              iconSize: 36,
+              iconSize: 34,
+              color: const Color(0xFF3A0B00),
               onPressed: () => _sendKey('DpadRight'),
               icon: const Icon(Icons.keyboard_arrow_right_rounded),
             ),
           ),
           SizedBox(
-            width: 78,
-            height: 78,
+            width: 76,
+            height: 76,
             child: FilledButton(
-              style: FilledButton.styleFrom(shape: const CircleBorder()),
+              style: FilledButton.styleFrom(
+                backgroundColor: const Color(0xFFA63B1F),
+                foregroundColor: Colors.white,
+                shape: const CircleBorder(),
+              ),
               onPressed: () => _sendKey('DpadCenter'),
               child: const Text(
                 'OK',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900),
               ),
             ),
           ),
@@ -578,7 +639,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
     );
   }
 
-  Widget _buildNumpad(ColorScheme cs) {
+  Widget _buildNumpad() {
     final rows = [
       [('1', 'Num1'), ('2', 'Num2'), ('3', 'Num3')],
       [('4', 'Num4'), ('5', 'Num5'), ('6', 'Num6')],
@@ -589,8 +650,8 @@ class _RemoteScreenState extends State<RemoteScreen> {
     return Container(
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
-        color: cs.surfaceContainer,
-        borderRadius: BorderRadius.circular(28),
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(30),
       ),
       child: Column(
         children: rows
@@ -603,8 +664,10 @@ class _RemoteScreenState extends State<RemoteScreen> {
                         (item) => Expanded(
                           child: Padding(
                             padding: const EdgeInsets.symmetric(horizontal: 4),
-                            child: FilledButton.tonal(
+                            child: FilledButton(
                               style: FilledButton.styleFrom(
+                                backgroundColor: const Color(0xFFFFF1EC),
+                                foregroundColor: const Color(0xFF3A0B00),
                                 padding: const EdgeInsets.symmetric(vertical: 14),
                                 shape: RoundedRectangleBorder(
                                   borderRadius: BorderRadius.circular(18),
@@ -615,7 +678,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
                                 item.$1,
                                 style: const TextStyle(
                                   fontSize: 16,
-                                  fontWeight: FontWeight.w600,
+                                  fontWeight: FontWeight.w800,
                                 ),
                               ),
                             ),

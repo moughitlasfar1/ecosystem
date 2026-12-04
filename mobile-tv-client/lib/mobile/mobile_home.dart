@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../core/clipboard_bridge.dart';
 import '../core/discovery_service.dart';
 import '../core/pairing_service.dart';
@@ -11,11 +12,12 @@ import 'files_screen.dart';
 import 'remote_screen.dart';
 import 'touchpad_screen.dart';
 
-/// Pixel Material 3 Expressive decentralized multi-peer mobile shell:
-/// - Connects simultaneously and independently to PC (`_pcWs`) AND Android TV (`_tvWs`)
-/// - Zero PC requirement: when only Phone + TV are powered on, TV Remote, File Share,
-///   and Notification Mirroring work directly Phone <-> TV over LAN!
-/// - Tesler's Law: automatic discovery, automatic routing, 3 focused tabs (`Trackpad`, `TV Remote`, `Files`)
+/// Material 3 Expressive Phone shell matching Phone.dc.html:
+/// - Warm terracotta/peach vertical gradient (#FFCDBD -> #FFE9E1 -> #FFF8F5)
+/// - Asymmetric connected segmented toggle (PC | TV) + Encrypted shield pill
+/// - 44px white dotted Touchpad / TV Remote / LAN Files views
+/// - Floating #2B1710 Espresso 4-icon pill dock (Keyboard, Clipboard, TV Remote, Files)
+/// - Full v2 encrypted multi-peer mesh (mutual Ed25519 + X25519 + ChaCha20-Poly1305 AEAD)
 class MobileHomeScreen extends StatefulWidget {
   final PlatformBridge platformBridge;
   final VoidCallback onSwitchToTv;
@@ -40,7 +42,8 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   String _deviceId = 'phone-init';
   String _publicKey = '';
   String _privateSeed = '';
-  int _tabIndex = 0; // 0 = Trackpad, 1 = TV Remote, 2 = Files
+  int _tabIndex = 0; // 0 = PC Touchpad, 1 = TV Remote, 2 = Files
+  bool _keyboardBarOpen = false;
   List<DiscoveredPeer> _peers = [];
   Set<String> _trustedIds = {};
   Set<String> _trustedFingerprints = {};
@@ -115,7 +118,8 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
       deviceId: _deviceId,
       privateSeedB64: _privateSeed,
     );
-    _notifAccessEnabled = await widget.platformBridge.isNotificationAccessEnabled();
+    _notifAccessEnabled =
+        await widget.platformBridge.isNotificationAccessEnabled();
 
     _peersSub = _discovery.peersStream.listen(_onPeersDiscovered);
 
@@ -145,7 +149,6 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     _pcInSub = _pcWs.incoming.listen((m) => _handleIncoming(m, isTv: false));
     _tvInSub = _tvWs.incoming.listen((m) => _handleIncoming(m, isTv: true));
 
-    // Independently auto-reconnect to BOTH saved PC and saved TV (authenticated via Ed25519 challenge)
     final savedPc = await widget.platformBridge.getSavedPeer(role: 'pc');
     if (savedPc != null && mounted) {
       await _connectPeer(savedPc);
@@ -185,11 +188,38 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     }
   }
 
-  void _showAuthBanner(String message) {
+  void _showToast(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(message), behavior: SnackBarBehavior.floating),
-    );
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(message),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+  }
+
+  Future<void> _sendPhoneClipboard() async {
+    HapticFeedback.mediumImpact();
+    final targetWs = (_tabIndex == 1 && _tvAuthenticated)
+        ? _tvWs
+        : (_pcAuthenticated ? _pcWs : (_tvAuthenticated ? _tvWs : null));
+    if (targetWs == null) {
+      _showToast('Connect & pair a device first');
+      _openEcosystemSheet();
+      return;
+    }
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text ?? '';
+    if (text.isEmpty) {
+      _showToast('Phone clipboard is empty');
+      return;
+    }
+    targetWs.send(EcosystemMessage.clipboardSync(_deviceId, text));
+    final targetName =
+        targetWs == _tvWs ? (_tvPeer?.name ?? 'Android TV') : (_pcPeer?.name ?? 'Linux PC');
+    _showToast('Clipboard sent to $targetName');
   }
 
   Future<void> _handleIncoming(EcosystemMessage msg, {required bool isTv}) async {
@@ -197,14 +227,17 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
 
     if (msg.type == 'discovery_beacon') {
       final stableId = msg.deviceId;
-      final devType = (msg.fields['device_type'] as String?) ?? (isTv ? 'tv' : 'pc');
+      final devType =
+          (msg.fields['device_type'] as String?) ?? (isTv ? 'tv' : 'pc');
       final existing = devType == 'tv' ? _tvPeer : _pcPeer;
       final name = (msg.fields['device_name'] as String?) ??
           existing?.name ??
-          (devType == 'tv' ? 'Android TV' : 'PC Hub');
+          (devType == 'tv' ? 'Android TV' : 'Linux PC');
       final fp = (msg.fields['fingerprint'] as String?) ?? '';
-      final host = existing?.host ?? (msg.fields['ip'] as String?) ?? '127.0.0.1';
-      final port = existing?.port ?? (msg.fields['port'] as num?)?.toInt() ?? 8900;
+      final host =
+          existing?.host ?? (msg.fields['ip'] as String?) ?? '127.0.0.1';
+      final port =
+          existing?.port ?? (msg.fields['port'] as num?)?.toInt() ?? 8900;
 
       final upgraded = DiscoveredPeer(
         deviceId: stableId,
@@ -236,7 +269,10 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
       final srvEphB64 = msg.fields['ephemeral_pubkey'] as String?;
       final srvPubB64 = msg.fields['server_pubkey'] as String?;
       final srvSigB64 = msg.fields['server_signature'] as String?;
-      if (nonceB64 == null || srvEphB64 == null || srvPubB64 == null || srvSigB64 == null) {
+      if (nonceB64 == null ||
+          srvEphB64 == null ||
+          srvPubB64 == null ||
+          srvSigB64 == null) {
         return;
       }
 
@@ -245,7 +281,6 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
       final srvPub = base64Decode(srvPubB64);
       final srvFp = await SecureChannelDart.sha256Fingerprint(srvPub);
 
-      // 1) Mutual auth: verify server Ed25519 signature over handshake transcript
       final sigOk = await SecureChannelDart.verifyServerHandshake(
         serverDeviceId: msg.deviceId,
         serverPubKeyB64: srvPubB64,
@@ -255,17 +290,16 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
       );
       if (!sigOk) {
         ws.disconnect();
-        _showAuthBanner('Security alert: server signature verification failed');
+        _showToast('Security alert: server signature verification failed');
         return;
       }
 
-      // 2) Pin verification: check stored key (reconnect) OR expected QR fingerprint (first pair)
       final pendingPin = isTv ? _pendingTvPin : _pendingPcPin;
       final pinnedKey = await _pairing.getPinnedPeerPublicKey(msg.deviceId);
       final expectedPeer = isTv ? _tvPeer : _pcPeer;
       if (pinnedKey != null && pinnedKey != srvPubB64) {
         ws.disconnect();
-        _showAuthBanner('Security alert: server identity key changed!');
+        _showToast('Security alert: server identity key changed!');
         return;
       }
       if (pinnedKey == null &&
@@ -273,12 +307,12 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           expectedPeer.fingerprint.length == 16 &&
           expectedPeer.fingerprint != srvFp) {
         ws.disconnect();
-        _showAuthBanner('Security alert: QR fingerprint mismatch ($srvFp)');
+        _showToast('Security alert: QR fingerprint mismatch ($srvFp)');
         return;
       }
 
-      // 3) Establish ephemeral X25519 + HKDF-SHA256 + ChaCha20-Poly1305 AEAD channel
-      final (channel, cliEphB64, cliNonceB64) = await SecureChannelDart.establishClientChannel(
+      final (channel, cliEphB64, cliNonceB64) =
+          await SecureChannelDart.establishClientChannel(
         serverDeviceId: msg.deviceId,
         serverEd25519Pub: srvPub,
         serverNonce: srvNonce,
@@ -293,7 +327,6 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
       );
       ws.attachSecureChannel(channel);
 
-      // 4) Sign 32-byte channel_binding inside the encrypted AEAD channel
       final signature = await _pairing.signBytesBase64(channel.channelBinding);
       if (pendingPin != null && pendingPin.length == 6) {
         if (isTv) {
@@ -354,9 +387,9 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
             }
           });
         }
-        _showAuthBanner('Paired & encrypted link active');
+        _showToast('Paired & encrypted link active');
       } else if (!accepted && reason != null && reason.isNotEmpty) {
-        _showAuthBanner('Pairing failed: $reason');
+        _showToast('Pairing failed: $reason');
       }
     }
   }
@@ -460,11 +493,20 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
               children: [
                 SegmentedButton<String>(
                   segments: const [
-                    ButtonSegment(value: 'pc', label: Text('PC'), icon: Icon(Icons.computer)),
-                    ButtonSegment(value: 'tv', label: Text('Android TV'), icon: Icon(Icons.tv)),
+                    ButtonSegment(
+                      value: 'pc',
+                      label: Text('PC'),
+                      icon: Icon(Icons.computer),
+                    ),
+                    ButtonSegment(
+                      value: 'tv',
+                      label: Text('Android TV'),
+                      icon: Icon(Icons.tv),
+                    ),
                   ],
                   selected: {selectedType},
-                  onSelectionChanged: (s) => setModalState(() => selectedType = s.first),
+                  onSelectionChanged: (s) =>
+                      setModalState(() => selectedType = s.first),
                 ),
                 const SizedBox(height: 12),
                 TextField(
@@ -478,7 +520,8 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                   controller: hostController,
                   decoration: InputDecoration(
                     labelText: '${selectedType == "tv" ? "TV" : "PC"} LAN IP',
-                    hintText: selectedType == 'tv' ? '192.168.1.245' : '192.168.1.6',
+                    hintText:
+                        selectedType == 'tv' ? '192.168.1.245' : '192.168.1.6',
                   ),
                 ),
                 const SizedBox(height: 10),
@@ -497,7 +540,8 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                         controller: pinController,
                         keyboardType: TextInputType.number,
                         maxLength: 6,
-                        decoration: const InputDecoration(labelText: 'PIN (optional)'),
+                        decoration:
+                            const InputDecoration(labelText: 'PIN (optional)'),
                       ),
                     ),
                   ],
@@ -548,7 +592,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   }
 
   void _openEcosystemSheet() {
-    final cs = Theme.of(context).colorScheme;
+    HapticFeedback.selectionClick();
     showModalBottomSheet(
       context: context,
       showDragHandle: true,
@@ -565,105 +609,151 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                 children: [
                   const Text(
                     'Ecosystem Mesh',
-                    style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700),
+                    style: TextStyle(
+                      fontSize: 24,
+                      fontWeight: FontWeight.w900,
+                      letterSpacing: -0.5,
+                      color: Color(0xFF3A0B00),
+                    ),
                   ),
-                  FilledButton.tonalIcon(
+                  FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: const Color(0xFFA63B1F),
+                      foregroundColor: Colors.white,
+                    ),
                     onPressed: () {
                       Navigator.pop(ctx);
                       _showManualConnectDialog();
                     },
                     icon: const Icon(Icons.add_link_rounded, size: 18),
-                    label: const Text('Manual IP'),
+                    label: const Text('Pair / IP'),
                   ),
                 ],
               ),
-              const SizedBox(height: 6),
-              Text(
-                'Any powered-on device links directly — no PC required.',
-                style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
+              const SizedBox(height: 4),
+              const Text(
+                'Encrypted ChaCha20-Poly1305 LAN mesh — works with PC or directly with TV.',
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: Color(0xFF6B4A3F),
+                ),
               ),
               const SizedBox(height: 16),
               _peerTile(
-                ctx: ctx,
-                cs: cs,
                 icon: Icons.computer_rounded,
-                title: _pcPeer?.name ?? 'PC Desktop',
-                subtitle: _pcConnected
-                    ? 'Direct link active (${_pcPeer?.host})'
-                    : (_pcPeer != null ? 'Offline / standby' : 'Not linked yet'),
-                connected: _pcConnected,
+                title: _pcPeer?.name ?? 'Linux PC',
+                subtitle: _pcAuthenticated
+                    ? 'Encrypted link active (${_pcPeer?.host})'
+                    : (_pcConnected
+                        ? 'Connected — pairing needed'
+                        : (_pcPeer != null
+                            ? 'Standby (${_pcPeer?.host})'
+                            : 'Not linked yet')),
+                active: _pcAuthenticated,
+                accentBg: const Color(0xFFE9E8FF),
+                accentFg: const Color(0xFF3F43B0),
                 onTap: _pcPeer != null
                     ? () {
                         Navigator.pop(ctx);
-                        _connectPeer(_pcPeer!, autoSendIdentity: true);
+                        _connectAndPair(_pcPeer!);
                       }
                     : null,
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 10),
               _peerTile(
-                ctx: ctx,
-                cs: cs,
                 icon: Icons.tv_rounded,
                 title: _tvPeer?.name ?? 'Android TV',
-                subtitle: _tvConnected
-                    ? 'Direct P2P link active (${_tvPeer?.host})'
-                    : (_tvPeer != null ? 'Offline / standby' : 'Waiting for TV on Wi-Fi'),
-                connected: _tvConnected,
+                subtitle: _tvAuthenticated
+                    ? 'Direct encrypted P2P (${_tvPeer?.host})'
+                    : (_tvConnected
+                        ? 'Connected — pairing needed'
+                        : (_tvPeer != null
+                            ? 'Standby (${_tvPeer?.host})'
+                            : 'Waiting for TV on Wi-Fi')),
+                active: _tvAuthenticated,
+                accentBg: const Color(0xFFBDF0F1),
+                accentFg: const Color(0xFF00696B),
                 onTap: _tvPeer != null
                     ? () {
                         Navigator.pop(ctx);
-                        _connectPeer(_tvPeer!, autoSendIdentity: true);
+                        _connectAndPair(_tvPeer!);
                       }
                     : null,
               ),
               if (_peers.isNotEmpty) ...[
-                const SizedBox(height: 14),
-                Text(
-                  'Discovered on Wi-Fi',
+                const SizedBox(height: 16),
+                const Text(
+                  'DISCOVERED ON WI-FI',
                   style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: cs.onSurfaceVariant,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 1.0,
+                    color: Color(0xFFA63B1F),
                   ),
                 ),
                 const SizedBox(height: 8),
                 ..._peers.map((peer) => Padding(
                       padding: const EdgeInsets.only(bottom: 6),
-                      child: ListTile(
-                        tileColor: cs.surfaceContainer,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(18),
+                      child: Material(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(22),
+                        child: ListTile(
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(22),
+                          ),
+                          leading: Icon(
+                            peer.deviceType == 'tv'
+                                ? Icons.tv_rounded
+                                : Icons.computer_rounded,
+                            color: const Color(0xFFA63B1F),
+                          ),
+                          title: Text(
+                            peer.name,
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w800,
+                              color: Color(0xFF3A0B00),
+                            ),
+                          ),
+                          subtitle: Text(
+                            '${peer.host}:${peer.port}',
+                            style: const TextStyle(color: Color(0xFF6B4A3F)),
+                          ),
+                          trailing: const Icon(
+                            Icons.chevron_right_rounded,
+                            color: Color(0xFFA63B1F),
+                          ),
+                          onTap: () async {
+                            Navigator.pop(ctx);
+                            await _connectAndPair(peer);
+                          },
                         ),
-                        leading: Icon(
-                          peer.deviceType == 'tv' ? Icons.tv : Icons.computer,
-                          color: cs.primary,
-                        ),
-                        title: Text(peer.name),
-                        subtitle: Text('${peer.host}:${peer.port}'),
-                        trailing: const Icon(Icons.chevron_right),
-                        onTap: () async {
-                          Navigator.pop(ctx);
-                          await _connectAndPair(peer);
-                        },
                       ),
                     )),
               ],
-              const SizedBox(height: 12),
+              const SizedBox(height: 14),
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
                 children: [
                   ActionChip(
+                    backgroundColor: const Color(0xFFFFDBD0),
+                    side: BorderSide.none,
                     avatar: Icon(
                       _notifAccessEnabled
-                          ? Icons.notifications_active
-                          : Icons.notifications_none,
+                          ? Icons.notifications_active_rounded
+                          : Icons.notifications_none_rounded,
                       size: 18,
+                      color: const Color(0xFFA63B1F),
                     ),
                     label: Text(
                       _notifAccessEnabled
                           ? 'Notifications On'
                           : 'Enable Notifications',
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFF3A0B00),
+                      ),
                     ),
                     onPressed: () {
                       Navigator.pop(ctx);
@@ -671,16 +761,40 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                     },
                   ),
                   ActionChip(
-                    avatar: const Icon(Icons.bolt, size: 18),
-                    label: const Text('Keep Alive 24/7'),
+                    backgroundColor: Colors.white,
+                    side: BorderSide.none,
+                    avatar: const Icon(
+                      Icons.bolt_rounded,
+                      size: 18,
+                      color: Color(0xFFA63B1F),
+                    ),
+                    label: const Text(
+                      'Keep Alive',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFF3A0B00),
+                      ),
+                    ),
                     onPressed: () {
                       Navigator.pop(ctx);
                       widget.platformBridge.requestIgnoreBatteryOptimizations();
                     },
                   ),
                   ActionChip(
-                    avatar: const Icon(Icons.tv, size: 18),
-                    label: const Text('TV Receiver Mode'),
+                    backgroundColor: const Color(0xFFBDF0F1),
+                    side: BorderSide.none,
+                    avatar: const Icon(
+                      Icons.tv_rounded,
+                      size: 18,
+                      color: Color(0xFF00696B),
+                    ),
+                    label: const Text(
+                      'TV Receiver Mode',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFF002021),
+                      ),
+                    ),
                     onPressed: () {
                       Navigator.pop(ctx);
                       widget.onSwitchToTv();
@@ -696,36 +810,91 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   }
 
   Widget _peerTile({
-    required BuildContext ctx,
-    required ColorScheme cs,
     required IconData icon,
     required String title,
     required String subtitle,
-    required bool connected,
+    required bool active,
+    required Color accentBg,
+    required Color accentFg,
     VoidCallback? onTap,
   }) {
     return Material(
-      color: connected ? cs.tertiaryContainer : cs.surfaceContainer,
-      borderRadius: BorderRadius.circular(20),
+      color: Colors.white,
+      borderRadius: BorderRadius.circular(24),
       child: ListTile(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        leading: Icon(icon, color: connected ? cs.tertiary : cs.onSurfaceVariant),
-        title: Text(title, style: const TextStyle(fontWeight: FontWeight.w600)),
-        subtitle: Text(subtitle),
-        trailing: connected
-            ? Icon(Icons.check_circle_rounded, color: cs.tertiary)
-            : Icon(Icons.radio_button_unchecked, color: cs.onSurfaceVariant),
+        contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+        leading: Container(
+          width: 44,
+          height: 44,
+          decoration: BoxDecoration(
+            color: active ? accentBg : const Color(0xFFFFF1EC),
+            borderRadius: BorderRadius.circular(16),
+          ),
+          child: Icon(
+            icon,
+            color: active ? accentFg : const Color(0xFF6B4A3F),
+          ),
+        ),
+        title: Text(
+          title,
+          style: const TextStyle(
+            fontWeight: FontWeight.w800,
+            color: Color(0xFF3A0B00),
+          ),
+        ),
+        subtitle: Text(
+          subtitle,
+          style: const TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+            color: Color(0xFF6B4A3F),
+          ),
+        ),
+        trailing: Icon(
+          active
+              ? Icons.verified_user_rounded
+              : Icons.radio_button_unchecked_rounded,
+          color: active ? accentFg : const Color(0xFFCFA89A),
+        ),
         onTap: onTap,
       ),
     );
   }
 
-  String _pillLabel() {
-    if (_pcAuthenticated && _tvAuthenticated) return 'PC • TV';
-    if (_tvAuthenticated) return 'TV Direct';
-    if (_pcAuthenticated) return 'PC Linked';
-    if (_pcConnected || _tvConnected) return 'Pair Needed';
+  String _headerEyebrow() {
+    if (_tabIndex == 2) return 'LAN FILE SHARE';
+    if (_tabIndex == 1) {
+      return _tvAuthenticated
+          ? 'CONNECTED TO'
+          : (_tvConnected ? 'PAIRING NEEDED' : 'TV REMOTE');
+    }
+    return _pcAuthenticated
+        ? 'CONNECTED TO'
+        : (_pcConnected ? 'PAIRING NEEDED' : 'READY FOR');
+  }
+
+  String _headerTitle() {
+    if (_tabIndex == 2) return 'Files';
+    if (_tabIndex == 1) return _tvPeer?.name ?? 'Android TV';
+    return _pcPeer?.name ?? 'Linux PC';
+  }
+
+  String _shieldLabel() {
+    final activeAuth = _tabIndex == 1
+        ? (_tvAuthenticated || _pcAuthenticated)
+        : (_tabIndex == 2
+            ? (_pcAuthenticated || _tvAuthenticated)
+            : _pcAuthenticated);
+    if (activeAuth) return 'Encrypted';
+    if (_pcConnected || _tvConnected) return 'Pair needed';
     return 'Connect';
+  }
+
+  bool _isShieldActive() {
+    if (_tabIndex == 1) return _tvAuthenticated || _pcAuthenticated;
+    if (_tabIndex == 2) return _pcAuthenticated || _tvAuthenticated;
+    return _pcAuthenticated;
   }
 
   @override
@@ -744,109 +913,321 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final anyConnected = _pcAuthenticated || _tvAuthenticated;
-
-    // Smart P2P routing: TV Remote prefers authenticated direct TV socket, falls back to PC relay
     final tvRemoteSocket = _tvAuthenticated ? _tvWs : _pcWs;
-
-    final pages = [
-      TouchpadScreen(deviceId: _deviceId, wsClient: _pcWs),
-      RemoteScreen(deviceId: _deviceId, wsClient: tvRemoteSocket),
-      FilesScreen(
-        platformBridge: widget.platformBridge,
-        pcPeer: _pcAuthenticated ? _pcPeer : null,
-        tvPeer: _tvAuthenticated ? _tvPeer : null,
-        pcSessionToken: _pcSessionToken,
-        tvSessionToken: _tvSessionToken,
-      ),
-    ];
+    final shieldActive = _isShieldActive();
 
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('Ecosystem'),
-        actions: [
-          Padding(
-            padding: const EdgeInsets.only(right: 14),
-            child: InkWell(
-              onTap: _openEcosystemSheet,
-              borderRadius: BorderRadius.circular(999),
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 220),
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                decoration: BoxDecoration(
-                  color: anyConnected
-                      ? cs.tertiaryContainer
-                      : cs.surfaceContainerHigh,
-                  borderRadius: BorderRadius.circular(999),
+      body: Container(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [
+              Color(0xFFFFCDBD),
+              Color(0xFFFFE9E1),
+              Color(0xFFFFF8F5),
+            ],
+            stops: [0.0, 0.40, 1.0],
+          ),
+        ),
+        child: SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 14, 20, 14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // Header: CONNECTED TO + Giant 42px Display Title (tappable for Mesh)
+                GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: _openEcosystemSheet,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        _headerEyebrow(),
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: 1.2,
+                          color: Color(0xFFA63B1F),
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        _headerTitle(),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 42,
+                          height: 1.02,
+                          fontWeight: FontWeight.w900,
+                          letterSpacing: -1.3,
+                          color: Color(0xFF3A0B00),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
+
+                const SizedBox(height: 16),
+
+                // Controls Row: Asymmetric PC | TV Connected Group + White Shield Badge
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Container(
-                      width: 8,
-                      height: 8,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: anyConnected
-                            ? cs.tertiary
-                            : const Color(0xFFFBBF24),
-                      ),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _segmentButton(
+                          label: 'PC',
+                          selected: _tabIndex == 0,
+                          borderRadius: const BorderRadius.only(
+                            topLeft: Radius.circular(26),
+                            bottomLeft: Radius.circular(26),
+                            topRight: Radius.circular(10),
+                            bottomRight: Radius.circular(10),
+                          ),
+                          onTap: () {
+                            HapticFeedback.selectionClick();
+                            setState(() => _tabIndex = 0);
+                          },
+                        ),
+                        const SizedBox(width: 4),
+                        _segmentButton(
+                          label: 'TV',
+                          selected: _tabIndex == 1,
+                          borderRadius: const BorderRadius.only(
+                            topLeft: Radius.circular(10),
+                            bottomLeft: Radius.circular(10),
+                            topRight: Radius.circular(26),
+                            bottomRight: Radius.circular(26),
+                          ),
+                          onTap: () {
+                            HapticFeedback.selectionClick();
+                            setState(() {
+                              _tabIndex = 1;
+                              _keyboardBarOpen = false;
+                            });
+                          },
+                        ),
+                      ],
                     ),
-                    const SizedBox(width: 8),
-                    Text(
-                      _pillLabel(),
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                        color: anyConnected
-                            ? cs.onTertiaryContainer
-                            : cs.onSurface,
+                    Material(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(14),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(14),
+                        onTap: _openEcosystemSheet,
+                        child: Container(
+                          height: 40,
+                          padding: const EdgeInsets.symmetric(horizontal: 14),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                shieldActive
+                                    ? Icons.shield_outlined
+                                    : Icons.link_rounded,
+                                size: 18,
+                                color: const Color(0xFFA63B1F),
+                              ),
+                              const SizedBox(width: 7),
+                              Text(
+                                _shieldLabel(),
+                                style: const TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w800,
+                                  color: Color(0xFF3A0B00),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
                       ),
-                    ),
-                    const SizedBox(width: 4),
-                    Icon(
-                      Icons.expand_more,
-                      size: 16,
-                      color: anyConnected
-                          ? cs.onTertiaryContainer
-                          : cs.onSurfaceVariant,
                     ),
                   ],
+                ),
+
+                const SizedBox(height: 16),
+
+                // Main Content Viewport
+                Expanded(
+                  child: IndexedStack(
+                    index: _tabIndex,
+                    children: [
+                      TouchpadScreen(
+                        deviceId: _deviceId,
+                        wsClient: _pcWs,
+                        showKeyboardBar: _keyboardBarOpen,
+                        onCloseKeyboard: () =>
+                            setState(() => _keyboardBarOpen = false),
+                      ),
+                      RemoteScreen(
+                        deviceId: _deviceId,
+                        wsClient: tvRemoteSocket,
+                      ),
+                      FilesScreen(
+                        platformBridge: widget.platformBridge,
+                        pcPeer: _pcAuthenticated ? _pcPeer : null,
+                        tvPeer: _tvAuthenticated ? _tvPeer : null,
+                        pcSessionToken: _pcSessionToken,
+                        tvSessionToken: _tvSessionToken,
+                      ),
+                    ],
+                  ),
+                ),
+
+                const SizedBox(height: 14),
+
+                // Floating #2B1710 Espresso Expressive Pill Dock
+                Center(
+                  child: Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF2B1710),
+                      borderRadius: BorderRadius.circular(40),
+                      boxShadow: [
+                        BoxShadow(
+                          color: const Color(0xFF2B1710).withValues(alpha: 0.24),
+                          blurRadius: 20,
+                          offset: const Offset(0, 8),
+                        ),
+                      ],
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _dockButton(
+                          tooltip: 'Keyboard & Touchpad',
+                          icon: Icons.keyboard_alt_outlined,
+                          active: _tabIndex == 0,
+                          onTap: () {
+                            HapticFeedback.selectionClick();
+                            setState(() {
+                              if (_tabIndex == 0) {
+                                _keyboardBarOpen = !_keyboardBarOpen;
+                              } else {
+                                _tabIndex = 0;
+                                _keyboardBarOpen = true;
+                              }
+                            });
+                          },
+                        ),
+                        const SizedBox(width: 6),
+                        _dockButton(
+                          tooltip: 'Send Clipboard',
+                          icon: Icons.content_paste_go_rounded,
+                          active: false,
+                          onTap: _sendPhoneClipboard,
+                        ),
+                        const SizedBox(width: 6),
+                        _dockButton(
+                          tooltip: 'TV Remote',
+                          icon: Icons.tv_rounded,
+                          active: _tabIndex == 1,
+                          onTap: () {
+                            HapticFeedback.selectionClick();
+                            setState(() {
+                              _tabIndex = 1;
+                              _keyboardBarOpen = false;
+                            });
+                          },
+                        ),
+                        const SizedBox(width: 6),
+                        _dockButton(
+                          tooltip: 'Shared Files',
+                          icon: Icons.folder_outlined,
+                          active: _tabIndex == 2,
+                          onTap: () {
+                            HapticFeedback.selectionClick();
+                            setState(() {
+                              _tabIndex = 2;
+                              _keyboardBarOpen = false;
+                            });
+                          },
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _segmentButton({
+    required String label,
+    required bool selected,
+    required BorderRadius borderRadius,
+    required VoidCallback onTap,
+  }) {
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOutBack,
+      decoration: BoxDecoration(
+        color: selected ? const Color(0xFFA63B1F) : Colors.white,
+        borderRadius: borderRadius,
+      ),
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: borderRadius,
+        child: InkWell(
+          borderRadius: borderRadius,
+          onTap: onTap,
+          child: SizedBox(
+            height: 52,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 28),
+              child: Center(
+                child: Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                    color: selected ? Colors.white : const Color(0xFF3A0B00),
+                  ),
                 ),
               ),
             ),
           ),
-        ],
-      ),
-      body: AnimatedSwitcher(
-        duration: const Duration(milliseconds: 200),
-        switchInCurve: Curves.easeOutCubic,
-        child: KeyedSubtree(
-          key: ValueKey(_tabIndex),
-          child: pages[_tabIndex],
         ),
       ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _tabIndex,
-        onDestinationSelected: (idx) => setState(() => _tabIndex = idx),
-        destinations: const [
-          NavigationDestination(
-            icon: Icon(Icons.touch_app_outlined),
-            selectedIcon: Icon(Icons.touch_app),
-            label: 'Trackpad',
+    );
+  }
+
+  Widget _dockButton({
+    required String tooltip,
+    required IconData icon,
+    required bool active,
+    required VoidCallback onTap,
+  }) {
+    return Tooltip(
+      message: tooltip,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOutBack,
+        width: 60,
+        height: 56,
+        decoration: BoxDecoration(
+          color: active ? const Color(0xFFA63B1F) : Colors.transparent,
+          borderRadius: BorderRadius.circular(28),
+        ),
+        child: Material(
+          color: Colors.transparent,
+          borderRadius: BorderRadius.circular(28),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(28),
+            onTap: onTap,
+            child: Icon(
+              icon,
+              size: 26,
+              color: active ? Colors.white : const Color(0xFFFFE9E1),
+            ),
           ),
-          NavigationDestination(
-            icon: Icon(Icons.settings_remote_outlined),
-            selectedIcon: Icon(Icons.settings_remote),
-            label: 'TV Remote',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.folder_shared_outlined),
-            selectedIcon: Icon(Icons.folder_shared),
-            label: 'Files',
-          ),
-        ],
+        ),
       ),
     );
   }

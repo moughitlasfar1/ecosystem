@@ -10,13 +10,14 @@
     SharedFileEntry,
   } from './lib/types';
 
-  type TabId = 'control' | 'files' | 'link';
+  type TabId = 'hub' | 'control' | 'files' | 'security';
 
-  let activeTab = $state<TabId>('control');
+  let activeTab = $state<TabId>('hub');
   let status: HubStatus | null = $state(null);
   let adbTargets: AdbDeviceInfo[] = $state([]);
   let receivedFiles: SharedFileEntry[] = $state([]);
   let activeTarget = $state<'tv' | 'phone'>('tv');
+  let selectedPeerType = $state<'phone' | 'tv'>('phone');
 
   let remoteText = $state('');
   let showNumpad = $state(false);
@@ -36,31 +37,51 @@
   let copiedUri = $state(false);
 
   const tvApps = [
-    { name: 'YouTube', pkg: 'com.google.android.youtube.tv', bg: '#4a1b1b', fg: '#ffb4ab' },
-    { name: 'Netflix', pkg: 'com.netflix.ninja', bg: '#4e1920', fg: '#ffb3b8' },
-    { name: 'Prime', pkg: 'com.amazon.amazonvideo.livingroom', bg: '#11354d', fg: '#9cd3ff' },
-    { name: 'Shahid', pkg: 'net.mbc.shahidTV', bg: '#123829', fg: '#8ce6b8' },
-    { name: 'Stremio', pkg: 'com.stremio.one', bg: '#2e1f4d', fg: '#d6bcff' },
-    { name: 'Spotify', pkg: 'com.spotify.tv.android', bg: '#153821', fg: '#96eead' },
-    { name: 'SmartFlix', pkg: 'com.iptvsmartflixplayer', bg: '#422d12', fg: '#ffd08a' },
-    { name: 'YTV Pro', pkg: 'com.ytv.pronew', bg: '#1a2f52', fg: '#adc8ff' },
-    { name: 'Play Store', pkg: 'com.android.vending', bg: '#123836', fg: '#8be8e0' },
-    { name: 'Settings', pkg: 'com.android.tv.settings', bg: '#272f3d', fg: '#cfd7e6' },
+    { name: 'YouTube', pkg: 'com.google.android.youtube.tv', bg: '#FFDBD0', fg: '#3A0B00' },
+    { name: 'Netflix', pkg: 'com.netflix.ninja', bg: '#FFD6DC', fg: '#4E111B' },
+    { name: 'Prime', pkg: 'com.amazon.amazonvideo.livingroom', bg: '#BDF0F1', fg: '#002021' },
+    { name: 'Shahid', pkg: 'net.mbc.shahidTV', bg: '#D6F5E3', fg: '#0A3320' },
+    { name: 'Stremio', pkg: 'com.stremio.one', bg: '#E0E0FF', fg: '#0A0C6B' },
+    { name: 'Spotify', pkg: 'com.spotify.tv.android', bg: '#D6F5E3', fg: '#0A3320' },
+    { name: 'SmartFlix', pkg: 'com.iptvsmartflixplayer', bg: '#FFE8C8', fg: '#422600' },
+    { name: 'YTV Pro', pkg: 'com.ytv.pronew', bg: '#D6D6FA', fg: '#0A0C6B' },
+    { name: 'Play Store', pkg: 'com.android.vending', bg: '#BDF0F1', fg: '#002021' },
+    { name: 'Settings', pkg: 'com.android.tv.settings', bg: '#ECEBF8', fg: '#1B1B24' },
   ];
 
   const phoneApps = [
-    { name: 'Chrome', pkg: 'com.android.chrome', bg: '#1a2f52', fg: '#adc8ff' },
-    { name: 'YouTube', pkg: 'com.google.android.youtube', bg: '#4a1b1b', fg: '#ffb4ab' },
-    { name: 'WhatsApp', pkg: 'com.whatsapp', bg: '#153821', fg: '#96eead' },
-    { name: 'Messages', pkg: 'com.google.android.apps.messaging', bg: '#11354d', fg: '#9cd3ff' },
-    { name: 'Camera', pkg: 'com.google.android.GoogleCamera', bg: '#2e1f4d', fg: '#d6bcff' },
-    { name: 'Settings', pkg: 'com.android.settings', bg: '#272f3d', fg: '#cfd7e6' },
+    { name: 'Chrome', pkg: 'com.android.chrome', bg: '#E0E0FF', fg: '#0A0C6B' },
+    { name: 'YouTube', pkg: 'com.google.android.youtube', bg: '#FFDBD0', fg: '#3A0B00' },
+    { name: 'WhatsApp', pkg: 'com.whatsapp', bg: '#D6F5E3', fg: '#0A3320' },
+    { name: 'Messages', pkg: 'com.google.android.apps.messaging', bg: '#BDF0F1', fg: '#002021' },
+    { name: 'Camera', pkg: 'com.android.GoogleCamera', bg: '#D6D6FA', fg: '#0A0C6B' },
+    { name: 'Settings', pkg: 'com.android.settings', bg: '#ECEBF8', fg: '#1B1B24' },
   ];
 
   function showToast(msg: string) {
     toastMsg = msg;
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => (toastMsg = ''), 3200);
+  }
+
+  function formatFp(fp?: string): string {
+    if (!fp) return '---- ----';
+    const clean = fp.toUpperCase().replace(/[^A-F0-9]/g, '');
+    if (clean.length >= 8) return `${clean.slice(0, 4)} ${clean.slice(4, 8)}`;
+    return clean;
+  }
+
+  function formatCountdown(secs: number): string {
+    const m = Math.floor(secs / 60);
+    const s = secs % 60;
+    return `${m}:${s.toString().padStart(2, '0')}`;
+  }
+
+  function formatBytes(bytes: number): string {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   }
 
   function currentDevice(): AdbDeviceInfo | undefined {
@@ -75,6 +96,27 @@
     return adbTargets.find((d) => d.target === 'phone');
   }
 
+  function pairedPhone(): PairedPeer | undefined {
+    return status?.paired_peers.find((p) => p.device_type === 'phone');
+  }
+
+  function pairedTv(): PairedPeer | undefined {
+    return status?.paired_peers.find((p) => p.device_type === 'tv');
+  }
+
+  function selectedPeer(): PairedPeer | undefined {
+    if (!status) return undefined;
+    const match = status.paired_peers.find((p) => p.device_type === selectedPeerType);
+    return match ?? status.paired_peers[0];
+  }
+
+  function activeDeviceCount(): number {
+    let count = 1; // This PC
+    if (phoneDevice() || pairedPhone()) count += 1;
+    if (tvDevice() || pairedTv()) count += 1;
+    return count;
+  }
+
   async function updateQr(uri: string) {
     if (!uri) {
       qrDataUrl = '';
@@ -85,9 +127,9 @@
     lastQrUri = uri;
     try {
       qrDataUrl = await QRCode.toDataURL(uri, {
-        width: 148,
+        width: 132,
         margin: 1,
-        color: { dark: '#e3e7f2', light: '#161a23' },
+        color: { dark: '#3A0B00', light: '#FFFFFF' },
       });
     } catch {
       qrDataUrl = '';
@@ -106,15 +148,8 @@
       receivedFiles = files;
       await updateQr(next.pairing_uri);
     } catch {
-      // Ignore transient preview errors
+      // Ignore transient errors
     }
-  }
-
-  function formatBytes(bytes: number): string {
-    if (bytes < 1024) return `${bytes} B`;
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   }
 
   async function sendKey(key: string) {
@@ -130,7 +165,7 @@
     if (!t) return;
     await invoke('send_device_text', { target: activeTarget, text: t });
     remoteText = '';
-    showToast(`Sent text to ${activeTarget === 'tv' ? 'Android TV' : 'Pixel Phone'}`);
+    showToast(`Sent text to ${activeTarget === 'tv' ? 'Android TV' : 'Phone'}`);
   }
 
   async function launchApp(pkg: string, name: string) {
@@ -158,27 +193,27 @@
     }
   }
 
-  function mapToDeviceCoords(e: MouseEvent) {
+  function mapImgCoords(e: PointerEvent) {
     const img = e.currentTarget as HTMLImageElement;
     const rect = img.getBoundingClientRect();
     const dev = currentDevice();
-    const w = dev?.width ?? (activeTarget === 'tv' ? 1920 : 1008);
-    const h = dev?.height ?? (activeTarget === 'tv' ? 1080 : 2244);
+    const w = dev?.width ?? (activeTarget === 'tv' ? 1920 : 1080);
+    const h = dev?.height ?? (activeTarget === 'tv' ? 1080 : 2400);
     return {
       x: Math.round(((e.clientX - rect.left) / rect.width) * w),
       y: Math.round(((e.clientY - rect.top) / rect.height) * h),
     };
   }
 
-  function onSnapDown(e: MouseEvent) {
-    e.preventDefault();
-    dragStart = mapToDeviceCoords(e);
+  function onScreenPointerDown(e: PointerEvent) {
+    dragStart = mapImgCoords(e);
   }
 
-  async function onSnapUp(e: MouseEvent) {
+  async function onScreenPointerUp(e: PointerEvent) {
     if (!dragStart) return;
-    const end = mapToDeviceCoords(e);
-    if (Math.hypot(end.x - dragStart.x, end.y - dragStart.y) < 24) {
+    const end = mapImgCoords(e);
+    const dist = Math.hypot(end.x - dragStart.x, end.y - dragStart.y);
+    if (dist < 24) {
       await invoke('send_device_tap', { target: activeTarget, x: end.x, y: end.y });
     } else {
       await invoke('send_device_swipe', {
@@ -197,9 +232,19 @@
   async function browseFile() {
     try {
       const picked = await invoke<string | null>('pick_local_file');
-      if (picked) selectedFilePath = picked;
-    } catch {
-      // User cancelled picker
+      if (picked) {
+        selectedFilePath = picked;
+        const lower = picked.toLowerCase();
+        if (lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.png') || lower.endsWith('.webp')) {
+          castMediaType = 'image';
+        } else if (lower.endsWith('.mp3') || lower.endsWith('.flac') || lower.endsWith('.wav')) {
+          castMediaType = 'audio';
+        } else {
+          castMediaType = 'video';
+        }
+      }
+    } catch (err) {
+      showToast(String(err));
     }
   }
 
@@ -209,7 +254,7 @@
       if (!selectedFilePath.trim()) return;
     }
     sendingFile = true;
-    showToast(`Sending to ${target === 'tv' ? 'Android TV' : 'Pixel Phone'}...`);
+    showToast(`Sending to ${target === 'tv' ? 'Android TV' : 'Phone'}...`);
     try {
       const res = await invoke<string>('send_file_to_device', {
         target,
@@ -250,13 +295,13 @@
   async function disablePairingMode() {
     await invoke('disable_pairing_mode');
     await refreshStatus();
-    showToast('Pairing mode closed');
+    showToast('Pairing window closed');
   }
 
   async function rotatePin() {
     await invoke<string>('rotate_pairing_pin');
     await refreshStatus();
-    showToast('New 6-digit PIN generated (2 min window)');
+    showToast('New 6-digit PIN generated');
   }
 
   async function resolvePendingPair(req: PendingPairInfo, approved: boolean) {
@@ -288,17 +333,11 @@
     await refreshStatus();
   }
 
-  function formatCountdown(secs: number): string {
-    const m = Math.floor(secs / 60);
-    const s = secs % 60;
-    return `${m}:${s.toString().padStart(2, '0')}`;
-  }
-
   async function copyPairingUri() {
     if (!status?.pairing_uri) return;
     await navigator.clipboard.writeText(status.pairing_uri);
     copiedUri = true;
-    showToast('Pair URI copied');
+    showToast('Pair link copied');
     setTimeout(() => (copiedUri = false), 2000);
   }
 
@@ -318,371 +357,474 @@
   });
 </script>
 
-<div class="app">
-  <!-- Expressive Top Bar -->
-  <header class="topbar">
-    <div class="brand">
-      <div class="logo-dot"></div>
-      <div>
-        <h1>Ecosystem</h1>
-        <div class="live-pills">
-          <span class="chip" class:online={status?.input_ready}>
-            PC {status?.input_ready ? 'Ready' : 'Standby'}
-          </span>
-          <span class="chip" class:online={!!phoneDevice()}>
-            {phoneDevice() ? 'Pixel Linked' : 'Pixel Offline'}
-          </span>
-          <span class="chip" class:online={!!tvDevice()}>
-            {tvDevice() ? 'TV Linked' : 'TV Offline'}
-          </span>
+<div class="shell">
+  <!-- Material 3 Expressive Navigation Rail -->
+  <nav class="rail" aria-label="Main">
+    <button class="rail-item" class:active={activeTab === 'hub'} onclick={() => (activeTab = 'hub')}>
+      <span class="rail-pill">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 11l9-8 9 8v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z" />
+        </svg>
+      </span>
+      <span>Hub</span>
+    </button>
+
+    <button class="rail-item" class:active={activeTab === 'control'} onclick={() => (activeTab = 'control')}>
+      <span class="rail-pill">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="5" width="18" height="14" rx="3" />
+          <path d="M3 15h18" />
+        </svg>
+      </span>
+      <span>Control</span>
+    </button>
+
+    <button class="rail-item" class:active={activeTab === 'files'} onclick={() => (activeTab = 'files')}>
+      <span class="rail-pill">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+        </svg>
+      </span>
+      <span>Files</span>
+    </button>
+
+    <button class="rail-item" class:active={activeTab === 'security'} onclick={() => (activeTab = 'security')}>
+      <span class="rail-pill">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z" />
+        </svg>
+      </span>
+      <span>Security</span>
+    </button>
+  </nav>
+
+  <!-- Main Workspace -->
+  <main class="workspace">
+    {#if activeTab === 'hub'}
+      <header class="hero">
+        <div>
+          <div class="eyebrow">ECOSYSTEM</div>
+          <h1>{activeDeviceCount()} devices,<br />one flow</h1>
         </div>
-      </div>
-    </div>
+        <div class="hero-actions">
+          <button
+            class="btn-secondary-xl"
+            onclick={() => {
+              const p = selectedPeer();
+              if (p) revokePeer(p);
+              else activeTab = 'security';
+            }}
+          >
+            Revoke device
+          </button>
+          <button class="btn-primary-xl" onclick={enablePairingMode}>
+            Pair new device
+          </button>
+        </div>
+      </header>
 
-    <!-- M3 Expressive Segmented Navigation Pill (Tesler's Law: 3 focused spaces) -->
-    <nav class="nav-pill" aria-label="Main sections">
-      <button class:active={activeTab === 'control'} onclick={() => (activeTab = 'control')}>
-        Control
-      </button>
-      <button class:active={activeTab === 'files'} onclick={() => (activeTab = 'files')}>
-        Files & Cast
-      </button>
-      <button class:active={activeTab === 'link'} onclick={() => (activeTab = 'link')}>
-        Link & Alerts
-        {#if status && status.recent_notifications.length > 0}
-          <span class="count-dot">{status.recent_notifications.length}</span>
-        {/if}
-      </button>
-    </nav>
-  </header>
-
-  <main class="content">
-    {#if activeTab === 'control'}
-      <section class="expressive-card">
-        <div class="section-head">
-          <div class="device-switcher">
-            <button
-              class="seg-btn"
-              class:selected={activeTarget === 'tv'}
-              onclick={() => { activeTarget = 'tv'; screenSnap = ''; }}
-            >
-              Android TV
-            </button>
-            <button
-              class="seg-btn"
-              class:selected={activeTarget === 'phone'}
-              onclick={() => { activeTarget = 'phone'; screenSnap = ''; }}
-            >
-              Pixel Phone
-            </button>
+      <!-- 3 Expressive Device Cards with Organic Blobs -->
+      <section class="device-grid">
+        <div class="device-card card-indigo">
+          <div class="blob blob-pc">
+            <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#0A0C6B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="4" width="18" height="12" rx="2" />
+              <path d="M8 20h8M12 16v4" />
+            </svg>
           </div>
-
-          <div class="hero-actions">
-            <button class="btn-primary" onclick={openMirror}>
-              60fps Live Mirror
-            </button>
-            <button class="btn-tonal" onclick={refreshSnapshot} disabled={loadingSnap}>
-              {loadingSnap ? 'Capturing...' : screenSnap ? 'Refresh View' : 'Quick Preview'}
-            </button>
+          <div class="device-title">This PC</div>
+          <div class="device-sub">Hub · fingerprint {formatFp(status?.fingerprint)}</div>
+          <div class="device-badge badge-indigo">
+            {status?.input_ready ? 'Hosting · libei' : 'Hosting'}
           </div>
         </div>
 
-        <!-- Expressive App Shortcuts Strip -->
-        <div class="apps-row">
-          {#each activeTarget === 'tv' ? tvApps : phoneApps as app}
-            <button
-              class="app-pill"
-              style="background:{app.bg};color:{app.fg}"
-              onclick={() => launchApp(app.pkg, app.name)}
-            >
-              {app.name}
-            </button>
-          {/each}
+        <button
+          class="device-card card-coral"
+          class:selected-card={selectedPeerType === 'phone'}
+          onclick={() => (selectedPeerType = 'phone')}
+        >
+          <div class="blob blob-phone">
+            <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="7" y="2" width="10" height="20" rx="2.5" />
+              <path d="M11 18h2" />
+            </svg>
+          </div>
+          <div class="device-title">{pairedPhone()?.device_name ?? phoneDevice()?.model ?? 'Phone'}</div>
+          <div class="device-sub coral-muted">
+            {pairedPhone() ? 'Encrypted · AEAD' : phoneDevice() ? 'ADB ready · Pair to link' : 'Waiting on LAN'}
+          </div>
+          <div class="device-badge badge-white-coral">
+            {pairedPhone() || phoneDevice() ? 'Connected' : 'Standby'}
+          </div>
+        </button>
+
+        <button
+          class="device-card card-teal"
+          class:selected-card={selectedPeerType === 'tv'}
+          onclick={() => (selectedPeerType = 'tv')}
+        >
+          <div class="blob blob-tv">
+            <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="6" width="20" height="13" rx="2" />
+              <path d="M8 3l4 3 4-3" />
+            </svg>
+          </div>
+          <div class="device-title">{pairedTv()?.device_name ?? tvDevice()?.model ?? 'Android TV'}</div>
+          <div class="device-sub teal-muted">
+            {pairedTv() ? 'Encrypted · Direct P2P' : tvDevice() ? 'ADB ~2 ms ready' : 'Waiting on LAN'}
+          </div>
+          <div class="device-badge badge-white-teal">
+            {pairedTv() || tvDevice() ? 'Connected' : 'Standby'}
+          </div>
+        </button>
+      </section>
+
+      <!-- Bottom Split: Per-Device Permissions + Interactive Pairing Window -->
+      <section class="hub-bottom">
+        <div class="surface-card">
+          {#if selectedPeer()}
+            {@const peer = selectedPeer()!}
+            <h2>{peer.device_name} can…</h2>
+            <div class="perm-row">
+              <span>Control mouse and keyboard</span>
+              <button
+                role="switch"
+                aria-checked={peer.permissions.input}
+                aria-label="Allow input"
+                class="m3-switch"
+                class:on={peer.permissions.input}
+                onclick={() => togglePeerPerm(peer, 'input')}
+              >
+                <span class="m3-thumb"></span>
+              </button>
+            </div>
+            <div class="perm-row">
+              <span>Sync clipboard</span>
+              <button
+                role="switch"
+                aria-checked={peer.permissions.clipboard}
+                aria-label="Allow clipboard"
+                class="m3-switch"
+                class:on={peer.permissions.clipboard}
+                onclick={() => togglePeerPerm(peer, 'clipboard')}
+              >
+                <span class="m3-thumb"></span>
+              </button>
+            </div>
+            <div class="perm-row">
+              <span>Access files</span>
+              <button
+                role="switch"
+                aria-checked={peer.permissions.files}
+                aria-label="Allow files"
+                class="m3-switch"
+                class:on={peer.permissions.files}
+                onclick={() => togglePeerPerm(peer, 'files')}
+              >
+                <span class="m3-thumb"></span>
+              </button>
+            </div>
+          {:else}
+            <h2>Device permissions</h2>
+            <p class="muted-copy">
+              Pair your Phone or Android TV to control granular permissions for mouse/keyboard input, clipboard sync, and LAN file transfers.
+            </p>
+            <div class="perm-row dim">
+              <span>Control mouse and keyboard</span>
+              <span class="m3-switch"><span class="m3-thumb"></span></span>
+            </div>
+            <div class="perm-row dim">
+              <span>Sync clipboard</span>
+              <span class="m3-switch"><span class="m3-thumb"></span></span>
+            </div>
+          {/if}
         </div>
 
-        <div class="control-stage">
-          <div class="deck-area">
-            <div class="deck-row">
-              <!-- Volume Rocker -->
-              <div class="rocker">
-                <button onclick={() => sendKey('VolumeUp')}>+</button>
-                <span>VOL</span>
-                <button onclick={() => sendKey('VolumeDown')}>−</button>
-              </div>
-
-              <!-- Sculpted Pixel Circular D-Pad -->
-              <div class="dpad-ring">
-                <button class="dp up" onclick={() => sendKey('DpadUp')}>▲</button>
-                <button class="dp down" onclick={() => sendKey('DpadDown')}>▼</button>
-                <button class="dp left" onclick={() => sendKey('DpadLeft')}>◀</button>
-                <button class="dp right" onclick={() => sendKey('DpadRight')}>▶</button>
-                <button class="dp-ok" onclick={() => sendKey('DpadCenter')}>OK</button>
-              </div>
-
-              <!-- Channel or Phone Quick Rocker -->
-              {#if activeTarget === 'tv'}
-                <div class="rocker">
-                  <button onclick={() => sendKey('ChannelUp')}>▲</button>
-                  <span>CH</span>
-                  <button onclick={() => sendKey('ChannelDown')}>▼</button>
+        <div class="coral-panel">
+          {#if status && status.pending_pairs.length > 0}
+            {@const req = status.pending_pairs[0]}
+            <div class="coral-eyebrow">
+              PAIRING CONFIRMATION{status.pairing_open ? ` · ${formatCountdown(status.pairing_remaining_secs)} LEFT` : ''}
+            </div>
+            <h2 class="coral-heading">
+              {req.device_name} wants to pair.<br />Does it show this code?
+            </h2>
+            <div class="code-giant">{formatFp(req.fingerprint)}</div>
+            <div class="coral-actions">
+              <button class="btn-coral-solid" onclick={() => resolvePendingPair(req, true)}>Approve</button>
+              <button class="btn-coral-white" onclick={() => resolvePendingPair(req, false)}>Deny</button>
+            </div>
+          {:else if status?.pairing_open}
+            <div class="coral-eyebrow">
+              PAIRING WINDOW · {formatCountdown(status.pairing_remaining_secs)} LEFT
+            </div>
+            <div class="pair-open-grid">
+              <div>
+                <h2 class="coral-heading">Enter this PIN on<br />your Phone or TV</h2>
+                <div class="code-giant">{status.pairing_pin}</div>
+                <div class="coral-meta">
+                  {status.ip}:{status.ws_port} · FP {formatFp(status.fingerprint)}
                 </div>
-              {:else}
-                <div class="rocker">
-                  <button onclick={() => sendKey('WakeUp')}>☀</button>
-                  <span>PWR</span>
-                  <button onclick={() => sendKey('Power')}>⏻</button>
+              </div>
+              {#if qrDataUrl}
+                <div class="qr-pill">
+                  <img src={qrDataUrl} alt="Pairing QR" width="120" height="120" />
                 </div>
               {/if}
-
-              <!-- Core Actions Grid -->
-              <div class="quick-grid">
-                <button class="tile-btn" onclick={() => sendKey('Back')}>Back</button>
-                <button class="tile-btn" onclick={() => sendKey('Home')}>Home</button>
-                {#if activeTarget === 'tv'}
-                  <button class="tile-btn accent" onclick={() => sendKey('Voice')}>Voice</button>
-                  <button class="tile-btn" onclick={() => sendKey('Menu')}>Menu</button>
-                  <button class="tile-btn" onclick={() => sendKey('VolumeMute')}>Mute</button>
-                  <button class="tile-btn" onclick={() => sendKey('MediaPlayPause')}>Play/Pause</button>
-                  <button class="tile-btn" onclick={() => sendKey('TvInput')}>Input</button>
-                  <button class="tile-btn" class:accent={showNumpad} onclick={() => (showNumpad = !showNumpad)}>123</button>
-                {:else}
-                  <button class="tile-btn" onclick={() => sendKey('Recents')}>Recents</button>
-                  <button class="tile-btn accent" onclick={() => sendKey('Notifications')}>Alerts</button>
-                  <button class="tile-btn" onclick={() => sendKey('VolumeMute')}>Mute</button>
-                  <button class="tile-btn" onclick={() => sendKey('MediaPlayPause')}>Play/Pause</button>
-                  <button class="tile-btn" onclick={() => sendKey('Camera')}>Camera</button>
-                  <button class="tile-btn" onclick={() => sendKey('MediaNext')}>Next</button>
-                {/if}
-              </div>
             </div>
-
-            {#if showNumpad && activeTarget === 'tv'}
-              <div class="numpad">
-                {#each ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'] as n}
-                  <button class="num-btn" onclick={() => sendKey(`Num${n}`)}>{n}</button>
-                {/each}
-              </div>
-            {/if}
-
-            <!-- Seamless Keyboard Input Bar -->
-            <div class="type-bar">
-              <input
-                type="text"
-                bind:value={remoteText}
-                onkeydown={(e) => e.key === 'Enter' && sendText()}
-                placeholder={`Type directly into ${activeTarget === 'tv' ? 'Android TV' : 'Pixel Phone'}...`}
-              />
-              <button class="btn-primary" onclick={sendText}>Send</button>
-              <button class="btn-tonal" onclick={() => sendKey('Backspace')}>⌫</button>
-              <button class="btn-tonal" onclick={() => sendKey('Return')}>↵</button>
+            <div class="coral-actions">
+              <button class="btn-coral-solid" onclick={copyPairingUri}>
+                {copiedUri ? 'Copied!' : 'Copy Pair Link'}
+              </button>
+              <button class="btn-coral-white" onclick={disablePairingMode}>Close</button>
             </div>
-          </div>
-
-          {#if screenSnap}
-            <div class="preview-card">
-              <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-              <img
-                src={screenSnap}
-                alt="Interactive screen preview"
-                class="preview-img"
-                class:phone-preview={activeTarget === 'phone'}
-                onmousedown={onSnapDown}
-                onmouseup={onSnapUp}
-                draggable="false"
-              />
-              <span class="preview-hint">Click to tap • Drag to swipe</span>
+          {:else}
+            <div class="coral-eyebrow">PAIRING CLOSED BY DEFAULT</div>
+            <h2 class="coral-heading">
+              Ready to link a<br />new device?
+            </h2>
+            <p class="coral-body">
+              Open a secure 2-minute pairing window with a fresh one-time PIN and SHA-256 fingerprint verification.
+            </p>
+            <div class="coral-actions">
+              <button class="btn-coral-solid" onclick={enablePairingMode}>Open 2-min window</button>
             </div>
           {/if}
         </div>
       </section>
 
-    {:else if activeTab === 'files'}
-      <section class="expressive-card">
-        <div class="section-head">
-          <div>
-            <h2>Instant LAN File Share</h2>
-            <p class="sub">Direct Wi-Fi transfer with zero cloud uploads</p>
+    {:else if activeTab === 'control'}
+      <header class="sub-header">
+        <div>
+          <div class="eyebrow">REMOTE CONTROL</div>
+          <h2>Control your devices</h2>
+        </div>
+        <div class="connected-seg">
+          <button
+            class="seg-left"
+            class:seg-active={activeTarget === 'tv'}
+            onclick={() => { activeTarget = 'tv'; screenSnap = ''; }}
+          >Android TV</button>
+          <button
+            class="seg-right"
+            class:seg-active={activeTarget === 'phone'}
+            onclick={() => { activeTarget = 'phone'; screenSnap = ''; }}
+          >Phone</button>
+        </div>
+      </header>
+
+      <div class="control-layout">
+        <div class="surface-card">
+          <div class="card-top">
+            <h3>{activeTarget === 'tv' ? (tvDevice()?.model ?? 'Android TV') : (phoneDevice()?.model ?? 'Pixel Phone')}</h3>
+            <button class="btn-primary-sm" onclick={openMirror}>60fps Live Mirror</button>
           </div>
-          <button class="btn-tonal" onclick={openFolder}>Open Downloads Folder</button>
+
+          <div class="dpad-cluster">
+            <div></div>
+            <button class="key-circle" onclick={() => sendKey('DpadUp')}>▲</button>
+            <div></div>
+            <button class="key-circle" onclick={() => sendKey('DpadLeft')}>◀</button>
+            <button class="key-ok" onclick={() => sendKey('DpadCenter')}>OK</button>
+            <button class="key-circle" onclick={() => sendKey('DpadRight')}>▶</button>
+            <div></div>
+            <button class="key-circle" onclick={() => sendKey('DpadDown')}>▼</button>
+            <div></div>
+          </div>
+
+          <div class="pill-row">
+            <button class="btn-soft" onclick={() => sendKey('Back')}>Back</button>
+            <button class="btn-soft" onclick={() => sendKey('Home')}>Home</button>
+            <button class="btn-soft" onclick={() => sendKey('MediaPlayPause')}>Play / Pause</button>
+            <button class="btn-soft" onclick={() => sendKey('Menu')}>Menu</button>
+            <button class="btn-soft" onclick={() => sendKey('Voice')}>Voice</button>
+            <button class="btn-soft" onclick={() => sendKey('VolumeDown')}>Vol −</button>
+            <button class="btn-soft" onclick={() => sendKey('VolumeUp')}>Vol +</button>
+            <button class="btn-soft" onclick={() => sendKey('VolumeMute')}>Mute</button>
+            {#if activeTarget === 'tv'}
+              <button class="btn-soft" onclick={() => sendKey('ChannelDown')}>Ch −</button>
+              <button class="btn-soft" onclick={() => sendKey('ChannelUp')}>Ch +</button>
+              <button class="btn-soft" onclick={() => (showNumpad = !showNumpad)}>123</button>
+            {:else}
+              <button class="btn-soft" onclick={() => sendKey('Recents')}>Recents</button>
+              <button class="btn-soft" onclick={() => sendKey('Notifications')}>Shade</button>
+            {/if}
+          </div>
+
+          {#if showNumpad && activeTarget === 'tv'}
+            <div class="numpad-grid">
+              {#each ['1','2','3','4','5','6','7','8','9','0'] as n}
+                <button class="btn-soft" onclick={() => sendKey(`Num${n}`)}>{n}</button>
+              {/each}
+            </div>
+          {/if}
+
+          <form class="text-send-row" onsubmit={(e) => { e.preventDefault(); sendText(); }}>
+            <input
+              type="text"
+              bind:value={remoteText}
+              placeholder={`Type directly on ${activeTarget === 'tv' ? 'Android TV' : 'Phone'}...`}
+            />
+            <button type="submit" class="btn-primary-sm">Send</button>
+          </form>
         </div>
 
-        <div class="file-picker-bar">
-          <button class="btn-tonal" onclick={browseFile}>Choose File</button>
+        <div class="right-col">
+          <div class="surface-card">
+            <div class="card-top">
+              <h3>Quick Apps</h3>
+            </div>
+            <div class="apps-wrap">
+              {#each activeTarget === 'tv' ? tvApps : phoneApps as app}
+                <button
+                  class="app-chip"
+                  style={`background:${app.bg};color:${app.fg}`}
+                  onclick={() => launchApp(app.pkg, app.name)}
+                >{app.name}</button>
+              {/each}
+            </div>
+          </div>
+
+          <div class="surface-card">
+            <div class="card-top">
+              <h3>Interactive Preview</h3>
+              <button class="btn-soft" onclick={refreshSnapshot} disabled={loadingSnap}>
+                {loadingSnap ? 'Capturing...' : 'Refresh Screen'}
+              </button>
+            </div>
+            {#if screenSnap}
+              <img
+                src={screenSnap}
+                alt="Device Screen"
+                class="preview-img"
+                onpointerdown={onScreenPointerDown}
+                onpointerup={onScreenPointerUp}
+              />
+            {:else}
+              <p class="muted-copy">Click Refresh Screen to tap/swipe directly, or launch 60fps Live Mirror.</p>
+            {/if}
+          </div>
+        </div>
+      </div>
+
+    {:else if activeTab === 'files'}
+      <header class="sub-header">
+        <div>
+          <div class="eyebrow">LAN FILE DROP & CAST</div>
+          <h2>Files & media</h2>
+        </div>
+        <button class="btn-secondary-xl" onclick={openFolder}>Open Downloads</button>
+      </header>
+
+      <div class="surface-card">
+        <div class="file-drop-row">
           <input
             type="text"
             bind:value={selectedFilePath}
-            placeholder="Pick any photo, video, APK, or document..."
+            placeholder="Pick any file to send or cast over local Wi-Fi..."
           />
-          <select bind:value={castMediaType}>
+          <button class="btn-soft" onclick={browseFile}>Browse</button>
+          <select bind:value={castMediaType} class="media-select">
             <option value="video">Video</option>
             <option value="audio">Audio</option>
             <option value="image">Image</option>
           </select>
         </div>
-
-        <div class="send-hero-row">
-          <button class="hero-send" onclick={() => sendFileTo('phone')} disabled={sendingFile}>
-            <span class="hero-title">Send to Pixel</span>
-            <span class="hero-sub">Downloads/Ecosystem</span>
-          </button>
-          <button class="hero-send" onclick={() => sendFileTo('tv')} disabled={sendingFile}>
-            <span class="hero-title">Send to Android TV</span>
-            <span class="hero-sub">Downloads/Ecosystem</span>
-          </button>
-          <button class="hero-send cast" onclick={() => castFile()}>
-            <span class="hero-title">Cast Live to TV</span>
-            <span class="hero-sub">Instant LAN stream</span>
-          </button>
+        <div class="pill-row" style="margin-top: 14px;">
+          <button class="btn-primary-sm" disabled={sendingFile} onclick={() => sendFileTo('phone')}>Send to Phone</button>
+          <button class="btn-coral-sm" disabled={sendingFile} onclick={() => sendFileTo('tv')}>Send to TV</button>
+          <button class="btn-teal-sm" onclick={() => castFile()}>Cast to TV</button>
         </div>
-      </section>
-
-      <section class="expressive-card">
-        <div class="section-head">
-          <h2>Shared & Received Files ({receivedFiles.length})</h2>
-        </div>
-        {#if receivedFiles.length === 0}
-          <p class="empty">Files sent from your Pixel appear here automatically.</p>
-        {:else}
-          <ul class="m3-list">
-            {#each receivedFiles as f}
-              <li>
-                <div class="list-info">
-                  <strong>{f.name}</strong>
-                  <span>{formatBytes(f.size_bytes)}</span>
-                </div>
-                <div class="list-actions">
-                  <button class="btn-tonal" onclick={() => { selectedFilePath = f.path; sendFileTo('tv'); }}>
-                    Send to TV
-                  </button>
-                  <button class="btn-tonal" onclick={() => castFile(f.path)}>Cast</button>
-                </div>
-              </li>
-            {/each}
-          </ul>
-        {/if}
-      </section>
-
-    {:else}
-      {#if status && status.pending_pairs.length > 0}
-        <section class="expressive-card confirm-banner">
-          {#each status.pending_pairs as req}
-            <div class="confirm-row">
-              <div>
-                <h2>Confirm Pairing: {req.device_name}?</h2>
-                <p class="sub">
-                  SHA-256 Fingerprint: <code>{req.fingerprint}</code> ({req.device_type})
-                </p>
-              </div>
-              <div class="list-actions">
-                <button class="btn-tonal" onclick={() => resolvePendingPair(req, false)}>Deny</button>
-                <button class="btn-primary" onclick={() => resolvePendingPair(req, true)}>Approve</button>
-              </div>
-            </div>
-          {/each}
-        </section>
-      {/if}
-
-      <div class="two-col">
-        <section class="expressive-card">
-          <div class="section-head">
-            <h2>Pair New Device</h2>
-            {#if status?.pairing_open}
-              <div class="list-actions">
-                <button class="btn-tonal" onclick={rotatePin}>New PIN</button>
-                <button class="btn-tonal" onclick={disablePairingMode}>Close</button>
-              </div>
-            {:else}
-              <button class="btn-primary" onclick={enablePairingMode}>Enable Pairing (2 min)</button>
-            {/if}
-          </div>
-
-          {#if status?.pairing_open}
-            <div class="pair-flex">
-              <div class="pin-display">
-                <span class="sub">
-                  Pairing Open • {formatCountdown(status.pairing_remaining_secs)} remaining
-                </span>
-                <div class="pin-digits">{status.pairing_pin}</div>
-                <p class="sub" style="margin-top:8px">
-                  {status.ip}:{status.ws_port} • FP: <code>{status.fingerprint}</code>
-                </p>
-                <button class="btn-tonal" style="margin-top:10px" onclick={copyPairingUri}>
-                  {copiedUri ? 'Copied!' : 'Copy Pair Link'}
-                </button>
-              </div>
-              {#if qrDataUrl}
-                <div class="qr-card">
-                  <img src={qrDataUrl} alt="Pairing QR" width="136" height="136" />
-                </div>
-              {/if}
-            </div>
-          {:else}
-            <p class="empty">
-              Pairing is closed by default. Click <strong>Enable Pairing (2 min)</strong> to generate a temporary PIN and QR code with fingerprint <code>{status?.fingerprint ?? '...'}</code>.
-            </p>
-          {/if}
-        </section>
-
-        <section class="expressive-card">
-          <div class="section-head">
-            <h2>Paired Devices ({status?.paired_peers.length ?? 0})</h2>
-          </div>
-          {#if status && status.paired_peers.length > 0}
-            <ul class="m3-list">
-              {#each status.paired_peers as peer}
-                <li class="peer-row">
-                  <div class="list-info">
-                    <strong>{peer.device_name}</strong>
-                    <span>{peer.device_type} • FP: <code>{peer.fingerprint || 'legacy'}</code></span>
-                  </div>
-                  <div class="list-actions">
-                    <button
-                      class={peer.permissions.input ? 'perm-chip on' : 'perm-chip'}
-                      onclick={() => togglePeerPerm(peer, 'input')}
-                    >Input</button>
-                    <button
-                      class={peer.permissions.clipboard ? 'perm-chip on' : 'perm-chip'}
-                      onclick={() => togglePeerPerm(peer, 'clipboard')}
-                    >Clip</button>
-                    <button
-                      class={peer.permissions.files ? 'perm-chip on' : 'perm-chip'}
-                      onclick={() => togglePeerPerm(peer, 'files')}
-                    >Files</button>
-                    <button class="btn-revoke" onclick={() => revokePeer(peer)}>Revoke</button>
-                  </div>
-                </li>
-              {/each}
-            </ul>
-          {:else}
-            <p class="empty">No paired devices yet.</p>
-          {/if}
-        </section>
       </div>
 
-      <section class="expressive-card" style="margin-top: 16px;">
-        <div class="section-head">
-          <h2>Phone Notifications</h2>
-          {#if status && status.recent_notifications.length > 0}
-            <button class="btn-tonal" onclick={clearNotifications}>Clear</button>
+      <div class="surface-card">
+        <h3>Shared & Received Files ({receivedFiles.length})</h3>
+        {#if receivedFiles.length === 0}
+          <p class="muted-copy">Files sent from your Phone appear here automatically.</p>
+        {:else}
+          <div class="files-list">
+            {#each receivedFiles as f}
+              <div class="file-item">
+                <div>
+                  <strong>{f.name}</strong>
+                  <div class="file-meta">{formatBytes(f.size_bytes)}</div>
+                </div>
+                <div class="pill-row">
+                  <button class="btn-soft" onclick={() => { selectedFilePath = f.path; sendFileTo('tv'); }}>Send to TV</button>
+                  <button class="btn-soft" onclick={() => castFile(f.path)}>Cast</button>
+                </div>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </div>
+
+    {:else}
+      <header class="sub-header">
+        <div>
+          <div class="eyebrow">ENCRYPTION & ACCESS</div>
+          <h2>Security & alerts</h2>
+        </div>
+        {#if status?.pairing_open}
+          <button class="btn-coral-sm" onclick={disablePairingMode}>
+            Close Pairing ({formatCountdown(status.pairing_remaining_secs)})
+          </button>
+        {:else}
+          <button class="btn-primary-xl" onclick={enablePairingMode}>Enable Pairing (2 min)</button>
+        {/if}
+      </header>
+
+      <div class="hub-bottom">
+        <div class="surface-card">
+          <h3>Paired Devices ({status?.paired_peers.length ?? 0})</h3>
+          {#if status && status.paired_peers.length > 0}
+            <div class="files-list">
+              {#each status.paired_peers as peer}
+                <div class="peer-card">
+                  <div>
+                    <strong>{peer.device_name}</strong>
+                    <div class="file-meta">{peer.device_type} · SHA-256 {formatFp(peer.fingerprint)}</div>
+                  </div>
+                  <div class="pill-row">
+                    <button class="perm-pill" class:on={peer.permissions.input} onclick={() => togglePeerPerm(peer, 'input')}>Input</button>
+                    <button class="perm-pill" class:on={peer.permissions.clipboard} onclick={() => togglePeerPerm(peer, 'clipboard')}>Clip</button>
+                    <button class="perm-pill" class:on={peer.permissions.files} onclick={() => togglePeerPerm(peer, 'files')}>Files</button>
+                    <button class="btn-revoke-pill" onclick={() => revokePeer(peer)}>Revoke</button>
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {:else}
+            <p class="muted-copy">No paired devices yet. Open Pairing Mode to link your Phone or TV.</p>
           {/if}
         </div>
-        {#if status && status.recent_notifications.length > 0}
-          <ul class="m3-list">
-            {#each status.recent_notifications as n}
-              <li class="notif-item">
-                <div class="notif-meta">
-                  <strong>{n.app_name}</strong>
-                  <span>{new Date(n.timestamp).toLocaleTimeString()}</span>
+
+        <div class="surface-card">
+          <div class="card-top">
+            <h3>Phone Notifications</h3>
+            {#if status && status.recent_notifications.length > 0}
+              <button class="btn-soft" onclick={clearNotifications}>Clear</button>
+            {/if}
+          </div>
+          {#if status && status.recent_notifications.length > 0}
+            <div class="files-list">
+              {#each status.recent_notifications as n}
+                <div class="notif-card">
+                  <div class="notif-head">
+                    <strong>{n.app_name}</strong>
+                    <span>{new Date(n.timestamp).toLocaleTimeString()}</span>
+                  </div>
+                  <div class="notif-title">{n.title}</div>
+                  {#if n.body}<div class="file-meta">{n.body}</div>{/if}
                 </div>
-                <div class="notif-title">{n.title}</div>
-                {#if n.body}<div class="sub">{n.body}</div>{/if}
-              </li>
-            {/each}
-          </ul>
-        {:else}
-          <p class="empty">Phone notifications mirror here and pop up on your Android TV automatically.</p>
-        {/if}
-      </section>
+              {/each}
+            </div>
+          {:else}
+            <p class="muted-copy">Phone notifications mirror here over your encrypted channel.</p>
+          {/if}
+        </div>
+      </div>
     {/if}
   </main>
 
@@ -692,563 +834,666 @@
 </div>
 
 <style>
-  .app {
-    min-height: 100vh;
-    max-width: 1020px;
-    margin: 0 auto;
-    padding: 20px 24px 36px;
+  .shell {
     display: flex;
-    flex-direction: column;
-    gap: 18px;
+    min-height: 100vh;
+    background: var(--m3-canvas);
+    color: var(--m3-ink);
   }
 
-  .topbar {
+  .rail {
+    width: 96px;
+    padding: 32px 0;
     display: flex;
+    flex-direction: column;
     align-items: center;
+    gap: 22px;
+    flex: none;
+  }
+
+  .rail-item {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    border: 0;
+    background: transparent;
+    color: var(--m3-ink);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    padding: 0;
+  }
+
+  .rail-item.active {
+    font-weight: 800;
+  }
+
+  .rail-pill {
+    width: 64px;
+    height: 40px;
+    border-radius: 20px;
+    display: grid;
+    place-items: center;
+    color: var(--m3-ink-muted);
+    transition: background-color 200ms var(--m3-ease), color 200ms var(--m3-ease), transform 220ms var(--m3-spring);
+  }
+
+  .rail-item:hover .rail-pill {
+    background: rgba(63, 67, 176, 0.12);
+  }
+
+  .rail-item.active .rail-pill {
+    background: var(--m3-primary);
+    color: #fff;
+  }
+
+  .workspace {
+    flex: 1;
+    padding: 32px 36px 32px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+    min-width: 0;
+  }
+
+  .hero {
+    display: flex;
     justify-content: space-between;
-    gap: 16px;
+    align-items: flex-end;
+    gap: 20px;
     flex-wrap: wrap;
   }
 
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 14px;
-  }
-
-  .logo-dot {
-    width: 42px;
-    height: 42px;
-    border-radius: 16px;
-    background: linear-gradient(135deg, var(--md-primary), #6dd58c);
-    box-shadow: 0 6px 20px rgba(168, 199, 250, 0.22);
+  .eyebrow {
+    font-size: 13px;
+    font-weight: 800;
+    letter-spacing: 0.1em;
+    color: var(--m3-primary);
   }
 
   h1 {
-    margin: 0;
-    font-size: 1.45rem;
-    font-weight: 700;
-    letter-spacing: -0.02em;
+    margin: 6px 0 0;
+    font-size: 56px;
+    line-height: 1;
+    font-weight: 900;
+    letter-spacing: -0.03em;
   }
 
   h2 {
-    margin: 0;
-    font-size: 1.12rem;
-    font-weight: 600;
-    letter-spacing: -0.01em;
+    margin: 0 0 8px;
+    font-size: 24px;
+    font-weight: 900;
+    letter-spacing: -0.02em;
   }
 
-  .sub {
-    margin: 4px 0 0;
-    color: var(--md-on-surface-variant);
-    font-size: 0.84rem;
-  }
-
-  .live-pills {
-    display: flex;
-    gap: 6px;
-    margin-top: 5px;
-    flex-wrap: wrap;
-  }
-
-  .chip {
-    font-size: 0.72rem;
-    font-weight: 600;
-    padding: 3px 10px;
-    border-radius: var(--radius-pill);
-    background: var(--md-surface-container);
-    color: var(--md-on-surface-variant);
-  }
-
-  .chip.online {
-    background: var(--md-tertiary-container);
-    color: var(--md-on-tertiary-container);
-  }
-
-  .nav-pill {
-    display: inline-flex;
-    background: var(--md-surface-low);
-    padding: 5px;
-    border-radius: var(--radius-pill);
-    gap: 4px;
-  }
-
-  .nav-pill button {
-    border: none;
-    background: transparent;
-    color: var(--md-on-surface-variant);
-    padding: 10px 18px;
-    border-radius: var(--radius-pill);
-    font-weight: 600;
-    font-size: 0.86rem;
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    transition: background 180ms ease, color 180ms ease;
-  }
-
-  .nav-pill button.active {
-    background: var(--md-primary-container);
-    color: var(--md-on-primary-container);
-  }
-
-  .count-dot {
-    background: var(--md-primary);
-    color: var(--md-on-primary);
-    font-size: 0.7rem;
-    padding: 1px 6px;
-    border-radius: var(--radius-pill);
-  }
-
-  .content {
-    display: flex;
-    flex-direction: column;
-    gap: 16px;
-  }
-
-  .expressive-card {
-    background: var(--md-surface-container);
-    border-radius: var(--radius-xl);
-    padding: 22px;
-  }
-
-  .section-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 16px;
-    flex-wrap: wrap;
-  }
-
-  .device-switcher {
-    display: inline-flex;
-    background: var(--md-surface-low);
-    padding: 4px;
-    border-radius: var(--radius-pill);
-    gap: 4px;
-  }
-
-  .seg-btn {
-    border: none;
-    background: transparent;
-    color: var(--md-on-surface-variant);
-    padding: 9px 18px;
-    border-radius: var(--radius-pill);
-    font-weight: 600;
-    font-size: 0.86rem;
-    cursor: pointer;
-    transition: all 180ms ease;
-  }
-
-  .seg-btn.selected {
-    background: var(--md-primary);
-    color: var(--md-on-primary);
+  h3 {
+    margin: 0 0 10px;
+    font-size: 19px;
+    font-weight: 800;
   }
 
   .hero-actions {
     display: flex;
-    gap: 8px;
+    gap: 12px;
   }
 
-  .btn-primary {
-    border: none;
-    background: var(--md-primary);
-    color: var(--md-on-primary);
-    padding: 10px 18px;
-    border-radius: var(--radius-pill);
-    font-weight: 600;
-    font-size: 0.86rem;
+  .btn-primary-xl {
+    height: 56px;
+    padding: 0 30px;
+    border: 0;
+    border-radius: 28px;
+    background: var(--m3-primary);
+    color: #fff;
+    font-size: 16px;
+    font-weight: 800;
     cursor: pointer;
-    transition: transform 120ms ease, filter 150ms ease;
   }
 
-  .btn-primary:hover { filter: brightness(1.06); }
-  .btn-primary:active { transform: scale(0.97); }
-
-  .btn-tonal {
-    border: none;
-    background: var(--md-secondary-container);
-    color: var(--md-on-secondary-container);
-    padding: 10px 16px;
-    border-radius: var(--radius-pill);
-    font-weight: 600;
-    font-size: 0.84rem;
+  .btn-secondary-xl {
+    height: 56px;
+    padding: 0 26px;
+    border: 0;
+    border-radius: 28px;
+    background: var(--m3-primary-container);
+    color: var(--m3-on-primary-container);
+    font-size: 16px;
+    font-weight: 800;
     cursor: pointer;
-    transition: transform 120ms ease, background 150ms ease;
   }
 
-  .btn-tonal:hover { background: var(--md-surface-highest); }
-  .btn-tonal:active { transform: scale(0.97); }
-
-  .apps-row {
-    display: flex;
-    gap: 8px;
-    overflow-x: auto;
-    padding-bottom: 4px;
-    margin-bottom: 18px;
-  }
-
-  .app-pill {
-    border: none;
-    padding: 9px 16px;
-    border-radius: var(--radius-pill);
-    font-weight: 600;
-    font-size: 0.82rem;
-    cursor: pointer;
-    white-space: nowrap;
-    transition: transform 120ms ease, filter 150ms ease;
-  }
-
-  .app-pill:hover { filter: brightness(1.12); }
-  .app-pill:active { transform: scale(0.95); }
-
-  .control-stage {
-    display: flex;
+  .device-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 20px;
-    align-items: flex-start;
   }
 
-  .deck-area {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .deck-row {
-    display: flex;
-    align-items: center;
-    gap: 18px;
-    flex-wrap: wrap;
-  }
-
-  .rocker {
-    width: 60px;
-    background: var(--md-surface-high);
-    border-radius: var(--radius-pill);
-    padding: 6px 0;
+  .device-card {
+    border: 0;
+    text-align: left;
+    border-radius: 44px;
+    padding: 26px 28px;
     display: flex;
     flex-direction: column;
-    align-items: center;
+    gap: 12px;
+    cursor: pointer;
+    position: relative;
+  }
+
+  .device-card:hover {
+    transform: translateY(-2px);
+  }
+
+  .device-card.selected-card {
+    box-shadow: 0 0 0 4px rgba(63, 67, 176, 0.35);
+  }
+
+  .card-indigo {
+    background: var(--m3-primary);
+    color: #fff;
+    cursor: default;
+  }
+
+  .card-coral {
+    background: var(--m3-coral-container);
+    color: var(--m3-on-coral-container);
+  }
+
+  .card-teal {
+    background: var(--m3-teal-container);
+    color: var(--m3-on-teal-container);
+  }
+
+  .blob {
+    width: 72px;
+    height: 72px;
+    display: grid;
+    place-items: center;
+  }
+
+  .blob-pc {
+    border-radius: 62% 38% 55% 45% / 50% 60% 40% 50%;
+    background: var(--m3-primary-soft);
+  }
+
+  .blob-phone {
+    border-radius: 40% 60% 45% 55% / 60% 40% 60% 40%;
+    background: var(--m3-coral);
+  }
+
+  .blob-tv {
+    border-radius: 50% 50% 38% 62% / 45% 55% 45% 55%;
+    background: var(--m3-teal);
+  }
+
+  .device-title {
+    font-size: 28px;
+    font-weight: 900;
+    letter-spacing: -0.02em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .device-sub {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--m3-primary-soft);
+  }
+
+  .coral-muted { color: var(--m3-coral-muted); }
+  .teal-muted { color: var(--m3-teal-muted); }
+
+  .device-badge {
+    align-self: flex-start;
+    padding: 8px 14px;
+    border-radius: 14px;
+    font-size: 13px;
+    font-weight: 800;
+  }
+
+  .badge-indigo { background: var(--m3-primary-soft); color: var(--m3-on-primary-container); }
+  .badge-white-coral { background: #fff; color: var(--m3-on-coral-container); }
+  .badge-white-teal { background: #fff; color: var(--m3-on-teal-container); }
+
+  .hub-bottom {
+    display: grid;
+    grid-template-columns: 1.1fr 1fr;
+    gap: 20px;
+    flex: 1;
+  }
+
+  .surface-card {
+    background: var(--m3-surface);
+    border-radius: 40px;
+    padding: 26px 30px;
+    display: flex;
+    flex-direction: column;
     gap: 8px;
   }
 
-  .rocker button {
-    width: 46px;
-    height: 46px;
-    border: none;
-    border-radius: 50%;
-    background: transparent;
-    color: var(--md-on-surface);
-    font-size: 1.25rem;
-    font-weight: 600;
-    cursor: pointer;
-  }
-
-  .rocker button:hover { background: var(--md-surface-highest); }
-  .rocker span { font-size: 0.7rem; font-weight: 700; color: var(--md-on-surface-variant); }
-
-  .dpad-ring {
-    position: relative;
-    width: 184px;
-    height: 184px;
-    border-radius: 50%;
-    background: var(--md-surface-high);
+  .perm-row {
     display: flex;
     align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
+    justify-content: space-between;
+    height: 60px;
+    font-size: 17px;
+    font-weight: 600;
   }
 
-  .dp {
+  .perm-row.dim {
+    opacity: 0.45;
+  }
+
+  .m3-switch {
+    width: 60px;
+    height: 34px;
+    border: 2px solid var(--m3-outline);
+    border-radius: 17px;
+    background: #fff;
+    padding: 0;
+    position: relative;
+    cursor: pointer;
+    flex: none;
+  }
+
+  .m3-switch.on {
+    border-color: var(--m3-primary);
+    background: var(--m3-primary);
+  }
+
+  .m3-thumb {
     position: absolute;
-    width: 46px;
-    height: 46px;
-    border: none;
-    border-radius: 50%;
-    background: transparent;
-    color: var(--md-on-surface);
-    font-size: 1rem;
+    top: 7px;
+    left: 6px;
+    width: 16px;
+    height: 16px;
+    border-radius: 12px;
+    background: var(--m3-outline);
+    transition: all 220ms var(--m3-spring);
+  }
+
+  .m3-switch.on .m3-thumb {
+    top: 3px;
+    left: 30px;
+    width: 24px;
+    height: 24px;
+    background: #fff;
+  }
+
+  .coral-panel {
+    background: var(--m3-coral-container);
+    color: var(--m3-on-coral-container);
+    border-radius: 40px;
+    padding: 26px 30px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .coral-eyebrow {
+    font-size: 13px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    color: var(--m3-coral-muted);
+  }
+
+  .coral-heading {
+    margin: 0;
+    font-size: 26px;
+    font-weight: 900;
+    line-height: 1.15;
+  }
+
+  .coral-body {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--m3-coral-muted);
+    line-height: 1.45;
+  }
+
+  .code-giant {
+    font-size: 42px;
+    font-weight: 900;
+    letter-spacing: 0.06em;
+    color: var(--m3-coral);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .coral-meta {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--m3-coral-muted);
+  }
+
+  .pair-open-grid {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 14px;
+  }
+
+  .qr-pill {
+    background: #fff;
+    padding: 10px;
+    border-radius: 24px;
+    flex: none;
+  }
+
+  .coral-actions {
+    display: flex;
+    gap: 12px;
+    margin-top: auto;
+  }
+
+  .btn-coral-solid {
+    flex: 1;
+    height: 54px;
+    border: 0;
+    border-radius: 27px;
+    background: var(--m3-coral);
+    color: #fff;
+    font-size: 16px;
+    font-weight: 800;
     cursor: pointer;
   }
 
-  .dp:hover { background: var(--md-surface-highest); }
-  .dp.up { top: 8px; }
-  .dp.down { bottom: 8px; }
-  .dp.left { left: 8px; }
-  .dp.right { right: 8px; }
+  .btn-coral-white {
+    flex: 1;
+    height: 54px;
+    border: 0;
+    border-radius: 27px;
+    background: #fff;
+    color: var(--m3-on-coral-container);
+    font-size: 16px;
+    font-weight: 800;
+    cursor: pointer;
+  }
 
-  .dp-ok {
-    width: 68px;
-    height: 68px;
-    border: none;
-    border-radius: 50%;
-    background: var(--md-primary);
-    color: var(--md-on-primary);
-    font-size: 0.95rem;
+  /* Secondary tabs */
+  .sub-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 16px;
+  }
+
+  .sub-header h2 {
+    font-size: 38px;
+    margin: 4px 0 0;
+  }
+
+  .connected-seg {
+    display: flex;
+    gap: 4px;
+  }
+
+  .seg-left,
+  .seg-right {
+    height: 48px;
+    padding: 0 24px;
+    border: 0;
+    background: #fff;
+    color: var(--m3-ink);
+    font-size: 15px;
+    font-weight: 800;
+    cursor: pointer;
+  }
+
+  .seg-left { border-radius: 24px 10px 10px 24px; }
+  .seg-right { border-radius: 10px 24px 24px 10px; }
+
+  .seg-active {
+    background: var(--m3-primary);
+    color: #fff;
+  }
+
+  .control-layout {
+    display: grid;
+    grid-template-columns: 1.05fr 1fr;
+    gap: 20px;
+  }
+
+  .right-col {
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+
+  .card-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .dpad-cluster {
+    display: grid;
+    grid-template-columns: repeat(3, 62px);
+    gap: 8px;
+    justify-content: center;
+    margin: 8px 0 12px;
+  }
+
+  .key-circle {
+    height: 58px;
+    border: 0;
+    border-radius: 22px;
+    background: var(--m3-surface-soft);
+    color: var(--m3-ink);
+    font-size: 18px;
+    font-weight: 800;
+    cursor: pointer;
+  }
+
+  .key-ok {
+    height: 58px;
+    border: 0;
+    border-radius: 29px;
+    background: var(--m3-primary);
+    color: #fff;
+    font-size: 16px;
+    font-weight: 900;
+    cursor: pointer;
+  }
+
+  .pill-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .btn-soft {
+    height: 40px;
+    padding: 0 16px;
+    border: 0;
+    border-radius: 20px;
+    background: var(--m3-surface-soft);
+    color: var(--m3-ink);
+    font-size: 14px;
     font-weight: 700;
     cursor: pointer;
-    box-shadow: 0 4px 14px rgba(168, 199, 250, 0.25);
   }
 
-  .dp-ok:active { transform: scale(0.94); }
+  .btn-primary-sm {
+    height: 42px;
+    padding: 0 18px;
+    border: 0;
+    border-radius: 21px;
+    background: var(--m3-primary);
+    color: #fff;
+    font-size: 14px;
+    font-weight: 800;
+    cursor: pointer;
+  }
 
-  .quick-grid {
+  .btn-coral-sm {
+    height: 42px;
+    padding: 0 18px;
+    border: 0;
+    border-radius: 21px;
+    background: var(--m3-coral);
+    color: #fff;
+    font-size: 14px;
+    font-weight: 800;
+    cursor: pointer;
+  }
+
+  .btn-teal-sm {
+    height: 42px;
+    padding: 0 18px;
+    border: 0;
+    border-radius: 21px;
+    background: var(--m3-teal);
+    color: #fff;
+    font-size: 14px;
+    font-weight: 800;
+    cursor: pointer;
+  }
+
+  .numpad-grid {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 8px;
+    margin-top: 8px;
+  }
+
+  .text-send-row,
+  .file-drop-row {
+    display: flex;
+    gap: 8px;
+    margin-top: 10px;
+  }
+
+  input[type='text'],
+  .media-select {
     flex: 1;
-    min-width: 240px;
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px;
-  }
-
-  .tile-btn {
-    border: none;
-    background: var(--md-surface-high);
-    color: var(--md-on-surface);
-    padding: 13px 12px;
-    border-radius: var(--radius-lg);
+    height: 44px;
+    padding: 0 16px;
+    border: 0;
+    border-radius: 22px;
+    background: var(--m3-surface-soft);
+    color: var(--m3-ink);
+    font-size: 14px;
     font-weight: 600;
-    font-size: 0.85rem;
-    cursor: pointer;
-    transition: background 140ms ease, transform 100ms ease;
   }
 
-  .tile-btn:hover { background: var(--md-surface-highest); }
-  .tile-btn:active { transform: scale(0.96); }
-  .tile-btn.accent {
-    background: var(--md-primary-container);
-    color: var(--md-on-primary-container);
+  .media-select {
+    flex: 0 0 110px;
   }
 
-  .numpad {
-    display: grid;
-    grid-template-columns: repeat(10, minmax(0, 1fr));
-    gap: 8px;
-    margin-top: 14px;
-  }
-
-  .num-btn {
-    border: none;
-    background: var(--md-surface-low);
-    color: var(--md-on-surface);
-    padding: 11px 0;
-    border-radius: var(--radius-md);
-    font-weight: 600;
-    cursor: pointer;
-  }
-
-  .num-btn:hover { background: var(--md-surface-highest); }
-
-  .type-bar {
+  .apps-wrap {
     display: flex;
+    flex-wrap: wrap;
     gap: 8px;
-    margin-top: 16px;
   }
 
-  input,
-  select {
-    background: var(--md-surface-low);
-    color: var(--md-on-surface);
-    border: 1px solid var(--md-outline-variant);
-    border-radius: var(--radius-pill);
-    padding: 11px 16px;
-    font-size: 0.88rem;
-    outline: none;
-  }
-
-  input:focus { border-color: var(--md-primary); }
-  input { flex: 1; min-width: 0; }
-
-  .preview-card {
-    background: var(--md-surface-low);
-    border-radius: var(--radius-lg);
-    padding: 10px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 6px;
+  .app-chip {
+    height: 40px;
+    padding: 0 16px;
+    border: 0;
+    border-radius: 20px;
+    font-size: 14px;
+    font-weight: 800;
+    cursor: pointer;
   }
 
   .preview-img {
-    display: block;
-    max-width: 300px;
+    width: 100%;
     max-height: 260px;
-    border-radius: var(--radius-md);
+    object-fit: contain;
+    border-radius: 24px;
+    background: #1b1b24;
     cursor: crosshair;
   }
 
-  .preview-img.phone-preview {
-    max-width: 165px;
-    max-height: 340px;
-  }
-
-  .preview-hint {
-    font-size: 0.72rem;
-    color: var(--md-on-surface-variant);
-  }
-
-  .file-picker-bar {
-    display: flex;
-    gap: 10px;
-    margin-bottom: 16px;
-  }
-
-  .send-hero-row {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 12px;
-  }
-
-  .hero-send {
-    border: none;
-    background: var(--md-primary-container);
-    color: var(--md-on-primary-container);
-    border-radius: var(--radius-lg);
-    padding: 18px 16px;
-    text-align: left;
-    cursor: pointer;
+  .files-list {
     display: flex;
     flex-direction: column;
-    gap: 4px;
-    transition: transform 130ms ease, filter 150ms ease;
-  }
-
-  .hero-send.cast {
-    background: var(--md-tertiary-container);
-    color: var(--md-on-tertiary-container);
-  }
-
-  .hero-send:hover { filter: brightness(1.1); }
-  .hero-send:active { transform: scale(0.98); }
-  .hero-title { font-size: 0.98rem; font-weight: 700; }
-  .hero-sub { font-size: 0.78rem; opacity: 0.8; }
-
-  .m3-list {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: grid;
     gap: 10px;
-    max-height: 260px;
-    overflow-y: auto;
   }
 
-  .m3-list li {
-    background: var(--md-surface-low);
-    border-radius: var(--radius-lg);
-    padding: 12px 16px;
+  .file-item,
+  .peer-card,
+  .notif-card {
+    background: var(--m3-surface-soft);
+    border-radius: 24px;
+    padding: 14px 18px;
     display: flex;
-    align-items: center;
     justify-content: space-between;
+    align-items: center;
     gap: 12px;
+    flex-wrap: wrap;
   }
 
-  .m3-list li.notif-item {
+  .notif-card {
     display: block;
   }
 
-  .list-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-  .list-info strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .list-info span { font-size: 0.78rem; color: var(--md-on-surface-variant); }
-  .list-actions { display: flex; gap: 8px; }
-
-  .two-col {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 16px;
-  }
-
-  .pair-flex {
+  .notif-head {
     display: flex;
     justify-content: space-between;
-    align-items: center;
-    gap: 16px;
-  }
-
-  .pin-digits {
-    font-size: 2.1rem;
-    font-weight: 700;
-    letter-spacing: 0.2em;
-    color: var(--md-primary);
-    font-family: ui-monospace, monospace;
-    margin-top: 4px;
-  }
-
-  .qr-card {
-    background: var(--md-surface-low);
-    padding: 10px;
-    border-radius: var(--radius-lg);
-  }
-
-  .notif-meta {
-    display: flex;
-    justify-content: space-between;
-    font-size: 0.78rem;
-    color: var(--md-primary);
+    font-size: 13px;
+    color: var(--m3-primary);
     margin-bottom: 4px;
   }
 
-  .notif-title { font-weight: 600; font-size: 0.92rem; }
-  .empty { color: var(--md-on-surface-variant); font-size: 0.88rem; margin: 4px 0 0; }
-
-  .confirm-banner {
-    border: 1px solid rgba(168, 199, 250, 0.45);
-    background: linear-gradient(135deg, rgba(168, 199, 250, 0.14), rgba(109, 213, 140, 0.08));
-    margin-bottom: 14px;
+  .notif-title {
+    font-weight: 800;
+    font-size: 15px;
   }
 
-  .confirm-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 14px;
-    flex-wrap: wrap;
-  }
-
-  .peer-row {
-    flex-wrap: wrap;
-  }
-
-  .perm-chip {
-    padding: 5px 10px;
-    border-radius: 999px;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: transparent;
-    color: var(--md-on-surface-variant);
-    font-size: 0.74rem;
+  .file-meta,
+  .muted-copy {
+    font-size: 14px;
     font-weight: 600;
+    color: var(--m3-ink-muted);
+    margin: 4px 0 0;
+  }
+
+  .perm-pill {
+    height: 34px;
+    padding: 0 14px;
+    border: 2px solid var(--m3-outline);
+    border-radius: 17px;
+    background: #fff;
+    color: var(--m3-ink-muted);
+    font-size: 13px;
+    font-weight: 800;
     cursor: pointer;
   }
 
-  .perm-chip.on {
-    background: rgba(109, 213, 140, 0.18);
-    border-color: rgba(109, 213, 140, 0.5);
-    color: #96eead;
+  .perm-pill.on {
+    border-color: var(--m3-primary);
+    background: var(--m3-primary);
+    color: #fff;
   }
 
-  .btn-revoke {
-    padding: 5px 11px;
-    border-radius: 999px;
-    border: 1px solid rgba(255, 180, 171, 0.45);
-    background: rgba(255, 180, 171, 0.12);
-    color: #ffb4ab;
-    font-size: 0.74rem;
-    font-weight: 600;
+  .btn-revoke-pill {
+    height: 34px;
+    padding: 0 14px;
+    border: 0;
+    border-radius: 17px;
+    background: var(--m3-coral-container);
+    color: var(--m3-on-coral-container);
+    font-size: 13px;
+    font-weight: 800;
     cursor: pointer;
   }
 
   .snackbar {
     position: fixed;
-    bottom: 22px;
+    bottom: 24px;
     left: 50%;
     transform: translateX(-50%);
-    background: var(--md-on-surface);
-    color: var(--md-surface);
-    padding: 11px 20px;
-    border-radius: var(--radius-pill);
-    font-weight: 600;
-    font-size: 0.86rem;
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4);
+    background: var(--m3-ink);
+    color: #fff;
+    padding: 12px 24px;
+    border-radius: 28px;
+    font-weight: 800;
+    font-size: 14px;
+    box-shadow: 0 12px 32px rgba(27, 27, 36, 0.28);
     z-index: 50;
   }
 </style>

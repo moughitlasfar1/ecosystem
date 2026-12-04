@@ -4,18 +4,23 @@ import 'package:flutter/services.dart';
 import '../core/protocol.dart';
 import '../core/ws_client.dart';
 
-/// Pixel Material 3 Expressive Trackpad following Tesler's Law:
-/// - Full-bleed expressive squircle surface occupies the main viewport
+/// Material 3 Expressive Phone Trackpad matching Phone.dc.html:
+/// - Sculpted 44px white dotted surface (#E8C9BD dots at 22px pitch)
+/// - Interactive right-edge peach scroll rail (#FFDBD0 track + #A63B1F thumb)
+/// - Asymmetric 72px Left (#A63B1F) & Right (#FFDBD0) pill buttons (36px/12px radii)
 /// - Leading-edge + 8ms (~120Hz) delta coalescing for ultra-snappy Wayland cursor & 2-finger scroll
-/// - Tuning & keyboard live in a clean collapsible pill bar so the pad stays uncluttered
 class TouchpadScreen extends StatefulWidget {
   final String deviceId;
   final EcosystemWsClient wsClient;
+  final bool showKeyboardBar;
+  final VoidCallback? onCloseKeyboard;
 
   const TouchpadScreen({
     super.key,
     required this.deviceId,
     required this.wsClient,
+    this.showKeyboardBar = false,
+    this.onCloseKeyboard,
   });
 
   @override
@@ -24,10 +29,13 @@ class TouchpadScreen extends StatefulWidget {
 
 class _TouchpadScreenState extends State<TouchpadScreen> {
   final TextEditingController _textController = TextEditingController();
+  final FocusNode _keyboardFocus = FocusNode();
   double _sensitivity = 1.8;
   bool _naturalScroll = true;
   bool _showControls = false;
   bool _isTouching = false;
+  bool _isDraggingRail = false;
+  double _railThumbFraction = 0.08; // 0.0 (top) .. 1.0 (bottom)
 
   final Map<int, Offset> _pointers = {};
   int _maxFingersInGesture = 0;
@@ -40,6 +48,18 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
   double _pendingScrollDx = 0;
   double _pendingScrollDy = 0;
   Timer? _flushTimer;
+
+  @override
+  void didUpdateWidget(covariant TouchpadScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.showKeyboardBar && !oldWidget.showKeyboardBar) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _keyboardFocus.requestFocus();
+      });
+    } else if (!widget.showKeyboardBar && oldWidget.showKeyboardBar) {
+      _keyboardFocus.unfocus();
+    }
+  }
 
   void _scheduleFlush() {
     if (_flushTimer != null) return;
@@ -106,6 +126,7 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
   void _submitText() {
     final text = _textController.text;
     if (text.isEmpty) return;
+    HapticFeedback.lightImpact();
     widget.wsClient.send(EcosystemMessage.textInput(widget.deviceId, text));
     _textController.clear();
   }
@@ -161,7 +182,9 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
           start != null ? DateTime.now().difference(start).inMilliseconds : 999;
 
       if (!cancelled && _totalTravel < 12.0 && elapsedMs < 240) {
-        if (_maxFingersInGesture >= 2) {
+        if (_maxFingersInGesture >= 3) {
+          _sendClick('middle');
+        } else if (_maxFingersInGesture == 2) {
           _sendClick('right');
         } else if (_maxFingersInGesture == 1) {
           _sendClick('left');
@@ -178,202 +201,418 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
   void dispose() {
     _flushTimer?.cancel();
     _textController.dispose();
+    _keyboardFocus.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 6, 16, 14),
-      child: Column(
-        children: [
-          // Main Expressive M3 Trackpad Surface
-          Expanded(
-            child: Listener(
-              behavior: HitTestBehavior.opaque,
-              onPointerDown: _onPointerDown,
-              onPointerMove: _onPointerMove,
-              onPointerUp: (e) =>
-                  _onPointerUpOrCancel(e.pointer, cancelled: false),
-              onPointerCancel: (e) =>
-                  _onPointerUpOrCancel(e.pointer, cancelled: true),
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 180),
-                width: double.infinity,
-                decoration: BoxDecoration(
-                  color: _isTouching
-                      ? cs.surfaceContainerHigh
-                      : cs.surfaceContainer,
-                  borderRadius: BorderRadius.circular(32),
+    return Column(
+      children: [
+        // Main 44px White Dotted Touchpad Surface + Interactive Peach Scroll Rail
+        Expanded(
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
+            width: double.infinity,
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(44),
+              boxShadow: [
+                BoxShadow(
+                  color: const Color(0xFFA63B1F).withValues(alpha: _isTouching ? 0.12 : 0.06),
+                  blurRadius: _isTouching ? 24 : 18,
+                  offset: const Offset(0, 8),
                 ),
-                child: Stack(
-                  children: [
-                    Positioned.fill(
-                      child: CustomPaint(
-                        painter: _DotGridPainter(
-                          color: cs.onSurface.withValues(alpha: 0.05),
-                        ),
-                      ),
-                    ),
-                    Center(
-                      child: AnimatedOpacity(
-                        duration: const Duration(milliseconds: 180),
-                        opacity: _isTouching ? 0.25 : 0.75,
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(Icons.swipe_rounded, size: 38, color: cs.primary),
-                            const SizedBox(height: 10),
-                            Text(
-                              'Glide to move • 2 fingers to scroll',
-                              style: TextStyle(
-                                color: cs.onSurfaceVariant,
-                                fontSize: 13,
-                                fontWeight: FontWeight.w500,
+              ],
+            ),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(44),
+              child: Stack(
+                children: [
+                  // Touch surface excluding the right scroll rail hit zone
+                  Positioned.fill(
+                    child: Listener(
+                      behavior: HitTestBehavior.opaque,
+                      onPointerDown: _onPointerDown,
+                      onPointerMove: _onPointerMove,
+                      onPointerUp: (e) =>
+                          _onPointerUpOrCancel(e.pointer, cancelled: false),
+                      onPointerCancel: (e) =>
+                          _onPointerUpOrCancel(e.pointer, cancelled: true),
+                      child: Stack(
+                        children: [
+                          const Positioned.fill(
+                            child: CustomPaint(
+                              painter: _DotGridPainter(
+                                color: Color(0xFFE8C9BD),
                               ),
                             ),
-                          ],
-                        ),
+                          ),
+                          Center(
+                            child: Padding(
+                              padding: const EdgeInsets.only(right: 22),
+                              child: AnimatedOpacity(
+                                duration: const Duration(milliseconds: 200),
+                                opacity: (_isTouching || _isDraggingRail) ? 0.22 : 1.0,
+                                child: const Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      'Touchpad',
+                                      style: TextStyle(
+                                        fontSize: 26,
+                                        fontWeight: FontWeight.w900,
+                                        letterSpacing: -0.6,
+                                        color: Color(0xFF3A0B00),
+                                      ),
+                                    ),
+                                    SizedBox(height: 4),
+                                    Text(
+                                      'Two fingers to scroll',
+                                      style: TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w600,
+                                        color: Color(0xFF6B4A3F),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                    ),
-                    Positioned(
-                      top: 12,
-                      right: 12,
-                      child: IconButton.filledTonal(
-                        tooltip: 'Trackpad speed & options',
-                        onPressed: () =>
-                            setState(() => _showControls = !_showControls),
-                        icon: Icon(
-                          _showControls ? Icons.close : Icons.tune_rounded,
-                          size: 20,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-
-          if (_showControls) ...[
-            const SizedBox(height: 10),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              decoration: BoxDecoration(
-                color: cs.surfaceContainer,
-                borderRadius: BorderRadius.circular(24),
-              ),
-              child: Row(
-                children: [
-                  Text('Speed', style: TextStyle(color: cs.onSurfaceVariant)),
-                  Expanded(
-                    child: Slider(
-                      value: _sensitivity,
-                      min: 0.6,
-                      max: 4.0,
-                      onChanged: (v) => setState(() => _sensitivity = v),
                     ),
                   ),
-                  FilterChip(
-                    label: const Text('Natural'),
-                    selected: _naturalScroll,
-                    onSelected: (v) => setState(() => _naturalScroll = v),
+
+                  // Subtle top-left Tune trigger for speed / natural scroll
+                  Positioned(
+                    top: 16,
+                    left: 16,
+                    child: Material(
+                      color: _showControls
+                          ? const Color(0xFFA63B1F)
+                          : const Color(0xFFFFF1EC),
+                      borderRadius: BorderRadius.circular(18),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(18),
+                        onTap: () {
+                          HapticFeedback.selectionClick();
+                          setState(() => _showControls = !_showControls);
+                        },
+                        child: SizedBox(
+                          width: 38,
+                          height: 38,
+                          child: Icon(
+                            _showControls ? Icons.close_rounded : Icons.tune_rounded,
+                            size: 19,
+                            color: _showControls
+                                ? Colors.white
+                                : const Color(0xFFA63B1F),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+
+                  // Expressive Right-Edge Scroll Rail (#FFDBD0 track + #A63B1F draggable thumb)
+                  Positioned(
+                    right: 14,
+                    top: 28,
+                    bottom: 28,
+                    width: 26,
+                    child: LayoutBuilder(
+                      builder: (context, constraints) {
+                        const thumbH = 56.0;
+                        const pad = 8.0;
+                        final trackTravel =
+                            (constraints.maxHeight - thumbH - pad * 2).clamp(1.0, 2000.0);
+                        final topOffset = pad + _railThumbFraction * trackTravel;
+                        return GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onVerticalDragStart: (_) {
+                            HapticFeedback.selectionClick();
+                            setState(() => _isDraggingRail = true);
+                          },
+                          onVerticalDragUpdate: (details) {
+                            final dy = details.delta.dy;
+                            _queueScroll(0, dy * 1.45);
+                            setState(() {
+                              _railThumbFraction =
+                                  (_railThumbFraction + dy / trackTravel).clamp(0.0, 1.0);
+                            });
+                          },
+                          onVerticalDragEnd: (_) {
+                            _flushTimer?.cancel();
+                            _flushTimer = null;
+                            _flushDeltas();
+                            setState(() => _isDraggingRail = false);
+                          },
+                          onVerticalDragCancel: () {
+                            setState(() => _isDraggingRail = false);
+                          },
+                          child: Container(
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFFFDBD0),
+                              borderRadius: BorderRadius.circular(13),
+                            ),
+                            child: Stack(
+                              children: [
+                                AnimatedPositioned(
+                                  duration: Duration(
+                                    milliseconds: _isDraggingRail ? 16 : 240,
+                                  ),
+                                  curve: Curves.easeOutCubic,
+                                  left: 8,
+                                  right: 8,
+                                  top: topOffset,
+                                  height: thumbH,
+                                  child: Container(
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFFA63B1F),
+                                      borderRadius: BorderRadius.circular(5),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
                   ),
                 ],
               ),
             ),
+          ),
+        ),
+
+        // Collapsible Speed & Natural Scroll bar
+        AnimatedSize(
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutBack,
+          child: _showControls
+              ? Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(24),
+                    ),
+                    child: Row(
+                      children: [
+                        const Text(
+                          'Speed',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w800,
+                            color: Color(0xFF6B4A3F),
+                          ),
+                        ),
+                        Expanded(
+                          child: Slider(
+                            value: _sensitivity,
+                            min: 0.6,
+                            max: 4.0,
+                            activeColor: const Color(0xFFA63B1F),
+                            inactiveColor: const Color(0xFFFFDBD0),
+                            onChanged: (v) => setState(() => _sensitivity = v),
+                          ),
+                        ),
+                        FilterChip(
+                          label: const Text(
+                            'Natural',
+                            style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12),
+                          ),
+                          selected: _naturalScroll,
+                          selectedColor: const Color(0xFFFFDBD0),
+                          checkmarkColor: const Color(0xFFA63B1F),
+                          onSelected: (v) => setState(() => _naturalScroll = v),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              : const SizedBox.shrink(),
+        ),
+
+        // Collapsible Keyboard Input Bar (toggled via Espresso Floating Dock)
+        AnimatedSize(
+          duration: const Duration(milliseconds: 240),
+          curve: Curves.easeOutBack,
+          child: widget.showKeyboardBar
+              ? Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: Container(
+                    padding: const EdgeInsets.fromLTRB(12, 6, 8, 6),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(28),
+                      boxShadow: [
+                        BoxShadow(
+                          color: const Color(0xFFA63B1F).withValues(alpha: 0.08),
+                          blurRadius: 14,
+                          offset: const Offset(0, 4),
+                        ),
+                      ],
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: _textController,
+                            focusNode: _keyboardFocus,
+                            onSubmitted: (_) => _submitText(),
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w700,
+                              color: Color(0xFF3A0B00),
+                            ),
+                            decoration: const InputDecoration(
+                              hintText: 'Type on PC...',
+                              hintStyle: TextStyle(color: Color(0xFF9C7B70)),
+                              border: InputBorder.none,
+                              enabledBorder: InputBorder.none,
+                              focusedBorder: InputBorder.none,
+                              filled: false,
+                              isDense: true,
+                              contentPadding:
+                                  EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          onPressed: _submitText,
+                          style: IconButton.styleFrom(
+                            backgroundColor: const Color(0xFFA63B1F),
+                            foregroundColor: Colors.white,
+                          ),
+                          icon: const Icon(Icons.send_rounded, size: 19),
+                        ),
+                        const SizedBox(width: 4),
+                        IconButton(
+                          onPressed: () => _sendKey('Backspace'),
+                          style: IconButton.styleFrom(
+                            backgroundColor: const Color(0xFFFFDBD0),
+                            foregroundColor: const Color(0xFF3A0B00),
+                          ),
+                          icon: const Icon(Icons.backspace_outlined, size: 19),
+                        ),
+                        const SizedBox(width: 4),
+                        IconButton(
+                          onPressed: () => _sendKey('Return'),
+                          style: IconButton.styleFrom(
+                            backgroundColor: const Color(0xFFFFDBD0),
+                            foregroundColor: const Color(0xFF3A0B00),
+                          ),
+                          icon: const Icon(Icons.keyboard_return_rounded, size: 19),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              : const SizedBox.shrink(),
+        ),
+
+        const SizedBox(height: 16),
+
+        // Split 72px Asymmetric Expressive Left / Right Click Buttons
+        Row(
+          children: [
+            Expanded(
+              child: _ExpressiveClickButton(
+                label: 'Left',
+                background: const Color(0xFFA63B1F),
+                foreground: Colors.white,
+                borderRadius: const BorderRadius.only(
+                  topLeft: Radius.circular(36),
+                  bottomLeft: Radius.circular(36),
+                  topRight: Radius.circular(12),
+                  bottomRight: Radius.circular(12),
+                ),
+                onTap: () => _sendClick('left'),
+                onLongPress: () => _sendClick('left', state: 'down'),
+              ),
+            ),
+            const SizedBox(width: 4),
+            Expanded(
+              child: _ExpressiveClickButton(
+                label: 'Right',
+                background: const Color(0xFFFFDBD0),
+                foreground: const Color(0xFF3A0B00),
+                borderRadius: const BorderRadius.only(
+                  topLeft: Radius.circular(12),
+                  bottomLeft: Radius.circular(12),
+                  topRight: Radius.circular(36),
+                  bottomRight: Radius.circular(36),
+                ),
+                onTap: () => _sendClick('right'),
+                onLongPress: () => _sendClick('middle'),
+              ),
+            ),
           ],
+        ),
+      ],
+    );
+  }
+}
 
-          const SizedBox(height: 12),
+class _ExpressiveClickButton extends StatefulWidget {
+  final String label;
+  final Color background;
+  final Color foreground;
+  final BorderRadius borderRadius;
+  final VoidCallback onTap;
+  final VoidCallback? onLongPress;
 
-          // Expressive Segmented Click Pills
-          Row(
-            children: [
-              Expanded(
-                flex: 3,
-                child: FilledButton.tonal(
-                  onPressed: () => _sendClick('left'),
-                  style: FilledButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(vertical: 16),
-                    shape: const RoundedRectangleBorder(
-                      borderRadius: BorderRadius.horizontal(
-                        left: Radius.circular(26),
-                        right: Radius.circular(10),
-                      ),
-                    ),
-                  ),
-                  child: const Text('Left'),
+  const _ExpressiveClickButton({
+    required this.label,
+    required this.background,
+    required this.foreground,
+    required this.borderRadius,
+    required this.onTap,
+    this.onLongPress,
+  });
+
+  @override
+  State<_ExpressiveClickButton> createState() => _ExpressiveClickButtonState();
+}
+
+class _ExpressiveClickButtonState extends State<_ExpressiveClickButton> {
+  bool _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedScale(
+      scale: _pressed ? 0.965 : 1.0,
+      duration: const Duration(milliseconds: 120),
+      curve: Curves.easeOutBack,
+      child: Material(
+        color: widget.background,
+        borderRadius: widget.borderRadius,
+        child: InkWell(
+          borderRadius: widget.borderRadius,
+          onTapDown: (_) => setState(() => _pressed = true),
+          onTapUp: (_) => setState(() => _pressed = false),
+          onTapCancel: () => setState(() => _pressed = false),
+          onTap: widget.onTap,
+          onLongPress: widget.onLongPress,
+          child: SizedBox(
+            height: 72,
+            child: Center(
+              child: Text(
+                widget.label,
+                style: TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.w900,
+                  letterSpacing: -0.3,
+                  color: widget.foreground,
                 ),
               ),
-              const SizedBox(width: 4),
-              Expanded(
-                flex: 2,
-                child: FilledButton.tonal(
-                  onPressed: () => _sendClick('middle'),
-                  style: FilledButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(vertical: 16),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                  ),
-                  child: const Text('Mid'),
-                ),
-              ),
-              const SizedBox(width: 4),
-              Expanded(
-                flex: 3,
-                child: FilledButton.tonal(
-                  onPressed: () => _sendClick('right'),
-                  style: FilledButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(vertical: 16),
-                    shape: const RoundedRectangleBorder(
-                      borderRadius: BorderRadius.horizontal(
-                        left: Radius.circular(10),
-                        right: Radius.circular(26),
-                      ),
-                    ),
-                  ),
-                  child: const Text('Right'),
-                ),
-              ),
-            ],
+            ),
           ),
-
-          const SizedBox(height: 10),
-
-          // Seamless Keyboard Bar
-          Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  controller: _textController,
-                  onSubmitted: (_) => _submitText(),
-                  decoration: const InputDecoration(
-                    hintText: 'Type on PC...',
-                    isDense: true,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              IconButton.filled(
-                onPressed: _submitText,
-                icon: const Icon(Icons.send_rounded, size: 20),
-              ),
-              const SizedBox(width: 4),
-              IconButton.filledTonal(
-                onPressed: () => _sendKey('Backspace'),
-                icon: const Icon(Icons.backspace_outlined, size: 20),
-              ),
-              const SizedBox(width: 4),
-              IconButton.filledTonal(
-                onPressed: () => _sendKey('Return'),
-                icon: const Icon(Icons.keyboard_return_rounded, size: 20),
-              ),
-            ],
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -386,10 +625,10 @@ class _DotGridPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final paint = Paint()..color = color;
-    const step = 28.0;
-    for (double x = step; x < size.width - step / 2; x += step) {
-      for (double y = step; y < size.height - step / 2; y += step) {
-        canvas.drawCircle(Offset(x, y), 1.4, paint);
+    const step = 22.0;
+    for (double x = 14.0; x < size.width - 10; x += step) {
+      for (double y = 14.0; y < size.height - 10; y += step) {
+        canvas.drawCircle(Offset(x, y), 1.5, paint);
       }
     }
   }

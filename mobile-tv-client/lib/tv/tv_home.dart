@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../core/clipboard_bridge.dart';
@@ -24,10 +25,12 @@ class _TvNotificationBanner {
   });
 }
 
-/// Google TV / Material 3 Expressive 10-foot UI following Tesler's Law:
-/// - Zero setup clutter: auto-discovers and links to Ecosystem PC Hub automatically
-/// - Large expressive squircle tiles (`28px`) with smooth focus scaling (`1.04x`)
-/// - Floating M3 Expressive Notification Banner with app monogram badge
+/// Material 3 Expressive 10-foot Android TV UI matching TV.dc.html:
+/// - Deep Abyssal Teal (#061F21) canvas with dual radial ambient glows (#009699 & #A63B1F)
+/// - Top bar: ECOSYSTEM brand + PC (#B9B9FF) & Phone (#FFB4A0) status pills
+/// - Left #0F4B4E 52px hero card with animated M3 Expressive wavy squiggle bar + focus-ringed 72px pills
+/// - Right stacked 44px cards: Coral #FFDBD0 phone notifications + Frosted Glass PC/Files tile
+/// - Bottom OK · Select / Back · Home remote hint pills
 class TvHomeScreen extends StatefulWidget {
   final PlatformBridge platformBridge;
   final VoidCallback onSwitchToMobile;
@@ -42,11 +45,14 @@ class TvHomeScreen extends StatefulWidget {
   State<TvHomeScreen> createState() => _TvHomeScreenState();
 }
 
-class _TvHomeScreenState extends State<TvHomeScreen> {
+class _TvHomeScreenState extends State<TvHomeScreen>
+    with SingleTickerProviderStateMixin {
   final DiscoveryService _discovery = DiscoveryService();
   final PairingService _pairing = PairingService();
   final EcosystemWsClient _wsClient = EcosystemWsClient();
   final List<FocusNode> _tileNodes = List.generate(4, (_) => FocusNode());
+
+  late final AnimationController _waveController;
 
   String _deviceId = 'tv-init';
   String _publicKey = '';
@@ -60,9 +66,12 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
   DiscoveredPeer? _hub;
   bool _connected = false;
   bool _authenticated = false;
+  bool _phoneActive = false;
   int _focusedIndex = 0;
-  String _statusSubtitle = 'Direct Peer Ready (:8900) • Works with Phone or PC';
+  int _notificationCount = 0;
+  String _lastCastTitle = '';
   _TvNotificationBanner? _activeBanner;
+  _TvNotificationBanner? _lastNotification;
   Timer? _bannerTimer;
   StreamSubscription? _incomingSub;
   StreamSubscription? _localPeerSub;
@@ -72,6 +81,10 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
   @override
   void initState() {
     super.initState();
+    _waveController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 2200),
+    )..repeat();
     _bootstrap();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _tileNodes[0].requestFocus();
@@ -87,19 +100,23 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
       privateSeedB64: _privateSeed,
     );
     await _refreshLocalServerInfo();
-    _pinPollTimer = Timer.periodic(const Duration(seconds: 2), (_) => _refreshLocalServerInfo());
+    _pinPollTimer = Timer.periodic(
+      const Duration(seconds: 1),
+      (_) => _refreshLocalServerInfo(),
+    );
 
-    // Receive events BOTH from PC Hub AND directly from Phone via LocalPeerServer (PC OFF!)
     _incomingSub = _wsClient.incoming.listen(_onRemoteEvent);
-    _localPeerSub = widget.platformBridge.localPeerMessages.listen(_onRemoteEvent);
+    _localPeerSub = widget.platformBridge.localPeerMessages.listen((msg) {
+      if (mounted && !_phoneActive) {
+        setState(() => _phoneActive = true);
+      }
+      _onRemoteEvent(msg);
+    });
     _connSub = _wsClient.connectionState.listen((ok) {
       if (!mounted) return;
       setState(() {
         _connected = ok;
         if (!ok) _authenticated = false;
-        _statusSubtitle = ok
-            ? 'Linked to ${_hub?.name ?? "PC Hub"} • TV PIN: $_localPin'
-            : 'Direct Peer Ready (:8900) • TV PIN: $_localPin';
       });
     });
 
@@ -133,15 +150,11 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
     if (info != null && mounted) {
       setState(() {
         _localPairingOpen = info['pairingOpen'] == true;
-        _localPairingRemaining = (info['pairingRemainingSecs'] as num?)?.toInt() ?? 0;
+        _localPairingRemaining =
+            (info['pairingRemainingSecs'] as num?)?.toInt() ?? 0;
         _localPin = (info['pin'] as String?) ?? '';
-        _localFingerprint = (info['fingerprint'] as String?) ?? _localFingerprint;
-        final pinText = _localPairingOpen
-            ? 'TV Pairing Open (${_localPairingRemaining}s) • PIN: $_localPin'
-            : 'Encrypted Direct Peer (:8900) • Pairing Closed';
-        _statusSubtitle = _authenticated
-            ? 'Authenticated with ${_hub?.name ?? "PC Hub"} • $pinText'
-            : pinText;
+        _localFingerprint =
+            (info['fingerprint'] as String?) ?? _localFingerprint;
       });
     }
   }
@@ -154,7 +167,6 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
       setState(() {
         _hub = peer;
         _authenticated = false;
-        _statusSubtitle = 'Authenticating with ${peer.name}...';
       });
     }
     _wsClient.connect(peer.wsUri);
@@ -167,7 +179,8 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
 
   Future<void> _onRemoteEvent(EcosystemMessage msg) async {
     if (msg.type == 'discovery_beacon') {
-      final name = (msg.fields['device_name'] as String?) ?? _hub?.name ?? 'PC Hub';
+      final name =
+          (msg.fields['device_name'] as String?) ?? _hub?.name ?? 'Linux PC';
       final host = _hub?.host ?? (msg.fields['ip'] as String?) ?? '';
       final port = _hub?.port ?? (msg.fields['port'] as num?)?.toInt() ?? 8900;
       if (mounted && host.isNotEmpty) {
@@ -187,7 +200,10 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
       final srvEphB64 = msg.fields['ephemeral_pubkey'] as String?;
       final srvPubB64 = msg.fields['server_pubkey'] as String?;
       final srvSigB64 = msg.fields['server_signature'] as String?;
-      if (nonceB64 == null || srvEphB64 == null || srvPubB64 == null || srvSigB64 == null) {
+      if (nonceB64 == null ||
+          srvEphB64 == null ||
+          srvPubB64 == null ||
+          srvSigB64 == null) {
         return;
       }
       final srvNonce = base64Decode(nonceB64);
@@ -212,7 +228,8 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
         return;
       }
 
-      final (channel, cliEphB64, cliNonceB64) = await SecureChannelDart.establishClientChannel(
+      final (channel, cliEphB64, cliNonceB64) =
+          await SecureChannelDart.establishClientChannel(
         serverDeviceId: msg.deviceId,
         serverEd25519Pub: srvPub,
         serverNonce: srvNonce,
@@ -252,9 +269,7 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
     } else if (msg.type == 'auth_result') {
       final ok = msg.fields['authenticated'] == true;
       if (mounted) {
-        setState(() {
-          _authenticated = ok;
-        });
+        setState(() => _authenticated = ok);
         await _refreshLocalServerInfo();
       }
     } else if (msg.type == 'pair_response') {
@@ -273,6 +288,7 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
       final title = (msg.fields['title'] as String?) ?? 'LAN Media Stream';
       final action = msg.fields['action'] as String?;
       if (url != null && action == 'play' && mounted) {
+        setState(() => _lastCastTitle = title);
         Navigator.of(context).push(
           MaterialPageRoute(
             builder: (_) => MediaReceiverScreen(streamUrl: url, title: title),
@@ -292,14 +308,18 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
         return;
       }
       _bannerTimer?.cancel();
+      final banner = _TvNotificationBanner(
+        id: notifId,
+        appName: (msg.fields['app_name'] as String?) ?? 'Phone',
+        title: (msg.fields['title'] as String?) ?? '',
+        body: (msg.fields['body'] as String?) ?? '',
+      );
       if (mounted) {
         setState(() {
-          _activeBanner = _TvNotificationBanner(
-            id: notifId,
-            appName: (msg.fields['app_name'] as String?) ?? 'Phone',
-            title: (msg.fields['title'] as String?) ?? '',
-            body: (msg.fields['body'] as String?) ?? '',
-          );
+          _phoneActive = true;
+          _notificationCount += 1;
+          _activeBanner = banner;
+          _lastNotification = banner;
         });
       }
       _bannerTimer = Timer(const Duration(seconds: 6), () {
@@ -308,16 +328,35 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
     }
   }
 
+  /// Spatial 10-foot D-Pad map:
+  ///   Left hero buttons: [0] [1]
+  ///   Right stacked cards: [2] (top) / [3] (bottom)
   void _applyVirtualDpad(String key) {
     setState(() {
       if (key == 'DpadRight' || key == 'RightArrow') {
-        _focusedIndex = (_focusedIndex + 1) % _tileNodes.length;
+        if (_focusedIndex == 0) {
+          _focusedIndex = 1;
+        } else if (_focusedIndex == 1) {
+          _focusedIndex = 2;
+        }
       } else if (key == 'DpadLeft' || key == 'LeftArrow') {
-        _focusedIndex = (_focusedIndex - 1 + _tileNodes.length) % _tileNodes.length;
+        if (_focusedIndex == 2 || _focusedIndex == 3) {
+          _focusedIndex = 1;
+        } else if (_focusedIndex == 1) {
+          _focusedIndex = 0;
+        }
       } else if (key == 'DpadDown' || key == 'DownArrow') {
-        _focusedIndex = (_focusedIndex + 2) % _tileNodes.length;
+        if (_focusedIndex == 2) {
+          _focusedIndex = 3;
+        } else if (_focusedIndex == 0) {
+          _focusedIndex = 1;
+        }
       } else if (key == 'DpadUp' || key == 'UpArrow') {
-        _focusedIndex = (_focusedIndex - 2 + _tileNodes.length) % _tileNodes.length;
+        if (_focusedIndex == 3) {
+          _focusedIndex = 2;
+        } else if (_focusedIndex == 1) {
+          _focusedIndex = 0;
+        }
       } else if (key == 'DpadCenter' || key == 'Return') {
         _activateTile(_focusedIndex);
       }
@@ -345,7 +384,8 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
       _applyVirtualDpad('DpadUp');
       return KeyEventResult.handled;
     }
-    if (logical == LogicalKeyboardKey.select || logical == LogicalKeyboardKey.enter) {
+    if (logical == LogicalKeyboardKey.select ||
+        logical == LogicalKeyboardKey.enter) {
       _activateTile(_focusedIndex);
       return KeyEventResult.handled;
     }
@@ -366,13 +406,13 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
               controller: hostCtrl,
               decoration: const InputDecoration(labelText: 'PC LAN IP'),
             ),
-            const SizedBox(height: 10),
+            const SizedBox(height: 12),
             TextField(
               controller: pinCtrl,
               keyboardType: TextInputType.number,
               maxLength: 6,
               decoration: const InputDecoration(
-                labelText: '6-digit PIN shown on PC (first time)',
+                labelText: '6-digit PIN shown on PC',
               ),
             ),
           ],
@@ -407,7 +447,7 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
   }
 
   Future<void> _activateTile(int index) async {
-    if (index == 1) {
+    if (index == 0) {
       if (_localPairingOpen) {
         await widget.platformBridge.disableLocalPairing();
       } else {
@@ -416,8 +456,20 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
       await _refreshLocalServerInfo();
       return;
     }
-    if (index == 2) {
+    if (index == 1) {
       await _showManualConnectDialog();
+      return;
+    }
+    if (index == 2) {
+      if (_lastNotification != null) {
+        setState(() {
+          _activeBanner = _lastNotification;
+        });
+        _bannerTimer?.cancel();
+        _bannerTimer = Timer(const Duration(seconds: 6), () {
+          if (mounted) setState(() => _activeBanner = null);
+        });
+      }
       return;
     }
     if (index == 3) {
@@ -425,8 +477,16 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
     }
   }
 
+  String _formatPin(String raw) {
+    if (raw.length == 6) {
+      return '${raw.substring(0, 3)} ${raw.substring(3)}';
+    }
+    return raw.isEmpty ? '------' : raw;
+  }
+
   @override
   void dispose() {
+    _waveController.dispose();
     _pinPollTimer?.cancel();
     _bannerTimer?.cancel();
     _incomingSub?.cancel();
@@ -443,201 +503,274 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final tiles = [
-      ('Cast Ready', Icons.cast_connected_rounded, 'Stream movies directly over Wi-Fi'),
-      (
-        _localPairingOpen ? 'TV PIN: $_localPin (${_localPairingRemaining}s)' : 'Open TV Pairing (2 min)',
-        _localPairingOpen ? Icons.lock_open_rounded : Icons.lock_rounded,
-        _localPairingOpen
-            ? 'SHA-256: $_localFingerprint • Select to close'
-            : 'Pairing closed by default • Select to open for 2 min'
-      ),
-      (
-        _authenticated ? 'PC Hub Authenticated' : 'Pair PC Hub',
-        _authenticated ? Icons.verified_user_rounded : Icons.lan_rounded,
-        _hub != null ? _hub!.name : 'Select to pair with PC'
-      ),
-      ('Controller Mode', Icons.touch_app_rounded, 'Switch to touch & remote UI'),
-    ];
+    final waveFraction = _localPairingOpen
+        ? (_localPairingRemaining / 120.0).clamp(0.08, 1.0)
+        : (_authenticated ? 0.62 : 0.42);
+
+    final heroEyebrow = _localPairingOpen
+        ? 'Pairing open · ${_localPairingRemaining}s · SHA-256 ${_localFingerprint.isEmpty ? "..." : _localFingerprint}'
+        : (_lastCastTitle.isNotEmpty
+            ? 'Last cast · $_lastCastTitle'
+            : (_authenticated
+                ? 'Encrypted ChaCha20 link active'
+                : 'Ready to cast & control'));
+
+    final heroHeadline = _localPairingOpen
+        ? 'TV PIN\n${_formatPin(_localPin)}'
+        : (_authenticated
+            ? 'Linked with\n${_hub?.name ?? "Linux PC"}'
+            : 'Ready for\nyour phone');
 
     return Scaffold(
-      backgroundColor: cs.surface,
+      backgroundColor: const Color(0xFF061F21),
       body: Stack(
         children: [
+          // Dual Ambient Radial Glows matching TV.dc.html
+          Positioned.fill(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: const Color(0xFF061F21),
+                gradient: RadialGradient(
+                  center: const Alignment(-0.76, -0.70),
+                  radius: 1.05,
+                  colors: [
+                    const Color(0xFF009699).withValues(alpha: 0.55),
+                    Colors.transparent,
+                  ],
+                  stops: const [0.0, 0.65],
+                ),
+              ),
+            ),
+          ),
+          Positioned.fill(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: RadialGradient(
+                  center: const Alignment(1.0, 1.0),
+                  radius: 0.95,
+                  colors: [
+                    const Color(0xFFA63B1F).withValues(alpha: 0.38),
+                    Colors.transparent,
+                  ],
+                  stops: const [0.0, 0.65],
+                ),
+              ),
+            ),
+          ),
+
+          // Main 10-foot Focusable Stage
           Focus(
             onKeyEvent: _handleTvKey,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 48, vertical: 38),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+            child: SafeArea(
+              child: Padding(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 52, vertical: 34),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    // Top Bar: ECOSYSTEM + PC / Phone Live Status Pills
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const Text(
+                          'ECOSYSTEM',
+                          style: TextStyle(
+                            fontSize: 26,
+                            fontWeight: FontWeight.w900,
+                            letterSpacing: 3.1,
+                            color: Color(0xFF7FD6D8),
+                          ),
+                        ),
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            _statusPill(
+                              label: 'PC',
+                              dotColor: _authenticated
+                                  ? const Color(0xFFB9B9FF)
+                                  : const Color(0xFFB9B9FF)
+                                      .withValues(alpha: 0.35),
+                            ),
+                            const SizedBox(width: 14),
+                            _statusPill(
+                              label: 'Phone',
+                              dotColor: _phoneActive || _localPairingOpen
+                                  ? const Color(0xFFFFB4A0)
+                                  : const Color(0xFFFFB4A0)
+                                      .withValues(alpha: 0.45),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+
+                    const SizedBox(height: 24),
+
+                    // Main 2-Column Expressive Bento
+                    Expanded(
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          const Text(
-                            'Ecosystem TV',
-                            style: TextStyle(
-                              fontSize: 38,
-                              fontWeight: FontWeight.w700,
-                              letterSpacing: -0.6,
+                          // Left Hero Card (#0F4B4E, 52px radius)
+                          Expanded(
+                            flex: 15,
+                            child: Container(
+                              padding:
+                                  const EdgeInsets.fromLTRB(42, 36, 42, 36),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF0F4B4E),
+                                borderRadius: BorderRadius.circular(52),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    heroEyebrow,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 20,
+                                      fontWeight: FontWeight.w800,
+                                      color: Color(0xFF7FD6D8),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 12),
+                                  Text(
+                                    heroHeadline,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 52,
+                                      height: 1.04,
+                                      fontWeight: FontWeight.w900,
+                                      letterSpacing: -1.5,
+                                      color: Color(0xFFE6F6F6),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 20),
+
+                                  // M3 Expressive Animated Wavy Squiggle Progress Bar
+                                  SizedBox(
+                                    height: 26,
+                                    width: double.infinity,
+                                    child: AnimatedBuilder(
+                                      animation: _waveController,
+                                      builder: (_, __) => CustomPaint(
+                                        painter: _WavySquigglePainter(
+                                          progress: waveFraction,
+                                          phase: _waveController.value *
+                                              2 *
+                                              math.pi,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+
+                                  const Spacer(),
+
+                                  // Focusable 72px Expressive Pill Actions
+                                  Row(
+                                    children: [
+                                      _tvFocusButton(
+                                        index: 0,
+                                        label: _localPairingOpen
+                                            ? 'Close Pairing'
+                                            : 'Pair Device',
+                                        background: const Color(0xFF7FD6D8),
+                                        foreground: const Color(0xFF002021),
+                                      ),
+                                      const SizedBox(width: 16),
+                                      _tvFocusButton(
+                                        index: 1,
+                                        label: _authenticated
+                                            ? 'PC Linked'
+                                            : 'Pair PC Hub',
+                                        background: Colors.white
+                                            .withValues(alpha: 0.12),
+                                        foreground: const Color(0xFFE6F6F6),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ),
                             ),
                           ),
-                          const SizedBox(height: 6),
-                          Text(
-                            _statusSubtitle,
-                            style: TextStyle(
-                              fontSize: 18,
-                              color: cs.onSurfaceVariant,
+
+                          const SizedBox(width: 24),
+
+                          // Right Stacked 44px Cards
+                          Expanded(
+                            flex: 10,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Expanded(
+                                  child: _tvSideCard(
+                                    index: 2,
+                                    background: const Color(0xFFFFDBD0),
+                                    eyebrow: 'From your phone',
+                                    eyebrowColor: const Color(0xFF6B2A14),
+                                    title: _notificationCount == 0
+                                        ? 'No notifications'
+                                        : (_notificationCount == 1
+                                            ? '1 notification'
+                                            : '$_notificationCount notifications'),
+                                    titleColor: const Color(0xFF3A0B00),
+                                    ringColor: const Color(0xFFE6F6F6),
+                                  ),
+                                ),
+                                const SizedBox(height: 24),
+                                Expanded(
+                                  child: _tvSideCard(
+                                    index: 3,
+                                    background:
+                                        Colors.white.withValues(alpha: 0.10),
+                                    eyebrow: 'From your PC',
+                                    eyebrowColor: const Color(0xFFA9C9CA),
+                                    title: 'Files & Touch',
+                                    titleColor: const Color(0xFFE6F6F6),
+                                    ringColor: const Color(0xFF7FD6D8),
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
                         ],
                       ),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 20,
-                          vertical: 10,
-                        ),
-                        decoration: BoxDecoration(
-                          color: cs.tertiaryContainer,
-                          borderRadius: BorderRadius.circular(999),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Container(
-                              width: 10,
-                              height: 10,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                color: cs.tertiary,
-                              ),
-                            ),
-                            const SizedBox(width: 10),
-                            Text(
-                              _connected ? 'PC • Direct Ready' : 'Direct Peer Ready',
-                              style: TextStyle(
-                                fontSize: 17,
-                                fontWeight: FontWeight.w700,
-                                color: cs.onTertiaryContainer,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 36),
-                  Expanded(
-                    child: GridView.builder(
-                      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                        crossAxisCount: 2,
-                        mainAxisSpacing: 26,
-                        crossAxisSpacing: 26,
-                        childAspectRatio: 2.2,
-                      ),
-                      itemCount: tiles.length,
-                      itemBuilder: (_, index) {
-                        final (title, icon, subtitle) = tiles[index];
-                        final isFocused = _focusedIndex == index;
-                        return Focus(
-                          focusNode: _tileNodes[index],
-                          onFocusChange: (hasFocus) {
-                            if (hasFocus) setState(() => _focusedIndex = index);
-                          },
-                          child: AnimatedScale(
-                            duration: const Duration(milliseconds: 170),
-                            curve: Curves.easeOutCubic,
-                            scale: isFocused ? 1.04 : 1.0,
-                            child: Material(
-                              color: isFocused
-                                  ? cs.primaryContainer
-                                  : cs.surfaceContainer,
-                              borderRadius: BorderRadius.circular(32),
-                              child: InkWell(
-                                onTap: () => _activateTile(index),
-                                borderRadius: BorderRadius.circular(32),
-                                child: Padding(
-                                  padding: const EdgeInsets.all(28),
-                                  child: Row(
-                                    children: [
-                                      CircleAvatar(
-                                        radius: 32,
-                                        backgroundColor: isFocused
-                                            ? cs.primary
-                                            : cs.surfaceContainerHigh,
-                                        child: Icon(
-                                          icon,
-                                          size: 32,
-                                          color: isFocused
-                                              ? cs.onPrimary
-                                              : cs.primary,
-                                        ),
-                                      ),
-                                      const SizedBox(width: 22),
-                                      Expanded(
-                                        child: Column(
-                                          mainAxisAlignment:
-                                              MainAxisAlignment.center,
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.start,
-                                          children: [
-                                            Text(
-                                              title,
-                                              style: TextStyle(
-                                                fontSize: 24,
-                                                fontWeight: FontWeight.w700,
-                                                color: isFocused
-                                                    ? cs.onPrimaryContainer
-                                                    : cs.onSurface,
-                                              ),
-                                            ),
-                                            const SizedBox(height: 6),
-                                            Text(
-                                              subtitle,
-                                              style: TextStyle(
-                                                fontSize: 16,
-                                                color: isFocused
-                                                    ? cs.onPrimaryContainer
-                                                        .withValues(alpha: 0.8)
-                                                    : cs.onSurfaceVariant,
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        );
-                      },
                     ),
-                  ),
-                ],
+
+                    const SizedBox(height: 22),
+
+                    // Bottom Remote Hint Pills
+                    Row(
+                      children: [
+                        _hintPill('OK · Select'),
+                        const SizedBox(width: 14),
+                        _hintPill('Back · Home'),
+                      ],
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
+
+          // Expressive Floating Coral Notification Banner
           if (_activeBanner != null)
             Positioned(
               top: 28,
-              right: 36,
+              right: 40,
               child: Container(
                 width: 440,
-                padding: const EdgeInsets.all(20),
+                padding: const EdgeInsets.all(22),
                 decoration: BoxDecoration(
-                  color: cs.surfaceContainerHigh.withValues(alpha: 0.96),
-                  borderRadius: BorderRadius.circular(28),
-                  boxShadow: const [
+                  color: const Color(0xFFFFDBD0),
+                  borderRadius: BorderRadius.circular(32),
+                  boxShadow: [
                     BoxShadow(
-                      color: Colors.black54,
+                      color: Colors.black.withValues(alpha: 0.45),
                       blurRadius: 28,
-                      offset: Offset(0, 12),
+                      offset: const Offset(0, 12),
                     ),
                   ],
                 ),
@@ -646,14 +779,14 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
                   children: [
                     CircleAvatar(
                       radius: 22,
-                      backgroundColor: cs.primaryContainer,
+                      backgroundColor: const Color(0xFFA63B1F),
                       child: Text(
                         _activeBanner!.appName.isNotEmpty
                             ? _activeBanner!.appName[0].toUpperCase()
                             : 'N',
-                        style: TextStyle(
-                          fontWeight: FontWeight.w700,
-                          color: cs.onPrimaryContainer,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w900,
+                          color: Colors.white,
                         ),
                       ),
                     ),
@@ -665,29 +798,31 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
                         children: [
                           Text(
                             _activeBanner!.appName,
-                            style: TextStyle(
+                            style: const TextStyle(
                               fontSize: 14,
-                              fontWeight: FontWeight.w700,
-                              color: cs.primary,
+                              fontWeight: FontWeight.w800,
+                              color: Color(0xFFA63B1F),
                             ),
                           ),
-                          const SizedBox(height: 3),
+                          const SizedBox(height: 2),
                           Text(
                             _activeBanner!.title,
                             style: const TextStyle(
-                              fontSize: 18,
-                              fontWeight: FontWeight.w700,
+                              fontSize: 19,
+                              fontWeight: FontWeight.w900,
+                              color: Color(0xFF3A0B00),
                             ),
                           ),
                           if (_activeBanner!.body.isNotEmpty) ...[
-                            const SizedBox(height: 4),
+                            const SizedBox(height: 3),
                             Text(
                               _activeBanner!.body,
                               maxLines: 2,
                               overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
+                              style: const TextStyle(
                                 fontSize: 15,
-                                color: cs.onSurfaceVariant,
+                                fontWeight: FontWeight.w600,
+                                color: Color(0xFF6B2A14),
                               ),
                             ),
                           ],
@@ -702,4 +837,240 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
       ),
     );
   }
+
+  Widget _statusPill({required String label, required Color dotColor}) {
+    return Container(
+      height: 48,
+      padding: const EdgeInsets.symmetric(horizontal: 22),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.10),
+        borderRadius: BorderRadius.circular(28),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 12,
+            height: 12,
+            decoration: BoxDecoration(
+              color: dotColor,
+              shape: BoxShape.circle,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Text(
+            label,
+            style: const TextStyle(
+              fontSize: 21,
+              fontWeight: FontWeight.w700,
+              color: Color(0xFFE6F6F6),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _hintPill(String text) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.10),
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Text(
+        text,
+        style: const TextStyle(
+          fontSize: 18,
+          fontWeight: FontWeight.w700,
+          color: Color(0xFFA9C9CA),
+        ),
+      ),
+    );
+  }
+
+  Widget _tvFocusButton({
+    required int index,
+    required String label,
+    required Color background,
+    required Color foreground,
+  }) {
+    final isFocused = _focusedIndex == index;
+    return Focus(
+      focusNode: _tileNodes[index],
+      onFocusChange: (hasFocus) {
+        if (hasFocus) setState(() => _focusedIndex = index);
+      },
+      child: AnimatedScale(
+        duration: const Duration(milliseconds: 180),
+        curve: Curves.easeOutBack,
+        scale: isFocused ? 1.04 : 1.0,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          padding: const EdgeInsets.all(4),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(44),
+            border: Border.all(
+              color: isFocused ? const Color(0xFFE6F6F6) : Colors.transparent,
+              width: 5,
+            ),
+          ),
+          child: Material(
+            color: background,
+            borderRadius: BorderRadius.circular(40),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(40),
+              onTap: () => _activateTile(index),
+              child: SizedBox(
+                height: 68,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 36),
+                  child: Center(
+                    child: Text(
+                      label,
+                      style: TextStyle(
+                        fontSize: 23,
+                        fontWeight: FontWeight.w800,
+                        color: foreground,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _tvSideCard({
+    required int index,
+    required Color background,
+    required String eyebrow,
+    required Color eyebrowColor,
+    required String title,
+    required Color titleColor,
+    required Color ringColor,
+  }) {
+    final isFocused = _focusedIndex == index;
+    return Focus(
+      focusNode: _tileNodes[index],
+      onFocusChange: (hasFocus) {
+        if (hasFocus) setState(() => _focusedIndex = index);
+      },
+      child: AnimatedScale(
+        duration: const Duration(milliseconds: 180),
+        curve: Curves.easeOutBack,
+        scale: isFocused ? 1.03 : 1.0,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          padding: const EdgeInsets.all(4),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(48),
+            border: Border.all(
+              color: isFocused ? ringColor : Colors.transparent,
+              width: 5,
+            ),
+          ),
+          child: Material(
+            color: background,
+            borderRadius: BorderRadius.circular(44),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(44),
+              onTap: () => _activateTile(index),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 34,
+                  vertical: 24,
+                ),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      eyebrow,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 20,
+                        fontWeight: FontWeight.w700,
+                        color: eyebrowColor,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 34,
+                        fontWeight: FontWeight.w900,
+                        letterSpacing: -0.6,
+                        color: titleColor,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Material 3 Expressive animated wavy squiggle bar (#7FD6D8 wave + #3E7E81 track).
+class _WavySquigglePainter extends CustomPainter {
+  final double progress;
+  final double phase;
+
+  const _WavySquigglePainter({
+    required this.progress,
+    required this.phase,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final midY = size.height / 2;
+    final splitX = (size.width * progress).clamp(24.0, size.width - 12.0);
+
+    final wavePaint = Paint()
+      ..color = const Color(0xFF7FD6D8)
+      ..strokeWidth = 5.5
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round;
+
+    final trackPaint = Paint()
+      ..color = const Color(0xFF3E7E81)
+      ..strokeWidth = 5.5
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round;
+
+    final wavePath = Path();
+    const wavelength = 48.0;
+    const amplitude = 6.0;
+    for (double x = 4; x <= splitX; x += 2.0) {
+      final y = midY + math.sin((x / wavelength) * 2 * math.pi - phase) * amplitude;
+      if (x == 4) {
+        wavePath.moveTo(x, y);
+      } else {
+        wavePath.lineTo(x, y);
+      }
+    }
+    canvas.drawPath(wavePath, wavePaint);
+
+    if (splitX + 12 < size.width - 4) {
+      canvas.drawLine(
+        Offset(splitX + 12, midY),
+        Offset(size.width - 4, midY),
+        trackPaint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _WavySquigglePainter old) =>
+      old.progress != progress || old.phase != phase;
 }
