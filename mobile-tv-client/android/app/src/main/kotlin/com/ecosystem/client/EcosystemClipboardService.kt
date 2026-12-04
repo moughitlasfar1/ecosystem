@@ -27,14 +27,13 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
- * Authenticated Decentralized Ecosystem Background Service (`stopWithTask=false`, `START_STICKY`).
+ * Authenticated, Encrypted Decentralized Ecosystem Background Service (`connectedDevice` FGS).
  *
- * - On **Android TV**: runs hardened `LocalPeerServer` (`:8900` Ed25519-authenticated WS +
- *   `:8901` Bearer-authenticated HTTP File Server + mDNS `_ecosystem._tcp`).
- * - On **Phone & TV**: authenticates every background WebSocket link via Ed25519 `auth_challenge` ->
- *   `auth_response` using the shared identity seed before syncing clipboard or notifications.
- * - On **Android 15+ (API 35+)**: handles `onTimeout()` gracefully when the 6-hour `dataSync`
- *   foreground-service limit is reached, posting a 1-tap resume notification instead of crashing.
+ * - On **Android TV**: runs hardened `LocalPeerServer` (`:8900` Mutual-Auth X25519+ChaCha20-Poly1305 WS
+ *   + `:8901` Bearer-authenticated HTTP File Server + mDNS `_ecosystem._tcp`).
+ * - On **Phone & TV**: verifies server Ed25519 identity (against pinned server public key), establishes
+ *   an encrypted ChaCha20-Poly1305 AEAD channel, signs `channel_binding`, and encrypts all clipboard
+ *   and notification frames on the wire.
  */
 class EcosystemClipboardService : Service() {
     companion object {
@@ -61,16 +60,36 @@ class EcosystemClipboardService : Service() {
         fun getLocalServerInfo(context: Context): Map<String, Any> {
             val sec = instance?.securityStore ?: DeviceSecurityStore(context)
             return mapOf(
-                "pin" to sec.currentPin(),
+                "pairingOpen" to sec.policy.isPairingOpen(),
+                "pairingRemainingSecs" to sec.policy.pairingRemainingSecs(),
+                "pin" to (sec.policy.currentPinOrNull() ?: ""),
                 "fingerprint" to sec.fingerprint(),
                 "publicKey" to sec.publicKeyBase64(),
                 "fastInputTokenPath" to File(context.filesDir, "fast_input.token").absolutePath
             )
         }
 
-        fun rotateLocalPin(context: Context): String {
+        fun enableLocalPairing(context: Context): String {
             val sec = instance?.securityStore ?: DeviceSecurityStore(context)
-            return sec.rotatePin()
+            val pin = sec.policy.enablePairingMode()
+            instance?.refreshStatusNotification()
+            return pin
+        }
+
+        fun disableLocalPairing(context: Context) {
+            val sec = instance?.securityStore ?: DeviceSecurityStore(context)
+            sec.policy.disablePairingMode()
+            instance?.refreshStatusNotification()
+        }
+
+        fun revokeLocalPeer(context: Context, peerDeviceId: String): Boolean {
+            val sec = instance?.securityStore ?: DeviceSecurityStore(context)
+            return sec.revokePeer(peerDeviceId)
+        }
+
+        fun savePinnedServerKey(context: Context, serverDeviceId: String, serverPublicKeyB64: String) {
+            val sec = instance?.securityStore ?: DeviceSecurityStore(context)
+            sec.savePinnedServerKey(serverDeviceId, serverPublicKeyB64)
         }
 
         fun syncIdentity(context: Context, deviceId: String, privateSeedB64: String?) {
@@ -137,6 +156,7 @@ class EcosystemClipboardService : Service() {
         @Volatile var socket: WebSocket? = null,
         @Volatile var connected: Boolean = false,
         @Volatile var authenticated: Boolean = false,
+        @Volatile var channel: SecureChannelKt? = null,
         @Volatile var currentUrl: String? = null,
         @Volatile var peerName: String = "",
         var retryDelayMs: Long = 2000L,
@@ -182,14 +202,14 @@ class EcosystemClipboardService : Service() {
         instance = this
         securityStore = DeviceSecurityStore(this)
         ensureNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification("Mesh ready"))
+        startForeground(NOTIFICATION_ID, buildNotification("Encrypted mesh ready"))
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboardManager.addPrimaryClipChangedListener(clipListener)
 
         if (isRunningOnTv()) {
             val tvId = currentDeviceId(this)
             localServer = LocalPeerServer(this, tvId, securityStore, "tv").also { it.start() }
-            updateNotification("TV Peer Server active (PIN: ${securityStore.currentPin()})")
+            updateNotification("TV Peer Server active (Encrypted :8900)")
         }
 
         connectRole("pc")
@@ -206,10 +226,6 @@ class EcosystemClipboardService : Service() {
         return START_STICKY
     }
 
-    /**
-     * Android 15+ (API 35+) enforces a 6-hour daily foreground-service budget for `dataSync`.
-     * Gracefully exit foreground mode and prompt the user to tap to resume instead of crashing.
-     */
     override fun onTimeout(startId: Int, fgsType: Int) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_DETACH)
@@ -224,7 +240,6 @@ class EcosystemClipboardService : Service() {
             try {
                 applicationContext.startForegroundService(restart)
             } catch (_: Exception) {
-                // On Android 12+/15+, background FGS starts can be restricted after timeout
             }
         } else {
             applicationContext.startService(restart)
@@ -254,6 +269,7 @@ class EcosystemClipboardService : Service() {
         state.socket = null
         state.connected = false
         state.authenticated = false
+        state.channel = null
         state.retryDelayMs = 2000L
         connectRole(role)
     }
@@ -273,31 +289,35 @@ class EcosystemClipboardService : Service() {
         state.currentUrl = wsUrl
         state.peerName = peerName
         state.authenticated = false
+        state.channel = null
         state.socket?.cancel()
 
         val request = Request.Builder().url(wsUrl).build()
         state.socket = httpClient.newWebSocket(request, object : WebSocketListener() {
-            override fun onOpen(ws: WebSocket, response: Response) {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
                 state.connected = true
                 state.authenticated = false
+                state.channel = null
                 state.retryDelayMs = 2000L
                 refreshStatusNotification()
             }
 
-            override fun onMessage(ws: WebSocket, text: String) {
-                handleInboundMessage(ws, state, text)
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                handleInboundMessage(webSocket, state, text)
             }
 
-            override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 state.connected = false
                 state.authenticated = false
+                state.channel = null
                 refreshStatusNotification()
                 scheduleReconnect(role, state)
             }
 
-            override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 state.connected = false
                 state.authenticated = false
+                state.channel = null
                 refreshStatusNotification()
                 scheduleReconnect(role, state)
             }
@@ -315,18 +335,34 @@ class EcosystemClipboardService : Service() {
     private fun refreshStatusNotification() {
         val activeNames = peers.values.filter { it.authenticated }.map { it.peerName }
         val text = when {
-            activeNames.isNotEmpty() -> "Authenticated: ${activeNames.joinToString(" • ")}"
-            isRunningOnTv() -> "TV Peer Server active (PIN: ${securityStore.currentPin()})"
+            activeNames.isNotEmpty() -> "Encrypted link: ${activeNames.joinToString(" • ")}"
+            isRunningOnTv() && securityStore.policy.isPairingOpen() ->
+                "TV Pairing Open (PIN: ${securityStore.policy.currentPinOrNull() ?: ""})"
+            isRunningOnTv() -> "TV Peer Server active (Encrypted :8900)"
             else -> "Searching for paired devices..."
         }
         updateNotification(text)
     }
 
+    private fun sendEncrypted(ws: WebSocket, ch: SecureChannelKt, plaintextJson: String): Boolean {
+        val (counter, ct) = ch.encryptText(plaintextJson)
+        val frame = JSONObject()
+            .put("type", "encrypted_frame")
+            .put("device_id", currentDeviceId(this))
+            .put("timestamp", System.currentTimeMillis())
+            .put("counter", counter)
+            .put("ciphertext", ct)
+            .toString()
+        return ws.send(frame)
+    }
+
     private fun broadcastToAllPeers(json: String): Boolean {
         var sentAny = false
         for (state in peers.values) {
-            if (state.connected && state.authenticated) {
-                if (state.socket?.send(json) == true) {
+            val ws = state.socket
+            val ch = state.channel
+            if (state.connected && state.authenticated && ws != null && ch != null) {
+                if (sendEncrypted(ws, ch, json)) {
                     sentAny = true
                 }
             }
@@ -336,21 +372,68 @@ class EcosystemClipboardService : Service() {
 
     private fun handleInboundMessage(ws: WebSocket, state: PeerSocketState, raw: String) {
         try {
-            val obj = JSONObject(raw)
-            when (obj.optString("type")) {
-                "auth_challenge" -> {
-                    val nonceB64 = obj.optString("nonce", "")
-                    val nonce = DeviceSecurityStore.decodeBase64(nonceB64) ?: return
-                    val sig = securityStore.signNonce(nonce)
-                    val reply = JSONObject()
-                        .put("type", "auth_response")
-                        .put("device_id", currentDeviceId(this))
-                        .put("timestamp", System.currentTimeMillis())
-                        .put("signature", sig)
-                        .toString()
-                    ws.send(reply)
+            val outer = JSONObject(raw)
+            val outerType = outer.optString("type")
+
+            if (outerType == "auth_challenge") {
+                val serverId = outer.optString("device_id", "")
+                val srvNonce = CryptoPrimitives.decodeBase64(outer.optString("nonce", "")) ?: return
+                val srvEph = CryptoPrimitives.decodeBase64(outer.optString("ephemeral_pubkey", "")) ?: return
+                val srvPubB64 = outer.optString("server_pubkey", "")
+                val srvPub = CryptoPrimitives.decodeBase64(srvPubB64) ?: return
+                val srvSig = outer.optString("server_signature", "")
+
+                // Mutual authentication: require pinned server Ed25519 key + valid signature!
+                val pinned = securityStore.getPinnedServerKey(serverId)
+                if (pinned == null || !CryptoPrimitives.constantTimeEquals(pinned, srvPubB64)) {
+                    ws.close(4003, "Unpinned server identity")
+                    return
+                }
+                val transcript = CryptoPrimitives.serverHandshakeTranscript(serverId, srvNonce, srvEph)
+                if (!CryptoPrimitives.ed25519Verify(srvPubB64, transcript, srvSig)) {
+                    ws.close(4003, "Invalid server handshake signature")
+                    return
                 }
 
+                val cliEph = EphemeralKeypairKt.generate()
+                val cliNonce = CryptoPrimitives.generateNonce()
+                val kex = JSONObject()
+                    .put("type", "key_exchange")
+                    .put("device_id", currentDeviceId(this))
+                    .put("timestamp", System.currentTimeMillis())
+                    .put("ephemeral_pubkey", cliEph.publicBase64())
+                    .put("client_nonce", CryptoPrimitives.encodeBase64(cliNonce))
+                    .toString()
+                ws.send(kex)
+
+                val ch = cliEph.deriveChannel(
+                    isServer = false,
+                    serverDeviceId = serverId,
+                    serverEd25519Pub = srvPub,
+                    serverNonce = srvNonce,
+                    clientNonce = cliNonce,
+                    peerEphemeralPub = srvEph
+                )
+                state.channel = ch
+
+                // Sign channel_binding inside the encrypted AEAD channel
+                val sig = securityStore.signBytes(ch.channelBinding)
+                val authResp = JSONObject()
+                    .put("type", "auth_response")
+                    .put("device_id", currentDeviceId(this))
+                    .put("timestamp", System.currentTimeMillis())
+                    .put("signature", sig)
+                    .toString()
+                sendEncrypted(ws, ch, authResp)
+                return
+            }
+
+            if (outerType != "encrypted_frame") return
+            val ch = state.channel ?: return
+            val decrypted = ch.decryptText(outer.optLong("counter", -1L), outer.optString("ciphertext", ""))
+            val obj = JSONObject(decrypted)
+
+            when (obj.optString("type")) {
                 "auth_result" -> {
                     state.authenticated = obj.optBoolean("authenticated", false)
                     refreshStatusNotification()

@@ -90,6 +90,36 @@ class EcosystemMessage {
         fields: {'mime_type': mimeType, 'payload': payload},
       );
 
+  factory EcosystemMessage.keyExchange({
+    required String deviceId,
+    required String ephemeralPubkey,
+    required String clientNonce,
+  }) =>
+      EcosystemMessage(
+        type: 'key_exchange',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        fields: {
+          'ephemeral_pubkey': ephemeralPubkey,
+          'client_nonce': clientNonce,
+        },
+      );
+
+  factory EcosystemMessage.encryptedFrame({
+    required String deviceId,
+    required int counter,
+    required String ciphertext,
+  }) =>
+      EcosystemMessage(
+        type: 'encrypted_frame',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        fields: {
+          'counter': counter,
+          'ciphertext': ciphertext,
+        },
+      );
+
   factory EcosystemMessage.authResponse({
     required String deviceId,
     required String signature,

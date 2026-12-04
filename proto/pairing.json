@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ecosystem.local/proto/pairing.json",
-  "title": "PairingAndAuthHandshake",
-  "description": "Ed25519 challenge-response authentication, 6-digit PIN pairing with proof-of-possession, and session token issuance.",
+  "title": "MutualAuthAndEncryptedPairingHandshake",
+  "description": "Mutual Ed25519 authentication, ephemeral X25519 key exchange, ChaCha20-Poly1305 AEAD framing, channel-bound proof-of-possession pairing, and session token issuance.",
   "type": "object",
   "required": ["type", "device_id", "timestamp"],
   "properties": {
@@ -12,6 +12,8 @@
       "type": "string",
       "enum": [
         "auth_challenge",
+        "key_exchange",
+        "encrypted_frame",
         "auth_response",
         "auth_result",
         "pair_request",
@@ -23,9 +25,28 @@
     {
       "properties": {
         "type": { "const": "auth_challenge" },
-        "nonce": { "type": "string", "minLength": 32 }
+        "nonce": { "type": "string", "minLength": 32 },
+        "ephemeral_pubkey": { "type": "string", "minLength": 32 },
+        "server_pubkey": { "type": "string", "minLength": 32 },
+        "server_signature": { "type": "string", "minLength": 64 }
       },
-      "required": ["nonce"]
+      "required": ["nonce", "ephemeral_pubkey", "server_pubkey", "server_signature"]
+    },
+    {
+      "properties": {
+        "type": { "const": "key_exchange" },
+        "ephemeral_pubkey": { "type": "string", "minLength": 32 },
+        "client_nonce": { "type": "string", "minLength": 32 }
+      },
+      "required": ["ephemeral_pubkey", "client_nonce"]
+    },
+    {
+      "properties": {
+        "type": { "const": "encrypted_frame" },
+        "counter": { "type": "integer", "minimum": 0 },
+        "ciphertext": { "type": "string", "minLength": 16 }
+      },
+      "required": ["counter", "ciphertext"]
     },
     {
       "properties": {

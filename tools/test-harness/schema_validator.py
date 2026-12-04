@@ -123,6 +123,23 @@ def main() -> int:
             "device_id": "pc-1",
             "timestamp": 1700000000006,
             "nonce": "N" * 44,
+            "ephemeral_pubkey": "E" * 44,
+            "server_pubkey": "K" * 44,
+            "server_signature": "S" * 88,
+        },
+        {
+            "type": "key_exchange",
+            "device_id": "phone-1",
+            "timestamp": 1700000000006,
+            "ephemeral_pubkey": "E" * 44,
+            "client_nonce": "C" * 44,
+        },
+        {
+            "type": "encrypted_frame",
+            "device_id": "phone-1",
+            "timestamp": 1700000000006,
+            "counter": 0,
+            "ciphertext": "Z" * 32,
         },
         {
             "type": "auth_response",

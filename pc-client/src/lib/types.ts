@@ -1,9 +1,26 @@
+export interface PeerPermissions {
+  input: boolean;
+  clipboard: boolean;
+  files: boolean;
+}
+
 export interface PairedPeer {
   device_id: string;
   device_name: string;
   device_type: 'pc' | 'phone' | 'tv';
   public_key: string;
+  fingerprint: string;
   paired_at: number;
+  permissions: PeerPermissions;
+}
+
+export interface PendingPairInfo {
+  device_id: string;
+  device_name: string;
+  device_type: 'pc' | 'phone' | 'tv';
+  fingerprint: string;
+  requested_at: number;
+  default_permissions: PeerPermissions;
 }
 
 export interface MirroredNotification {
@@ -41,8 +58,11 @@ export interface HubStatus {
   display_backend: string;
   input_ready: boolean;
   fingerprint: string;
+  pairing_open: boolean;
+  pairing_remaining_secs: number;
   pairing_pin: string;
   pairing_uri: string;
+  pending_pairs: PendingPairInfo[];
   paired_peers: PairedPeer[];
   recent_notifications: MirroredNotification[];
 }

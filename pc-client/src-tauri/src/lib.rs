@@ -4,6 +4,7 @@ pub mod media_server;
 pub mod network_listener;
 pub mod pairing;
 pub mod protocol;
+pub mod secure_channel;
 pub mod tray;
 pub mod tv_adb_bridge;
 #[cfg(target_os = "linux")]
@@ -19,7 +20,10 @@ use tokio::sync::broadcast;
 use crate::discovery::DiscoveryAdvertiser;
 use crate::media_server::{MediaRegistry, SharedFileEntry};
 use crate::network_listener::{MirroredNotification, ServiceState};
-use crate::pairing::{PairedPeer, PairingManager, SessionTokenStore};
+use crate::pairing::{
+    PairedPeer, PairingManager, PeerPermissions, PendingPairInfo, SessionTokenStore,
+    DEFAULT_PAIRING_WINDOW_SECS,
+};
 use crate::protocol::{EcosystemEvent, WireEnvelope};
 use crate::tv_adb_bridge::{AdbDeviceInfo, DeviceCommand, DeviceTarget};
 
@@ -30,6 +34,7 @@ pub struct AppContext {
     pub device_id: String,
     pub device_name: String,
     pub pairing: Arc<PairingManager>,
+    pub sessions: Arc<SessionTokenStore>,
     pub service_state: Arc<ServiceState>,
     pub media_registry: MediaRegistry,
     pub outbound_tx: broadcast::Sender<String>,
@@ -46,8 +51,11 @@ pub struct HubStatus {
     pub display_backend: String,
     pub input_ready: bool,
     pub fingerprint: String,
+    pub pairing_open: bool,
+    pub pairing_remaining_secs: u64,
     pub pairing_pin: String,
     pub pairing_uri: String,
+    pub pending_pairs: Vec<PendingPairInfo>,
     pub paired_peers: Vec<PairedPeer>,
     pub recent_notifications: Vec<MirroredNotification>,
 }
@@ -76,16 +84,15 @@ fn get_hub_status(ctx: State<'_, AppContext>) -> HubStatus {
     let ip = local_ip_address::local_ip()
         .map(|addr| addr.to_string())
         .unwrap_or_else(|_| "127.0.0.1".to_string());
-    let pin = ctx.pairing.current_pin();
+    let remaining = ctx.pairing.pairing_remaining_secs();
+    let pairing_open = remaining > 0;
+    let pin = ctx.pairing.current_pin().unwrap_or_default();
     let fingerprint = ctx.pairing.fingerprint();
-    let pairing_uri = build_pairing_uri(
-        &ip,
-        WS_PORT,
-        &pin,
-        &ctx.device_id,
-        &ctx.device_name,
-        &fingerprint,
-    );
+    let pairing_uri = if pairing_open {
+        build_pairing_uri(&ip, WS_PORT, &pin, &ctx.device_id, &ctx.device_name, &fingerprint)
+    } else {
+        String::new()
+    };
 
     HubStatus {
         device_id: ctx.device_id.clone(),
@@ -96,16 +103,74 @@ fn get_hub_status(ctx: State<'_, AppContext>) -> HubStatus {
         display_backend: ctx.service_state.display_backend.clone(),
         input_ready: ctx.service_state.is_input_ready(),
         fingerprint,
+        pairing_open,
+        pairing_remaining_secs: remaining,
         pairing_pin: pin,
         pairing_uri,
+        pending_pairs: ctx.pairing.list_pending_pairs(),
         paired_peers: ctx.pairing.list_peers(),
         recent_notifications: ctx.service_state.list_notifications(),
     }
 }
 
 #[tauri::command]
+fn enable_pairing_mode(ctx: State<'_, AppContext>) -> String {
+    ctx.pairing.enable_pairing_mode(DEFAULT_PAIRING_WINDOW_SECS)
+}
+
+#[tauri::command]
+fn disable_pairing_mode(ctx: State<'_, AppContext>) {
+    ctx.pairing.disable_pairing_mode();
+}
+
+#[tauri::command]
 fn rotate_pairing_pin(ctx: State<'_, AppContext>) -> String {
     ctx.pairing.rotate_pin()
+}
+
+#[tauri::command]
+fn approve_pending_pair(
+    ctx: State<'_, AppContext>,
+    device_id: String,
+    approved: bool,
+    input: Option<bool>,
+    clipboard: Option<bool>,
+    files: Option<bool>,
+) -> bool {
+    let perms = match (input, clipboard, files) {
+        (Some(i), Some(c), Some(f)) => Some(PeerPermissions {
+            input: i,
+            clipboard: c,
+            files: f,
+        }),
+        _ => None,
+    };
+    ctx.pairing.resolve_pending_pair(&device_id, approved, perms)
+}
+
+#[tauri::command]
+fn revoke_peer(ctx: State<'_, AppContext>, device_id: String) -> bool {
+    let removed = ctx.pairing.revoke_peer(&device_id);
+    ctx.sessions.revoke_device(&device_id);
+    removed
+}
+
+#[tauri::command]
+fn update_peer_permissions(
+    ctx: State<'_, AppContext>,
+    device_id: String,
+    input: bool,
+    clipboard: bool,
+    files: bool,
+) -> Option<PairedPeer> {
+    ctx.pairing.update_peer_permissions(
+        &device_id,
+        PeerPermissions {
+            input,
+            clipboard,
+            files,
+        },
+    )
 }
 
 #[tauri::command]
@@ -321,7 +386,8 @@ pub fn run() {
     let app_ctx = AppContext {
         device_id: device_id.clone(),
         device_name,
-        pairing,
+        pairing: Arc::clone(&pairing),
+        sessions: Arc::clone(&sessions),
         service_state: Arc::clone(&service_state),
         media_registry: media_registry.clone(),
         outbound_tx: outbound_tx.clone(),
@@ -339,7 +405,12 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_hub_status,
+            enable_pairing_mode,
+            disable_pairing_mode,
             rotate_pairing_pin,
+            approve_pending_pair,
+            revoke_peer,
+            update_peer_permissions,
             clear_notifications,
             cast_local_file,
             list_adb_targets,
@@ -379,10 +450,16 @@ pub fn run() {
 
             // Spawn authenticated local HTTP server on port 8901 for casting & file transfer
             let media_reg = media_registry.clone();
+            let media_pairing = Arc::clone(&pairing);
             let media_sessions = Arc::clone(&sessions);
             tauri::async_runtime::spawn(async move {
-                if let Err(e) =
-                    media_server::start_media_server(MEDIA_PORT, media_reg, media_sessions).await
+                if let Err(e) = media_server::start_media_server(
+                    MEDIA_PORT,
+                    media_reg,
+                    media_pairing,
+                    media_sessions,
+                )
+                .await
                 {
                     eprintln!("[Ecosystem][Media] Fatal server error: {}", e);
                 }

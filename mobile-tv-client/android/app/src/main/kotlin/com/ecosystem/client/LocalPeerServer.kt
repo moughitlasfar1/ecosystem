@@ -103,7 +103,11 @@ class LocalPeerServer(
         )
     }
 
-    private class ConnectionSession(val nonce: ByteArray) {
+    private class ConnectionSession(
+        val serverNonce: ByteArray,
+        var ephemeral: EphemeralKeypairKt?
+    ) {
+        var channel: SecureChannelKt? = null
         var authenticatedDeviceId: String? = null
         var sessionToken: String? = null
     }
@@ -209,7 +213,8 @@ class LocalPeerServer(
     }
 
     private fun handleWsClient(socket: Socket) {
-        val session = ConnectionSession(DeviceSecurityStore.generateNonce())
+        val eph = EphemeralKeypairKt.generate()
+        val session = ConnectionSession(CryptoPrimitives.generateNonce(), eph)
         try {
             val input = BufferedInputStream(socket.getInputStream())
             val output = BufferedOutputStream(socket.getOutputStream())
@@ -254,12 +259,16 @@ class LocalPeerServer(
                 .toString()
             writeWsText(output, beacon)
 
-            // 2) Send fresh 32-byte random Ed25519 challenge nonce
+            // 2) Mutual-auth challenge with ephemeral X25519 pubkey & server Ed25519 signature
+            val srvSig = security.signServerHandshake(deviceId, session.serverNonce, eph.publicBytes)
             val challenge = JSONObject()
                 .put("type", "auth_challenge")
                 .put("device_id", deviceId)
                 .put("timestamp", System.currentTimeMillis())
-                .put("nonce", DeviceSecurityStore.encodeBase64(session.nonce))
+                .put("nonce", CryptoPrimitives.encodeBase64(session.serverNonce))
+                .put("ephemeral_pubkey", eph.publicBase64())
+                .put("server_pubkey", security.publicKeyBase64())
+                .put("server_signature", srvSig)
                 .toString()
             writeWsText(output, challenge)
 
@@ -268,9 +277,68 @@ class LocalPeerServer(
                 when (frame.first) {
                     0x1 -> {
                         val text = String(frame.second, Charsets.UTF_8)
-                        val reply = handleIncomingMessage(text, session)
+                        val outer = try {
+                            JSONObject(text)
+                        } catch (_: Exception) {
+                            continue
+                        }
+
+                        // Phase A: Require X25519 key_exchange before accepting any auth/input frame
+                        val activeCh = session.channel
+                        if (activeCh == null) {
+                            if (outer.optString("type") == "key_exchange") {
+                                val peerEph = CryptoPrimitives.decodeBase64(outer.optString("ephemeral_pubkey", ""))
+                                val cliNonce = CryptoPrimitives.decodeBase64(outer.optString("client_nonce", ""))
+                                val myEph = session.ephemeral
+                                session.ephemeral = null
+                                if (peerEph == null || peerEph.size != 32 || cliNonce == null || cliNonce.size != 32 || myEph == null) {
+                                    break
+                                }
+                                session.channel = myEph.deriveChannel(
+                                    isServer = true,
+                                    serverDeviceId = deviceId,
+                                    serverEd25519Pub = security.publicKeyBytes(),
+                                    serverNonce = session.serverNonce,
+                                    clientNonce = cliNonce,
+                                    peerEphemeralPub = peerEph
+                                )
+                            } else if (outer.has("seq")) {
+                                val errAck = JSONObject()
+                                    .put("type", "ack")
+                                    .put("device_id", deviceId)
+                                    .put("timestamp", System.currentTimeMillis())
+                                    .put("ack_seq", outer.optLong("seq"))
+                                    .put("status", "error")
+                                    .put("error", "encryption_required")
+                                    .toString()
+                                writeWsText(output, errAck)
+                            }
+                            continue
+                        }
+
+                        // Phase B: Encrypted AEAD channel active — reject any unencrypted frame
+                        if (outer.optString("type") != "encrypted_frame") {
+                            break
+                        }
+                        val counter = outer.optLong("counter", -1L)
+                        val ciphertext = outer.optString("ciphertext", "")
+                        val decrypted = try {
+                            activeCh.decryptText(counter, ciphertext)
+                        } catch (_: Exception) {
+                            break
+                        }
+
+                        val reply = handleIncomingMessage(decrypted, session, activeCh.channelBinding)
                         if (reply != null) {
-                            writeWsText(output, reply)
+                            val (encCounter, encCt) = activeCh.encryptText(reply)
+                            val wrapped = JSONObject()
+                                .put("type", "encrypted_frame")
+                                .put("device_id", deviceId)
+                                .put("timestamp", System.currentTimeMillis())
+                                .put("counter", encCounter)
+                                .put("ciphertext", encCt)
+                                .toString()
+                            writeWsText(output, wrapped)
                         }
                     }
                     0x8 -> break // Close
@@ -279,13 +347,17 @@ class LocalPeerServer(
             }
         } catch (_: Exception) {
         } finally {
-            security.revokeSessionToken(session.sessionToken)
+            security.policy.revokeSessionToken(session.sessionToken)
             clients.remove(socket)
             try { socket.close() } catch (_: Exception) {}
         }
     }
 
-    private fun handleIncomingMessage(raw: String, session: ConnectionSession): String? {
+    private fun handleIncomingMessage(
+        raw: String,
+        session: ConnectionSession,
+        channelBinding: ByteArray
+    ): String? {
         val obj = try {
             JSONObject(raw)
         } catch (_: Exception) {
@@ -299,10 +371,10 @@ class LocalPeerServer(
             "auth_response" -> {
                 val sig = obj.optString("signature", "")
                 val ok = sourceDeviceId.isNotBlank() &&
-                    security.verifyTrustedPeer(sourceDeviceId, session.nonce, sig)
+                    security.policy.verifyTrustedPeer(sourceDeviceId, channelBinding, sig)
                 return if (ok) {
-                    security.revokeSessionToken(session.sessionToken)
-                    val token = security.issueSessionToken(sourceDeviceId)
+                    security.policy.revokeSessionToken(session.sessionToken)
+                    val token = security.policy.issueSessionToken(sourceDeviceId)
                     session.authenticatedDeviceId = sourceDeviceId
                     session.sessionToken = token
                     JSONObject()
@@ -330,12 +402,12 @@ class LocalPeerServer(
                 val err = if (sourceDeviceId.isBlank()) {
                     "Missing device_id"
                 } else {
-                    security.verifyAndPair(pin, sourceDeviceId, pubKey, sig, session.nonce)
+                    security.verifyAndPair(pin, sourceDeviceId, pubKey, sig, channelBinding)
                 }
 
                 return if (err == null) {
-                    security.revokeSessionToken(session.sessionToken)
-                    val token = security.issueSessionToken(sourceDeviceId)
+                    security.policy.revokeSessionToken(session.sessionToken)
+                    val token = security.policy.issueSessionToken(sourceDeviceId)
                     session.authenticatedDeviceId = sourceDeviceId
                     session.sessionToken = token
                     JSONObject()
@@ -357,12 +429,13 @@ class LocalPeerServer(
                 }
             }
 
-            "discovery_beacon", "auth_challenge", "auth_result", "pair_response", "ack" -> return null
+            "discovery_beacon", "auth_challenge", "key_exchange", "encrypted_frame",
+            "auth_result", "pair_response", "ack" -> return null
         }
 
-        // Strict authentication gate: block all operational commands until Ed25519 auth succeeds
+        // Strict authentication + live trust check
         val authedId = session.authenticatedDeviceId
-        if (authedId == null || authedId != sourceDeviceId || !security.isTrusted(authedId)) {
+        if (authedId == null || authedId != sourceDeviceId || !security.policy.isTrusted(authedId)) {
             if (obj.has("seq")) {
                 return JSONObject()
                     .put("type", "ack")
@@ -618,7 +691,7 @@ class LocalPeerServer(
             // Require valid Bearer session token issued after Ed25519 authentication
             val authHeader = headers["authorization"] ?: ""
             val bearer = if (authHeader.startsWith("Bearer ")) authHeader.substring(7).trim() else null
-            if (security.validateSessionToken(bearer) == null) {
+            if (security.policy.validateSessionToken(bearer) == null) {
                 sendHttpResponse(output, 401, "text/plain", "Unauthorized")
                 return
             }

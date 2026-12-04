@@ -80,8 +80,31 @@ class MainActivity : FlutterActivity() {
                     result.success(EcosystemClipboardService.getLocalServerInfo(this))
                 }
 
+                "enableLocalPairing" -> {
+                    result.success(EcosystemClipboardService.enableLocalPairing(this))
+                }
+
+                "disableLocalPairing" -> {
+                    EcosystemClipboardService.disableLocalPairing(this)
+                    result.success(true)
+                }
+
                 "rotateLocalPin" -> {
-                    result.success(EcosystemClipboardService.rotateLocalPin(this))
+                    result.success(EcosystemClipboardService.enableLocalPairing(this))
+                }
+
+                "revokeLocalPeer" -> {
+                    val peerId = call.argument<String>("deviceId") ?: ""
+                    result.success(EcosystemClipboardService.revokeLocalPeer(this, peerId))
+                }
+
+                "savePinnedServerKey" -> {
+                    val serverId = call.argument<String>("serverDeviceId") ?: ""
+                    val serverPub = call.argument<String>("serverPublicKey") ?: ""
+                    if (serverId.isNotBlank() && serverPub.isNotBlank()) {
+                        EcosystemClipboardService.savePinnedServerKey(this, serverId, serverPub)
+                    }
+                    result.success(true)
                 }
 
                 "configureBackgroundLink" -> {

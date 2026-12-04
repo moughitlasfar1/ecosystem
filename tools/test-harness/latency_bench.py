@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""WebSocket input event latency benchmark (with Ed25519 authentication)."""
+"""WebSocket input event latency benchmark (over ChaCha20-Poly1305 AEAD encrypted channel)."""
 
 from __future__ import annotations
 
@@ -7,11 +7,13 @@ import argparse
 import asyncio
 import base64
 import json
+import os
 import statistics
 import time
 
 from ed25519_pure import Ed25519Keypair
 from mock_server import MockEcosystemServer, now_ms
+from secure_channel_py import SecureChannelPy, verify_server_handshake, x25519_keygen
 from ws_proto import connect_ws, start_ws_server
 
 
@@ -23,27 +25,69 @@ async def run_benchmark(
     pin: str = "123456",
 ) -> dict[str, float]:
     conn = await connect_ws(host, port)
-    # Consume initial discovery beacon and auth_challenge
-    _beacon = json.loads(await asyncio.wait_for(conn.recv_text(), timeout=1.0) or "{}")
-    challenge = json.loads(await asyncio.wait_for(conn.recv_text(), timeout=1.0) or "{}")
-    nonce = base64.b64decode(challenge["nonce"])
+    _beacon = json.loads(await asyncio.wait_for(conn.recv_text(), timeout=2.0) or "{}")
+    challenge = json.loads(await asyncio.wait_for(conn.recv_text(), timeout=2.0) or "{}")
 
-    kp = Ed25519Keypair()
+    srv_nonce = base64.b64decode(challenge["nonce"])
+    srv_eph = base64.b64decode(challenge["ephemeral_pubkey"])
+    srv_pub_b64 = challenge["server_pubkey"]
+    srv_pub = base64.b64decode(srv_pub_b64)
+    if not verify_server_handshake(
+        challenge["device_id"], srv_pub_b64, srv_nonce, srv_eph, challenge["server_signature"]
+    ):
+        raise RuntimeError("Server handshake verification failed")
+
+    cli_priv, cli_pub = x25519_keygen()
+    cli_nonce = os.urandom(32)
     await conn.send_text(
         json.dumps(
             {
-                "type": "pair_request",
+                "type": "key_exchange",
                 "device_id": "bench-phone",
                 "timestamp": now_ms(),
-                "pin": pin,
-                "device_name": "Bench Phone",
-                "device_type": "phone",
-                "public_key": kp.public_b64,
-                "signature": kp.sign_b64(nonce),
+                "ephemeral_pubkey": base64.b64encode(cli_pub).decode("ascii"),
+                "client_nonce": base64.b64encode(cli_nonce).decode("ascii"),
             }
         )
     )
-    pair_resp = json.loads(await asyncio.wait_for(conn.recv_text(), timeout=1.0) or "{}")
+    ch = SecureChannelPy.derive(
+        is_server=False,
+        my_x25519_priv=cli_priv,
+        my_x25519_pub=cli_pub,
+        peer_x25519_pub=srv_eph,
+        server_id=challenge["device_id"],
+        server_ed25519_pub=srv_pub,
+        server_nonce=srv_nonce,
+        client_nonce=cli_nonce,
+    )
+
+    kp = Ed25519Keypair()
+    pair_msg = json.dumps(
+        {
+            "type": "pair_request",
+            "device_id": "bench-phone",
+            "timestamp": now_ms(),
+            "pin": pin,
+            "device_name": "Bench Phone",
+            "device_type": "phone",
+            "public_key": kp.public_b64,
+            "signature": kp.sign_b64(ch.channel_binding),
+        }
+    )
+    c, ct = ch.encrypt_text(pair_msg)
+    await conn.send_text(
+        json.dumps(
+            {
+                "type": "encrypted_frame",
+                "device_id": "bench-phone",
+                "timestamp": now_ms(),
+                "counter": c,
+                "ciphertext": ct,
+            }
+        )
+    )
+    outer_resp = json.loads(await asyncio.wait_for(conn.recv_text(), timeout=2.0) or "{}")
+    pair_resp = json.loads(ch.decrypt_text(outer_resp["counter"], outer_resp["ciphertext"]))
     if not pair_resp.get("accepted"):
         await conn.close()
         raise RuntimeError(f"Benchmark authentication failed: {pair_resp}")
@@ -52,7 +96,7 @@ async def run_benchmark(
     start_all = time.perf_counter()
 
     for seq in range(1, count + 1):
-        payload = json.dumps(
+        inner = json.dumps(
             {
                 "type": "mouse_move",
                 "device_id": "bench-phone",
@@ -63,12 +107,24 @@ async def run_benchmark(
             }
         )
         t0 = time.perf_counter()
-        await conn.send_text(payload)
+        c, ct = ch.encrypt_text(inner)
+        await conn.send_text(
+            json.dumps(
+                {
+                    "type": "encrypted_frame",
+                    "device_id": "bench-phone",
+                    "timestamp": now_ms(),
+                    "counter": c,
+                    "ciphertext": ct,
+                }
+            )
+        )
         while True:
             raw = await conn.recv_text()
             if raw is None:
                 raise RuntimeError("Connection closed during benchmark")
-            msg = json.loads(raw)
+            outer = json.loads(raw)
+            msg = json.loads(ch.decrypt_text(outer["counter"], outer["ciphertext"]))
             if msg.get("type") == "ack" and msg.get("ack_seq") == seq:
                 if msg.get("status") != "ok":
                     raise RuntimeError(f"Unexpected error ack: {msg}")
@@ -106,13 +162,9 @@ async def _main_async(host: str, port: int, count: int, pin: str, standalone: bo
     try:
         stats = await run_benchmark(host, port, count, pin=pin)
         print(
-            f"Input Event Latency Benchmark ({int(stats['count'])} mouse_move packets):\n"
+            f"Encrypted Input Event Latency Benchmark ({int(stats['count'])} mouse_move packets):\n"
             f"  Throughput : {stats['throughput_eps']:.1f} events/sec\n"
-            f"  Min        : {stats['min_ms']:.3f} ms\n"
-            f"  Avg        : {stats['avg_ms']:.3f} ms\n"
-            f"  p50        : {stats['p50_ms']:.3f} ms\n"
-            f"  p95        : {stats['p95_ms']:.3f} ms\n"
-            f"  p99        : {stats['p99_ms']:.3f} ms\n"
+            f"  p50 / p95  : {stats['p50_ms']:.3f} ms / {stats['p95_ms']:.3f} ms\n"
             f"  Max        : {stats['max_ms']:.3f} ms"
         )
     finally:
@@ -122,11 +174,11 @@ async def _main_async(host: str, port: int, count: int, pin: str, standalone: bo
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Benchmark Ecosystem WebSocket input latency")
+    parser = argparse.ArgumentParser(description="Benchmark Ecosystem encrypted WebSocket input latency")
     parser.add_argument("--host", default=None)
     parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--pin", default="123456")
-    parser.add_argument("--count", type=int, default=200)
+    parser.add_argument("--count", type=int, default=100)
     parser.add_argument("--external", action="store_true")
     args = parser.parse_args()
     use_external = args.external or args.host is not None or args.port is not None

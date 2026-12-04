@@ -32,6 +32,8 @@
         "key_action",
         "discovery_beacon",
         "auth_challenge",
+        "key_exchange",
+        "encrypted_frame",
         "auth_response",
         "auth_result",
         "pair_request",
@@ -108,14 +110,33 @@
     {
       "properties": {
         "type": { "const": "auth_challenge" },
-        "nonce": { "type": "string", "minLength": 32, "description": "Base64-encoded 32-byte random per-connection challenge nonce" }
+        "nonce": { "type": "string", "minLength": 32, "description": "Base64-encoded 32-byte random per-connection server challenge nonce" },
+        "ephemeral_pubkey": { "type": "string", "minLength": 32, "description": "Base64-encoded 32-byte server ephemeral X25519 public key" },
+        "server_pubkey": { "type": "string", "minLength": 32, "description": "Base64-encoded 32-byte server long-term Ed25519 public key" },
+        "server_signature": { "type": "string", "minLength": 64, "description": "Base64-encoded Ed25519 signature over server handshake transcript" }
       },
-      "required": ["nonce"]
+      "required": ["nonce", "ephemeral_pubkey", "server_pubkey", "server_signature"]
+    },
+    {
+      "properties": {
+        "type": { "const": "key_exchange" },
+        "ephemeral_pubkey": { "type": "string", "minLength": 32, "description": "Base64-encoded 32-byte client ephemeral X25519 public key" },
+        "client_nonce": { "type": "string", "minLength": 32, "description": "Base64-encoded 32-byte client random nonce" }
+      },
+      "required": ["ephemeral_pubkey", "client_nonce"]
+    },
+    {
+      "properties": {
+        "type": { "const": "encrypted_frame" },
+        "counter": { "type": "integer", "minimum": 0, "description": "Strictly monotonic per-direction ChaCha20-Poly1305 AEAD nonce counter" },
+        "ciphertext": { "type": "string", "minLength": 16, "description": "Base64-encoded ChaCha20-Poly1305 ciphertext + 16-byte Poly1305 tag" }
+      },
+      "required": ["counter", "ciphertext"]
     },
     {
       "properties": {
         "type": { "const": "auth_response" },
-        "signature": { "type": "string", "minLength": 64, "description": "Base64-encoded Ed25519 signature over raw challenge nonce bytes" }
+        "signature": { "type": "string", "minLength": 64, "description": "Base64-encoded Ed25519 signature over SHA-256 channel_binding transcript" }
       },
       "required": ["signature"]
     },

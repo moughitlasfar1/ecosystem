@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../core/clipboard_bridge.dart';
 import '../core/discovery_service.dart';
 import '../core/pairing_service.dart';
 import '../core/protocol.dart';
+import '../core/secure_channel.dart';
 import '../core/ws_client.dart';
 import 'media_receiver_screen.dart';
 
@@ -49,9 +51,12 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
   String _deviceId = 'tv-init';
   String _publicKey = '';
   String _privateSeed = '';
-  String _localPin = '------';
+  bool _localPairingOpen = false;
+  int _localPairingRemaining = 0;
+  String _localPin = '';
   String _localFingerprint = '';
   String? _pendingHubPin;
+  Timer? _pinPollTimer;
   DiscoveredPeer? _hub;
   bool _connected = false;
   bool _authenticated = false;
@@ -82,6 +87,7 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
       privateSeedB64: _privateSeed,
     );
     await _refreshLocalServerInfo();
+    _pinPollTimer = Timer.periodic(const Duration(seconds: 2), (_) => _refreshLocalServerInfo());
 
     // Receive events BOTH from PC Hub AND directly from Phone via LocalPeerServer (PC OFF!)
     _incomingSub = _wsClient.incoming.listen(_onRemoteEvent);
@@ -126,11 +132,16 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
     final info = await widget.platformBridge.getLocalServerInfo();
     if (info != null && mounted) {
       setState(() {
-        _localPin = (info['pin'] as String?) ?? _localPin;
+        _localPairingOpen = info['pairingOpen'] == true;
+        _localPairingRemaining = (info['pairingRemainingSecs'] as num?)?.toInt() ?? 0;
+        _localPin = (info['pin'] as String?) ?? '';
         _localFingerprint = (info['fingerprint'] as String?) ?? _localFingerprint;
-        _statusSubtitle = _connected
-            ? 'Linked to ${_hub?.name ?? "PC Hub"} • TV PIN: $_localPin'
-            : 'Direct Peer Ready (:8900) • TV PIN: $_localPin';
+        final pinText = _localPairingOpen
+            ? 'TV Pairing Open (${_localPairingRemaining}s) • PIN: $_localPin'
+            : 'Encrypted Direct Peer (:8900) • Pairing Closed';
+        _statusSubtitle = _authenticated
+            ? 'Authenticated with ${_hub?.name ?? "PC Hub"} • $pinText'
+            : pinText;
       });
     }
   }
@@ -172,9 +183,51 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
         });
       }
     } else if (msg.type == 'auth_challenge') {
-      final nonce = msg.fields['nonce'] as String?;
-      if (nonce == null || nonce.isEmpty) return;
-      final sig = await _pairing.signNonceBase64(nonce);
+      final nonceB64 = msg.fields['nonce'] as String?;
+      final srvEphB64 = msg.fields['ephemeral_pubkey'] as String?;
+      final srvPubB64 = msg.fields['server_pubkey'] as String?;
+      final srvSigB64 = msg.fields['server_signature'] as String?;
+      if (nonceB64 == null || srvEphB64 == null || srvPubB64 == null || srvSigB64 == null) {
+        return;
+      }
+      final srvNonce = base64Decode(nonceB64);
+      final srvEph = base64Decode(srvEphB64);
+      final srvPub = base64Decode(srvPubB64);
+
+      final sigOk = await SecureChannelDart.verifyServerHandshake(
+        serverDeviceId: msg.deviceId,
+        serverPubKeyB64: srvPubB64,
+        serverNonce: srvNonce,
+        serverEphemeralPub: srvEph,
+        serverSignatureB64: srvSigB64,
+      );
+      if (!sigOk) {
+        _wsClient.disconnect();
+        return;
+      }
+
+      final pinnedKey = await _pairing.getPinnedPeerPublicKey(msg.deviceId);
+      if (pinnedKey != null && pinnedKey != srvPubB64) {
+        _wsClient.disconnect();
+        return;
+      }
+
+      final (channel, cliEphB64, cliNonceB64) = await SecureChannelDart.establishClientChannel(
+        serverDeviceId: msg.deviceId,
+        serverEd25519Pub: srvPub,
+        serverNonce: srvNonce,
+        serverX25519Pub: srvEph,
+      );
+      _wsClient.sendPlaintextHandshake(
+        EcosystemMessage.keyExchange(
+          deviceId: _deviceId,
+          ephemeralPubkey: cliEphB64,
+          clientNonce: cliNonceB64,
+        ),
+      );
+      _wsClient.attachSecureChannel(channel);
+
+      final sig = await _pairing.signBytesBase64(channel.channelBinding);
       final pin = _pendingHubPin;
       if (pin != null && pin.length == 6) {
         _pendingHubPin = null;
@@ -201,21 +254,18 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
       if (mounted) {
         setState(() {
           _authenticated = ok;
-          _statusSubtitle = ok
-              ? 'Authenticated with ${_hub?.name ?? "PC Hub"} • TV PIN: $_localPin'
-              : 'Pair needed for PC Hub • TV PIN: $_localPin';
         });
+        await _refreshLocalServerInfo();
       }
     } else if (msg.type == 'pair_response') {
       final accepted = msg.fields['accepted'] == true;
       final peerKey = msg.fields['public_key'] as String?;
       if (accepted && peerKey != null && msg.deviceId.isNotEmpty) {
         await _pairing.saveTrustedPeer(msg.deviceId, peerKey);
+        await widget.platformBridge.savePinnedServerKey(msg.deviceId, peerKey);
         if (mounted) {
-          setState(() {
-            _authenticated = true;
-            _statusSubtitle = 'Paired with ${_hub?.name ?? "PC Hub"} • TV PIN: $_localPin';
-          });
+          setState(() => _authenticated = true);
+          await _refreshLocalServerInfo();
         }
       }
     } else if (msg.type == 'cast_intent') {
@@ -358,11 +408,12 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
 
   Future<void> _activateTile(int index) async {
     if (index == 1) {
-      final rotated = await widget.platformBridge.rotateLocalPin();
-      if (rotated != null && mounted) {
-        setState(() => _localPin = rotated);
-        await _refreshLocalServerInfo();
+      if (_localPairingOpen) {
+        await widget.platformBridge.disableLocalPairing();
+      } else {
+        await widget.platformBridge.enableLocalPairing();
       }
+      await _refreshLocalServerInfo();
       return;
     }
     if (index == 2) {
@@ -376,6 +427,7 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
 
   @override
   void dispose() {
+    _pinPollTimer?.cancel();
     _bannerTimer?.cancel();
     _incomingSub?.cancel();
     _localPeerSub?.cancel();
@@ -395,11 +447,11 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
     final tiles = [
       ('Cast Ready', Icons.cast_connected_rounded, 'Stream movies directly over Wi-Fi'),
       (
-        'TV Pairing PIN: $_localPin',
-        Icons.pin_rounded,
-        _localFingerprint.isNotEmpty
-            ? 'SHA-256: $_localFingerprint • Select to rotate'
-            : 'Enter this PIN on Phone to pair directly'
+        _localPairingOpen ? 'TV PIN: $_localPin (${_localPairingRemaining}s)' : 'Open TV Pairing (2 min)',
+        _localPairingOpen ? Icons.lock_open_rounded : Icons.lock_rounded,
+        _localPairingOpen
+            ? 'SHA-256: $_localFingerprint • Select to close'
+            : 'Pairing closed by default • Select to open for 2 min'
       ),
       (
         _authenticated ? 'PC Hub Authenticated' : 'Pair PC Hub',

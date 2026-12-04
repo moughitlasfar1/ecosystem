@@ -13,18 +13,18 @@ permissions:
 
 jobs:
   test:
-    name: Security, Protocol, Rust, Flutter & DEX Checks
+    name: Security, Protocol, Rust, Real-Server E2E, Flutter, Kotlin & DEX Checks
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Protocol schema validation & drift check
+      - name: Protocol schema validation & field-level drift check
         run: |
           python3 tools/proto_gen.py --check
           python3 tools/test-harness/schema_validator.py
 
-      - name: Python security & E2E integration tests
+      - name: Python encrypted security & E2E tests
         run: python3 tools/test-harness/test_e2e.py
 
       - name: Set up Java 17 & verify FastInputDaemon DEX build
@@ -56,8 +56,13 @@ jobs:
         with:
           workspaces: pc-client/src-tauri
 
-      - name: Run Rust security & unit tests
+      - name: Run Rust security, AEAD & unit tests
         run: cargo test --manifest-path pc-client/src-tauri/Cargo.toml
+
+      - name: Build real Rust PC Hub headless server & run live Python E2E against it
+        run: |
+          cargo build --bin headless_server --manifest-path pc-client/src-tauri/Cargo.toml
+          python3 tools/test-harness/test_real_pc_server.py
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
@@ -65,11 +70,16 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Run Flutter static analysis
+      - name: Run Flutter static analysis & unit tests
         working-directory: mobile-tv-client
         run: |
           flutter pub get
           flutter analyze --no-fatal-infos
+          flutter test
+
+      - name: Run Kotlin Android JVM security unit tests
+        working-directory: mobile-tv-client/android
+        run: ./gradlew :app:testDebugUnitTest
 
   build-android:
     name: Build Android Phone & TV APKs
@@ -92,15 +102,19 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Decode Android release keystore (when CI secrets configured)
+      - name: Decode Android release keystore (fail tagged releases if missing)
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          IS_TAG_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
         run: |
           if [ -n "$KEYSTORE_B64" ]; then
             echo "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/ecosystem-release.jks"
             echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/ecosystem-release.jks" >> "$GITHUB_ENV"
+          elif [ "$IS_TAG_RELEASE" = "true" ]; then
+            echo "::error::Tagged release requires ANDROID_KEYSTORE_B64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD secrets (refusing to publish debug-signed release APKs)."
+            exit 1
           else
-            echo "::warning::ANDROID_KEYSTORE_B64 secret not set; APK will use debug signing until a production keystore is configured."
+            echo "::warning::ANDROID_KEYSTORE_B64 secret not set; using debug signing for non-tag CI build."
           fi
 
       - name: Install Flutter dependencies

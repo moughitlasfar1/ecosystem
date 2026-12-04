@@ -51,7 +51,24 @@ pub enum EcosystemEvent {
     },
 
     #[serde(rename = "auth_challenge")]
-    AuthChallenge { nonce: String },
+    AuthChallenge {
+        nonce: String,
+        ephemeral_pubkey: String,
+        server_pubkey: String,
+        server_signature: String,
+    },
+
+    #[serde(rename = "key_exchange")]
+    KeyExchange {
+        ephemeral_pubkey: String,
+        client_nonce: String,
+    },
+
+    #[serde(rename = "encrypted_frame")]
+    EncryptedFrame {
+        counter: u64,
+        ciphertext: String,
+    },
 
     #[serde(rename = "auth_response")]
     AuthResponse { signature: String },

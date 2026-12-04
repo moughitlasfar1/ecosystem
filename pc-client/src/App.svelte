@@ -2,7 +2,13 @@
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import QRCode from 'qrcode';
-  import type { AdbDeviceInfo, HubStatus, SharedFileEntry } from './lib/types';
+  import type {
+    AdbDeviceInfo,
+    HubStatus,
+    PairedPeer,
+    PendingPairInfo,
+    SharedFileEntry,
+  } from './lib/types';
 
   type TabId = 'control' | 'files' | 'link';
 
@@ -70,7 +76,12 @@
   }
 
   async function updateQr(uri: string) {
-    if (!uri || uri === lastQrUri) return;
+    if (!uri) {
+      qrDataUrl = '';
+      lastQrUri = '';
+      return;
+    }
+    if (uri === lastQrUri) return;
     lastQrUri = uri;
     try {
       qrDataUrl = await QRCode.toDataURL(uri, {
@@ -230,10 +241,57 @@
     }
   }
 
+  async function enablePairingMode() {
+    await invoke<string>('enable_pairing_mode');
+    await refreshStatus();
+    showToast('Pairing window open for 2 minutes');
+  }
+
+  async function disablePairingMode() {
+    await invoke('disable_pairing_mode');
+    await refreshStatus();
+    showToast('Pairing mode closed');
+  }
+
   async function rotatePin() {
     await invoke<string>('rotate_pairing_pin');
     await refreshStatus();
-    showToast('New 6-digit PIN generated');
+    showToast('New 6-digit PIN generated (2 min window)');
+  }
+
+  async function resolvePendingPair(req: PendingPairInfo, approved: boolean) {
+    await invoke<boolean>('approve_pending_pair', {
+      deviceId: req.device_id,
+      approved,
+      input: req.default_permissions.input,
+      clipboard: req.default_permissions.clipboard,
+      files: req.default_permissions.files,
+    });
+    await refreshStatus();
+    showToast(approved ? `Approved ${req.device_name}` : `Denied ${req.device_name}`);
+  }
+
+  async function revokePeer(peer: PairedPeer) {
+    await invoke<boolean>('revoke_peer', { deviceId: peer.device_id });
+    await refreshStatus();
+    showToast(`Revoked ${peer.device_name}`);
+  }
+
+  async function togglePeerPerm(peer: PairedPeer, perm: 'input' | 'clipboard' | 'files') {
+    const next = { ...peer.permissions, [perm]: !peer.permissions[perm] };
+    await invoke('update_peer_permissions', {
+      deviceId: peer.device_id,
+      input: next.input,
+      clipboard: next.clipboard,
+      files: next.files,
+    });
+    await refreshStatus();
+  }
+
+  function formatCountdown(secs: number): string {
+    const m = Math.floor(secs / 60);
+    const s = secs % 60;
+    return `${m}:${s.toString().padStart(2, '0')}`;
   }
 
   async function copyPairingUri() {
@@ -255,7 +313,7 @@
 
   onMount(() => {
     refreshStatus();
-    const timer = setInterval(refreshStatus, 3500);
+    const timer = setInterval(refreshStatus, 1500);
     return () => clearInterval(timer);
   });
 </script>
@@ -505,56 +563,126 @@
       </section>
 
     {:else}
+      {#if status && status.pending_pairs.length > 0}
+        <section class="expressive-card confirm-banner">
+          {#each status.pending_pairs as req}
+            <div class="confirm-row">
+              <div>
+                <h2>Confirm Pairing: {req.device_name}?</h2>
+                <p class="sub">
+                  SHA-256 Fingerprint: <code>{req.fingerprint}</code> ({req.device_type})
+                </p>
+              </div>
+              <div class="list-actions">
+                <button class="btn-tonal" onclick={() => resolvePendingPair(req, false)}>Deny</button>
+                <button class="btn-primary" onclick={() => resolvePendingPair(req, true)}>Approve</button>
+              </div>
+            </div>
+          {/each}
+        </section>
+      {/if}
+
       <div class="two-col">
         <section class="expressive-card">
           <div class="section-head">
             <h2>Pair New Device</h2>
-            <button class="btn-tonal" onclick={rotatePin}>New PIN</button>
-          </div>
-          <div class="pair-flex">
-            <div class="pin-display">
-              <span class="sub">One-Time PIN</span>
-              <div class="pin-digits">{status?.pairing_pin ?? '------'}</div>
-              <p class="sub" style="margin-top:8px">
-                {status ? `${status.ip}:${status.ws_port}` : 'Offline'}
-              </p>
-              <button class="btn-tonal" style="margin-top:10px" onclick={copyPairingUri}>
-                {copiedUri ? 'Copied!' : 'Copy Pair Link'}
-              </button>
-            </div>
-            {#if qrDataUrl}
-              <div class="qr-card">
-                <img src={qrDataUrl} alt="Pairing QR" width="136" height="136" />
+            {#if status?.pairing_open}
+              <div class="list-actions">
+                <button class="btn-tonal" onclick={rotatePin}>New PIN</button>
+                <button class="btn-tonal" onclick={disablePairingMode}>Close</button>
               </div>
+            {:else}
+              <button class="btn-primary" onclick={enablePairingMode}>Enable Pairing (2 min)</button>
             {/if}
           </div>
+
+          {#if status?.pairing_open}
+            <div class="pair-flex">
+              <div class="pin-display">
+                <span class="sub">
+                  Pairing Open • {formatCountdown(status.pairing_remaining_secs)} remaining
+                </span>
+                <div class="pin-digits">{status.pairing_pin}</div>
+                <p class="sub" style="margin-top:8px">
+                  {status.ip}:{status.ws_port} • FP: <code>{status.fingerprint}</code>
+                </p>
+                <button class="btn-tonal" style="margin-top:10px" onclick={copyPairingUri}>
+                  {copiedUri ? 'Copied!' : 'Copy Pair Link'}
+                </button>
+              </div>
+              {#if qrDataUrl}
+                <div class="qr-card">
+                  <img src={qrDataUrl} alt="Pairing QR" width="136" height="136" />
+                </div>
+              {/if}
+            </div>
+          {:else}
+            <p class="empty">
+              Pairing is closed by default. Click <strong>Enable Pairing (2 min)</strong> to generate a temporary PIN and QR code with fingerprint <code>{status?.fingerprint ?? '...'}</code>.
+            </p>
+          {/if}
         </section>
 
         <section class="expressive-card">
           <div class="section-head">
-            <h2>Phone Notifications</h2>
-            {#if status && status.recent_notifications.length > 0}
-              <button class="btn-tonal" onclick={clearNotifications}>Clear</button>
-            {/if}
+            <h2>Paired Devices ({status?.paired_peers.length ?? 0})</h2>
           </div>
-          {#if status && status.recent_notifications.length > 0}
+          {#if status && status.paired_peers.length > 0}
             <ul class="m3-list">
-              {#each status.recent_notifications as n}
-                <li class="notif-item">
-                  <div class="notif-meta">
-                    <strong>{n.app_name}</strong>
-                    <span>{new Date(n.timestamp).toLocaleTimeString()}</span>
+              {#each status.paired_peers as peer}
+                <li class="peer-row">
+                  <div class="list-info">
+                    <strong>{peer.device_name}</strong>
+                    <span>{peer.device_type} • FP: <code>{peer.fingerprint || 'legacy'}</code></span>
                   </div>
-                  <div class="notif-title">{n.title}</div>
-                  {#if n.body}<div class="sub">{n.body}</div>{/if}
+                  <div class="list-actions">
+                    <button
+                      class={peer.permissions.input ? 'perm-chip on' : 'perm-chip'}
+                      onclick={() => togglePeerPerm(peer, 'input')}
+                    >Input</button>
+                    <button
+                      class={peer.permissions.clipboard ? 'perm-chip on' : 'perm-chip'}
+                      onclick={() => togglePeerPerm(peer, 'clipboard')}
+                    >Clip</button>
+                    <button
+                      class={peer.permissions.files ? 'perm-chip on' : 'perm-chip'}
+                      onclick={() => togglePeerPerm(peer, 'files')}
+                    >Files</button>
+                    <button class="btn-revoke" onclick={() => revokePeer(peer)}>Revoke</button>
+                  </div>
                 </li>
               {/each}
             </ul>
           {:else}
-            <p class="empty">Phone notifications mirror here and pop up on your Android TV automatically.</p>
+            <p class="empty">No paired devices yet.</p>
           {/if}
         </section>
       </div>
+
+      <section class="expressive-card" style="margin-top: 16px;">
+        <div class="section-head">
+          <h2>Phone Notifications</h2>
+          {#if status && status.recent_notifications.length > 0}
+            <button class="btn-tonal" onclick={clearNotifications}>Clear</button>
+          {/if}
+        </div>
+        {#if status && status.recent_notifications.length > 0}
+          <ul class="m3-list">
+            {#each status.recent_notifications as n}
+              <li class="notif-item">
+                <div class="notif-meta">
+                  <strong>{n.app_name}</strong>
+                  <span>{new Date(n.timestamp).toLocaleTimeString()}</span>
+                </div>
+                <div class="notif-title">{n.title}</div>
+                {#if n.body}<div class="sub">{n.body}</div>{/if}
+              </li>
+            {/each}
+          </ul>
+        {:else}
+          <p class="empty">Phone notifications mirror here and pop up on your Android TV automatically.</p>
+        {/if}
+      </section>
     {/if}
   </main>
 
@@ -1062,6 +1190,52 @@
 
   .notif-title { font-weight: 600; font-size: 0.92rem; }
   .empty { color: var(--md-on-surface-variant); font-size: 0.88rem; margin: 4px 0 0; }
+
+  .confirm-banner {
+    border: 1px solid rgba(168, 199, 250, 0.45);
+    background: linear-gradient(135deg, rgba(168, 199, 250, 0.14), rgba(109, 213, 140, 0.08));
+    margin-bottom: 14px;
+  }
+
+  .confirm-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+
+  .peer-row {
+    flex-wrap: wrap;
+  }
+
+  .perm-chip {
+    padding: 5px 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: transparent;
+    color: var(--md-on-surface-variant);
+    font-size: 0.74rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .perm-chip.on {
+    background: rgba(109, 213, 140, 0.18);
+    border-color: rgba(109, 213, 140, 0.5);
+    color: #96eead;
+  }
+
+  .btn-revoke {
+    padding: 5px 11px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 180, 171, 0.45);
+    background: rgba(255, 180, 171, 0.12);
+    color: #ffb4ab;
+    font-size: 0.74rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
 
   .snackbar {
     position: fixed;

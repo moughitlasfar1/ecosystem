@@ -46,12 +46,24 @@ class PairingService {
     return base64Encode(publicKey.bytes);
   }
 
-  /// Signs a Base64-encoded 32-byte server challenge nonce with this device's Ed25519 key.
-  Future<String> signNonceBase64(String nonceBase64) async {
+  /// Signs raw bytes (e.g., 32-byte channel_binding) with this device's Ed25519 private key.
+  Future<String> signBytesBase64(List<int> messageBytes) async {
     final keyPair = await _getOrCreateKeyPair();
-    final nonceBytes = base64Decode(nonceBase64);
-    final sig = await _ed25519.sign(nonceBytes, keyPair: keyPair);
+    final sig = await _ed25519.sign(messageBytes, keyPair: keyPair);
     return base64Encode(sig.bytes);
+  }
+
+  /// Signs a Base64-encoded challenge nonce with this device's Ed25519 key.
+  Future<String> signNonceBase64(String nonceBase64) async {
+    return signBytesBase64(base64Decode(nonceBase64));
+  }
+
+  Future<String?> getPinnedPeerPublicKey(String peerDeviceId) async {
+    final raw = await _storage.read(key: _trustedPeersKey);
+    if (raw == null) return null;
+    final map = jsonDecode(raw) as Map<String, dynamic>;
+    final key = map[peerDeviceId] as String?;
+    return (key != null && key.isNotEmpty) ? key : null;
   }
 
   /// Computes the 16-hex-char SHA-256 fingerprint over a raw 32-byte Ed25519 public key.

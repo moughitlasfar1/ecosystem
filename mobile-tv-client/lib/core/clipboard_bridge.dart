@@ -60,12 +60,35 @@ class PlatformBridge {
     }
   }
 
+  Future<String?> enableLocalPairing() async {
+    try {
+      return await _channel.invokeMethod<String>('enableLocalPairing');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> disableLocalPairing() async {
+    try {
+      await _channel.invokeMethod('disableLocalPairing');
+    } catch (_) {}
+  }
+
   Future<String?> rotateLocalPin() async {
     try {
       return await _channel.invokeMethod<String>('rotateLocalPin');
     } catch (_) {
       return null;
     }
+  }
+
+  Future<void> savePinnedServerKey(String serverDeviceId, String serverPublicKey) async {
+    try {
+      await _channel.invokeMethod('savePinnedServerKey', {
+        'serverDeviceId': serverDeviceId,
+        'serverPublicKey': serverPublicKey,
+      });
+    } catch (_) {}
   }
 
   Future<void> configureBackgroundLink({

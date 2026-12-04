@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import '../core/clipboard_bridge.dart';
 import '../core/discovery_service.dart';
 import '../core/pairing_service.dart';
 import '../core/protocol.dart';
+import '../core/secure_channel.dart';
 import '../core/ws_client.dart';
 import 'files_screen.dart';
 import 'remote_screen.dart';
@@ -230,12 +232,69 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
         role: devType == 'tv' ? 'tv' : 'pc',
       );
     } else if (msg.type == 'auth_challenge') {
-      final nonce = msg.fields['nonce'] as String?;
-      if (nonce == null || nonce.isEmpty) return;
+      final nonceB64 = msg.fields['nonce'] as String?;
+      final srvEphB64 = msg.fields['ephemeral_pubkey'] as String?;
+      final srvPubB64 = msg.fields['server_pubkey'] as String?;
+      final srvSigB64 = msg.fields['server_signature'] as String?;
+      if (nonceB64 == null || srvEphB64 == null || srvPubB64 == null || srvSigB64 == null) {
+        return;
+      }
 
-      final signature = await _pairing.signNonceBase64(nonce);
+      final srvNonce = base64Decode(nonceB64);
+      final srvEph = base64Decode(srvEphB64);
+      final srvPub = base64Decode(srvPubB64);
+      final srvFp = await SecureChannelDart.sha256Fingerprint(srvPub);
+
+      // 1) Mutual auth: verify server Ed25519 signature over handshake transcript
+      final sigOk = await SecureChannelDart.verifyServerHandshake(
+        serverDeviceId: msg.deviceId,
+        serverPubKeyB64: srvPubB64,
+        serverNonce: srvNonce,
+        serverEphemeralPub: srvEph,
+        serverSignatureB64: srvSigB64,
+      );
+      if (!sigOk) {
+        ws.disconnect();
+        _showAuthBanner('Security alert: server signature verification failed');
+        return;
+      }
+
+      // 2) Pin verification: check stored key (reconnect) OR expected QR fingerprint (first pair)
       final pendingPin = isTv ? _pendingTvPin : _pendingPcPin;
+      final pinnedKey = await _pairing.getPinnedPeerPublicKey(msg.deviceId);
+      final expectedPeer = isTv ? _tvPeer : _pcPeer;
+      if (pinnedKey != null && pinnedKey != srvPubB64) {
+        ws.disconnect();
+        _showAuthBanner('Security alert: server identity key changed!');
+        return;
+      }
+      if (pinnedKey == null &&
+          expectedPeer != null &&
+          expectedPeer.fingerprint.length == 16 &&
+          expectedPeer.fingerprint != srvFp) {
+        ws.disconnect();
+        _showAuthBanner('Security alert: QR fingerprint mismatch ($srvFp)');
+        return;
+      }
 
+      // 3) Establish ephemeral X25519 + HKDF-SHA256 + ChaCha20-Poly1305 AEAD channel
+      final (channel, cliEphB64, cliNonceB64) = await SecureChannelDart.establishClientChannel(
+        serverDeviceId: msg.deviceId,
+        serverEd25519Pub: srvPub,
+        serverNonce: srvNonce,
+        serverX25519Pub: srvEph,
+      );
+      ws.sendPlaintextHandshake(
+        EcosystemMessage.keyExchange(
+          deviceId: _deviceId,
+          ephemeralPubkey: cliEphB64,
+          clientNonce: cliNonceB64,
+        ),
+      );
+      ws.attachSecureChannel(channel);
+
+      // 4) Sign 32-byte channel_binding inside the encrypted AEAD channel
+      final signature = await _pairing.signBytesBase64(channel.channelBinding);
       if (pendingPin != null && pendingPin.length == 6) {
         if (isTv) {
           _pendingTvPin = null;
@@ -282,6 +341,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
       final stablePeerId = msg.deviceId;
       if (accepted && peerKey != null && stablePeerId.isNotEmpty) {
         await _pairing.saveTrustedPeer(stablePeerId, peerKey);
+        await widget.platformBridge.savePinnedServerKey(stablePeerId, peerKey);
         await _reloadTrustCache();
         if (mounted) {
           setState(() {
@@ -294,7 +354,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
             }
           });
         }
-        _showAuthBanner('Paired & authenticated securely');
+        _showAuthBanner('Paired & encrypted link active');
       } else if (!accepted && reason != null && reason.isNotEmpty) {
         _showAuthBanner('Pairing failed: $reason');
       }

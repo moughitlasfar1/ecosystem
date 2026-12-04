@@ -16,7 +16,7 @@ use tower::ServiceExt;
 use tower_http::services::ServeFile;
 use uuid::Uuid;
 
-use crate::pairing::SessionTokenStore;
+use crate::pairing::{PairingManager, SessionTokenStore};
 use crate::tv_adb_bridge::{self, DeviceTarget};
 
 /// Maximum allowed single file upload size (512 MiB).
@@ -30,6 +30,7 @@ pub struct MediaRegistry {
 #[derive(Clone)]
 pub struct MediaServerState {
     pub registry: MediaRegistry,
+    pub pairing: Arc<PairingManager>,
     pub sessions: Arc<SessionTokenStore>,
     pub upload_dir: PathBuf,
     pub max_upload_bytes: u64,
@@ -179,10 +180,12 @@ impl MediaRegistry {
     }
 }
 
-/// Rejects browser-originated requests and validates the `Authorization: Bearer <token>` header.
+/// Rejects browser-originated requests, validates the `Authorization: Bearer <token>` header,
+/// and enforces per-device `files` permission from `PairingManager`.
 fn authorize_request(
     headers: &HeaderMap,
     sessions: &SessionTokenStore,
+    pairing: &PairingManager,
 ) -> Result<String, (StatusCode, &'static str)> {
     if headers.contains_key(header::ORIGIN) {
         return Err((StatusCode::FORBIDDEN, "Browser Origin not permitted"));
@@ -194,9 +197,17 @@ fn authorize_request(
     let token = auth_header
         .strip_prefix("Bearer ")
         .ok_or((StatusCode::UNAUTHORIZED, "Expected Bearer token"))?;
-    sessions
+    let device_id = sessions
         .validate(token)
-        .ok_or((StatusCode::UNAUTHORIZED, "Invalid or expired session token"))
+        .ok_or((StatusCode::UNAUTHORIZED, "Invalid or expired session token"))?;
+
+    let perms = pairing
+        .peer_permissions(&device_id)
+        .ok_or((StatusCode::UNAUTHORIZED, "Peer revoked or unpaired"))?;
+    if !perms.files {
+        return Err((StatusCode::FORBIDDEN, "File permission disabled for this device"));
+    }
+    Ok(device_id)
 }
 
 pub fn build_media_router(state: MediaServerState) -> Router {
@@ -208,19 +219,16 @@ pub fn build_media_router(state: MediaServerState) -> Router {
         .with_state(state)
 }
 
-/// Starts the authenticated LAN HTTP media & file-transfer server on `:8901`:
-/// - `GET  /media/:token`        -> streams registered local PC files via unguessable UUIDv4 token
-/// - `POST /upload?name=&target=` -> Bearer-authenticated upload with 512 MiB cap and no silent overwrite
-/// - `GET  /files`               -> Bearer-authenticated listing of `~/Downloads/Ecosystem/`
-/// - `GET  /downloads/:name`     -> Bearer-authenticated file download from `~/Downloads/Ecosystem/`
 pub async fn start_media_server(
     port: u16,
     registry: MediaRegistry,
+    pairing: Arc<PairingManager>,
     sessions: Arc<SessionTokenStore>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let upload_dir = received_dir();
     let app = build_media_router(MediaServerState {
         registry,
+        pairing,
         sessions,
         upload_dir,
         max_upload_bytes: MAX_UPLOAD_BYTES,
@@ -259,7 +267,7 @@ async fn handle_list_files(
     State(state): State<MediaServerState>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if let Err(err) = authorize_request(&headers, &state.sessions) {
+    if let Err(err) = authorize_request(&headers, &state.sessions, &state.pairing) {
         return err.into_response();
     }
     Json(list_received_files_in(&state.upload_dir)).into_response()
@@ -271,7 +279,7 @@ async fn serve_received_file(
     headers: HeaderMap,
     req: axum::extract::Request,
 ) -> impl IntoResponse {
-    if let Err(err) = authorize_request(&headers, &state.sessions) {
+    if let Err(err) = authorize_request(&headers, &state.sessions, &state.pairing) {
         return err.into_response();
     }
     let safe = sanitize_filename(&name);
@@ -291,7 +299,7 @@ async fn handle_file_upload(
     Query(query): Query<UploadQuery>,
     body: Body,
 ) -> impl IntoResponse {
-    if let Err(err) = authorize_request(&headers, &state.sessions) {
+    if let Err(err) = authorize_request(&headers, &state.sessions, &state.pairing) {
         return err.into_response();
     }
 
@@ -408,24 +416,36 @@ async fn handle_file_upload(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pairing::PeerPermissions;
     use axum::http::Request;
 
-    fn test_router(max_bytes: u64) -> (Router, Arc<SessionTokenStore>, PathBuf) {
+    fn test_router(max_bytes: u64) -> (Router, Arc<PairingManager>, Arc<SessionTokenStore>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("eco-http-test-{}", Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&dir);
+        let pairing = Arc::new(PairingManager::new_in_dir(dir.join("cfg")));
+        pairing.commit_paired_peer(
+            "phone-1".into(),
+            "Pixel".into(),
+            "phone".into(),
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            "0000000000000000".into(),
+            1,
+            PeerPermissions::default(),
+        );
         let sessions = Arc::new(SessionTokenStore::new());
         let app = build_media_router(MediaServerState {
             registry: MediaRegistry::default(),
+            pairing: Arc::clone(&pairing),
             sessions: Arc::clone(&sessions),
             upload_dir: dir.clone(),
             max_upload_bytes: max_bytes,
         });
-        (app, sessions, dir)
+        (app, pairing, sessions, dir)
     }
 
     #[tokio::test]
-    async fn unauthenticated_and_browser_origin_requests_are_rejected() {
-        let (app, sessions, dir) = test_router(1024);
+    async fn unauthenticated_browser_origin_and_file_permission_checks() {
+        let (app, pairing, sessions, dir) = test_router(1024);
         let token = sessions.issue("phone-1");
 
         // Missing Authorization -> 401
@@ -456,7 +476,30 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
 
-        // Valid Bearer without Origin -> 200 and no wildcard CORS header
+        // Disabling per-device `files` permission -> 403
+        pairing.update_peer_permissions(
+            "phone-1",
+            PeerPermissions {
+                input: true,
+                clipboard: true,
+                files: false,
+            },
+        );
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/files")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // Re-enabling `files` -> 200 and no wildcard CORS header
+        pairing.update_peer_permissions("phone-1", PeerPermissions::default());
         let res = app
             .oneshot(
                 Request::builder()
@@ -475,7 +518,7 @@ mod tests {
 
     #[tokio::test]
     async fn upload_enforces_size_limit_and_never_overwrites() {
-        let (app, sessions, dir) = test_router(16);
+        let (app, _pairing, sessions, dir) = test_router(16);
         let token = sessions.issue("phone-1");
 
         // Oversized upload -> 413 and no file created
