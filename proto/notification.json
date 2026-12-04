@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ecosystem.local/proto/notification.json",
+  "title": "NotificationMirror",
+  "description": "Phone notification forwarded from Android NotificationListenerService to PC system tray and Android TV banner alerts.",
+  "type": "object",
+  "required": [
+    "type",
+    "device_id",
+    "timestamp",
+    "notification_id",
+    "package_name",
+    "app_name",
+    "title",
+    "body"
+  ],
+  "properties": {
+    "type": { "const": "notification_mirror" },
+    "device_id": { "type": "string", "minLength": 1 },
+    "timestamp": { "type": "integer", "minimum": 0 },
+    "seq": { "type": "integer", "minimum": 0 },
+    "notification_id": { "type": "string", "minLength": 1 },
+    "package_name": { "type": "string", "minLength": 1 },
+    "app_name": { "type": "string", "minLength": 1 },
+    "title": { "type": "string" },
+    "body": { "type": "string" },
+    "category": { "type": "string", "default": "msg" },
+    "dismissed": { "type": "boolean", "default": false }
+  },
+  "additionalProperties": false
+}

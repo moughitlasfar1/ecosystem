@@ -1,0 +1,384 @@
+pub mod clipboard_watcher;
+pub mod discovery;
+pub mod media_server;
+pub mod network_listener;
+pub mod pairing;
+pub mod protocol;
+pub mod tray;
+pub mod tv_adb_bridge;
+#[cfg(target_os = "linux")]
+pub mod wayland_ei;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde::Serialize;
+use tauri::State;
+use tokio::sync::broadcast;
+
+use crate::discovery::DiscoveryAdvertiser;
+use crate::media_server::{MediaRegistry, SharedFileEntry};
+use crate::network_listener::{MirroredNotification, ServiceState};
+use crate::pairing::{PairedPeer, PairingManager};
+use crate::protocol::{EcosystemEvent, WireEnvelope};
+use crate::tv_adb_bridge::{AdbDeviceInfo, DeviceCommand, DeviceTarget};
+
+pub const WS_PORT: u16 = 8900;
+pub const MEDIA_PORT: u16 = 8901;
+
+pub struct AppContext {
+    pub device_id: String,
+    pub device_name: String,
+    pub pairing: Arc<PairingManager>,
+    pub service_state: Arc<ServiceState>,
+    pub media_registry: MediaRegistry,
+    pub outbound_tx: broadcast::Sender<String>,
+    pub _advertiser: Option<DiscoveryAdvertiser>,
+}
+
+#[derive(Serialize)]
+pub struct HubStatus {
+    pub device_id: String,
+    pub device_name: String,
+    pub ip: String,
+    pub ws_port: u16,
+    pub media_port: u16,
+    pub display_backend: String,
+    pub input_ready: bool,
+    pub fingerprint: String,
+    pub pairing_pin: String,
+    pub pairing_uri: String,
+    pub paired_peers: Vec<PairedPeer>,
+    pub recent_notifications: Vec<MirroredNotification>,
+}
+
+fn build_pairing_uri(
+    ip: &str,
+    port: u16,
+    pin: &str,
+    device_id: &str,
+    device_name: &str,
+    fingerprint: &str,
+) -> String {
+    format!(
+        "ecosystem://pair?host={}&port={}&pin={}&id={}&name={}&fp={}",
+        ip,
+        port,
+        pin,
+        device_id,
+        device_name.replace(' ', "%20"),
+        fingerprint
+    )
+}
+
+#[tauri::command]
+fn get_hub_status(ctx: State<'_, AppContext>) -> HubStatus {
+    let ip = local_ip_address::local_ip()
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|_| "127.0.0.1".to_string());
+    let pin = ctx.pairing.current_pin();
+    let fingerprint = ctx.pairing.fingerprint();
+    let pairing_uri = build_pairing_uri(
+        &ip,
+        WS_PORT,
+        &pin,
+        &ctx.device_id,
+        &ctx.device_name,
+        &fingerprint,
+    );
+
+    HubStatus {
+        device_id: ctx.device_id.clone(),
+        device_name: ctx.device_name.clone(),
+        ip,
+        ws_port: WS_PORT,
+        media_port: MEDIA_PORT,
+        display_backend: ctx.service_state.display_backend.clone(),
+        input_ready: ctx.service_state.is_input_ready(),
+        fingerprint,
+        pairing_pin: pin,
+        pairing_uri,
+        paired_peers: ctx.pairing.list_peers(),
+        recent_notifications: ctx.service_state.list_notifications(),
+    }
+}
+
+#[tauri::command]
+fn rotate_pairing_pin(ctx: State<'_, AppContext>) -> String {
+    ctx.pairing.rotate_pin()
+}
+
+#[tauri::command]
+fn clear_notifications(ctx: State<'_, AppContext>) {
+    ctx.service_state.clear_notifications();
+}
+
+#[tauri::command]
+fn list_adb_targets() -> Vec<AdbDeviceInfo> {
+    tv_adb_bridge::list_connected_adb_devices()
+}
+
+#[tauri::command]
+fn send_device_key(ctx: State<'_, AppContext>, target: String, key: String) -> Result<(), String> {
+    let dev = DeviceTarget::from_str(&target);
+    if key == "Notifications" {
+        let _ = ctx
+            .service_state
+            .adb_tx
+            .send(DeviceCommand::ExpandNotifications { target: dev });
+        return Ok(());
+    }
+    let code = tv_adb_bridge::tv_key_to_android_keycode(&key)
+        .ok_or_else(|| format!("Unknown remote key: {}", key))?;
+    let _ = ctx
+        .service_state
+        .adb_tx
+        .send(DeviceCommand::KeyCode { target: dev, code });
+    Ok(())
+}
+
+#[tauri::command]
+fn send_device_text(ctx: State<'_, AppContext>, target: String, text: String) {
+    let dev = DeviceTarget::from_str(&target);
+    let _ = ctx
+        .service_state
+        .adb_tx
+        .send(DeviceCommand::Text { target: dev, text });
+}
+
+#[tauri::command]
+fn send_device_tap(ctx: State<'_, AppContext>, target: String, x: i32, y: i32) {
+    let dev = DeviceTarget::from_str(&target);
+    let _ = ctx
+        .service_state
+        .adb_tx
+        .send(DeviceCommand::Tap { target: dev, x, y });
+}
+
+#[tauri::command]
+fn send_device_swipe(
+    ctx: State<'_, AppContext>,
+    target: String,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    duration_ms: u32,
+) {
+    let dev = DeviceTarget::from_str(&target);
+    let _ = ctx.service_state.adb_tx.send(DeviceCommand::Swipe {
+        target: dev,
+        x1,
+        y1,
+        x2,
+        y2,
+        duration_ms,
+    });
+}
+
+#[tauri::command]
+fn launch_device_app(ctx: State<'_, AppContext>, target: String, package_name: String) {
+    let dev = DeviceTarget::from_str(&target);
+    let _ = ctx.service_state.adb_tx.send(DeviceCommand::LaunchApp {
+        target: dev,
+        package_name,
+    });
+}
+
+#[tauri::command]
+fn open_live_mirror(target: String) -> Result<String, String> {
+    tv_adb_bridge::launch_scrcpy_mirror(DeviceTarget::from_str(&target))
+}
+
+#[tauri::command]
+async fn capture_device_screen(target: String) -> Result<String, String> {
+    let dev = DeviceTarget::from_str(&target);
+    tauri::async_runtime::spawn_blocking(move || tv_adb_bridge::capture_screen_data_url(dev))
+        .await
+        .map_err(|e| format!("Screen capture task error: {}", e))?
+}
+
+#[tauri::command]
+async fn pick_local_file() -> Result<Option<String>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let response = ashpd::desktop::file_chooser::SelectedFiles::open_file()
+            .title("Select File to Send or Cast")
+            .send()
+            .await
+            .map_err(|e| format!("File dialog error: {}", e))?
+            .response()
+            .map_err(|e| format!("File dialog cancelled: {}", e))?;
+
+        let first = response.uris().first().and_then(|uri| {
+            uri.to_file_path()
+                .ok()
+                .map(|p| p.to_string_lossy().to_string())
+        });
+        return Ok(first);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+async fn send_file_to_device(target: String, file_path: String) -> Result<String, String> {
+    let dev = DeviceTarget::from_str(&target);
+    tauri::async_runtime::spawn_blocking(move || tv_adb_bridge::push_file_to_device(dev, &file_path))
+        .await
+        .map_err(|e| format!("File send task error: {}", e))?
+}
+
+#[tauri::command]
+fn list_received_files() -> Vec<SharedFileEntry> {
+    media_server::list_received_files()
+}
+
+#[tauri::command]
+fn open_received_folder() -> Result<(), String> {
+    let dir = media_server::received_dir();
+    std::process::Command::new("xdg-open")
+        .arg(dir)
+        .spawn()
+        .map_err(|e| format!("Failed to open folder: {}", e))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn cast_local_file(
+    ctx: State<'_, AppContext>,
+    file_path: String,
+    media_type: String,
+    title: Option<String>,
+) -> Result<String, String> {
+    let path = PathBuf::from(&file_path);
+    if !path.exists() {
+        return Err(format!("File does not exist: {}", file_path));
+    }
+    let token = ctx.media_registry.register_file(path);
+    let ip = local_ip_address::local_ip()
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|_| "127.0.0.1".to_string());
+    let stream_url = format!("http://{}:{}/media/{}", ip, MEDIA_PORT, token);
+
+    let envelope = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::CastIntent {
+            url: stream_url.clone(),
+            media_type,
+            action: "play".to_string(),
+            title,
+            position_ms: Some(0),
+        },
+    );
+
+    if let Ok(serialized) = serde_json::to_string(&envelope) {
+        let _ = ctx.outbound_tx.send(serialized);
+    }
+
+    Ok(stream_url)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let pairing = Arc::new(PairingManager::new());
+    let device_id = pairing.device_id();
+    let device_name = hostname::get()
+        .ok()
+        .and_then(|s| s.into_string().ok())
+        .unwrap_or_else(|| "Ecosystem-PC".to_string());
+
+    let (outbound_tx, _) = broadcast::channel::<String>(64);
+    let media_registry = MediaRegistry::default();
+
+    let advertiser = DiscoveryAdvertiser::start(
+        &device_id,
+        &device_name,
+        WS_PORT,
+        &pairing.fingerprint(),
+    )
+    .map_err(|err| eprintln!("[Ecosystem][mDNS] Failed to advertise: {:?}", err))
+    .ok();
+
+    let service_state = Arc::new(ServiceState::new(
+        device_id.clone(),
+        device_name.clone(),
+        WS_PORT,
+        Arc::clone(&pairing),
+        outbound_tx.clone(),
+    ));
+
+    let app_ctx = AppContext {
+        device_id: device_id.clone(),
+        device_name,
+        pairing,
+        service_state: Arc::clone(&service_state),
+        media_registry: media_registry.clone(),
+        outbound_tx: outbound_tx.clone(),
+        _advertiser: advertiser,
+    };
+
+    tauri::Builder::default()
+        .manage(app_ctx)
+        .on_window_event(|window, event| {
+            // Keep the ecosystem alive in the system tray when closing the window
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_hub_status,
+            rotate_pairing_pin,
+            clear_notifications,
+            cast_local_file,
+            list_adb_targets,
+            send_device_key,
+            send_device_text,
+            send_device_tap,
+            send_device_swipe,
+            launch_device_app,
+            open_live_mirror,
+            capture_device_screen,
+            pick_local_file,
+            send_file_to_device,
+            list_received_files,
+            open_received_folder
+        ])
+        .setup(move |app| {
+            let _ = tray::setup_tray(app);
+
+            // Spawn WebSocket listener on port 8900
+            let ws_state = Arc::clone(&service_state);
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = network_listener::start_ecosystem_listener(WS_PORT, ws_state).await
+                {
+                    eprintln!("[Ecosystem] Fatal listener error: {}", e);
+                }
+            });
+
+            // Spawn bidirectional clipboard watcher
+            let cb_device = device_id.clone();
+            let cb_handle = Arc::clone(&service_state.clipboard);
+            let cb_echo = Arc::clone(&service_state.last_remote_clipboard);
+            let cb_tx = outbound_tx.clone();
+            tauri::async_runtime::spawn(async move {
+                clipboard_watcher::start_clipboard_watcher(cb_device, cb_handle, cb_echo, cb_tx)
+                    .await;
+            });
+
+            // Spawn local HTTP range-streaming server on port 8901 for Android TV casting
+            let media_reg = media_registry.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = media_server::start_media_server(MEDIA_PORT, media_reg).await {
+                    eprintln!("[Ecosystem][Media] Fatal server error: {}", e);
+                }
+            });
+
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

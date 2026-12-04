@@ -1,0 +1,477 @@
+#![cfg(target_os = "linux")]
+
+use std::collections::HashMap;
+use std::io;
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
+
+use ashpd::desktop::remote_desktop::{DeviceType, RemoteDesktop};
+use ashpd::desktop::PersistMode;
+use reis::ei;
+use reis::handshake::HandshakeResp;
+use reis::PendingRequestResult;
+
+// Linux evdev button codes (/usr/include/linux/input-event-codes.h)
+pub const BTN_LEFT: u32 = 0x110;
+pub const BTN_RIGHT: u32 = 0x111;
+pub const BTN_MIDDLE: u32 = 0x112;
+
+#[derive(Default)]
+struct SeatState {
+    capabilities: HashMap<String, u64>,
+}
+
+#[derive(Default)]
+struct DeviceState {
+    name: String,
+    interfaces: HashMap<String, reis::Object>,
+    resumed: bool,
+    emulating: bool,
+    max_x: f32,
+    max_y: f32,
+}
+
+impl DeviceState {
+    fn interface<T: reis::Interface>(&self) -> Option<T> {
+        self.interfaces.get(T::NAME)?.clone().downcast()
+    }
+}
+
+/// Native Wayland input injector using XDG RemoteDesktop Portal (`ashpd`) + `libei` (`reis`).
+/// Works reliably on KDE Plasma (`kwin_wayland`), GNOME (`mutter`), and Hyprland,
+/// properly waiting for asynchronous `ei_device.resumed` events and flushing without artificial sleep.
+pub struct WaylandEiDriver {
+    context: ei::Context,
+    _connection: ei::Connection,
+    seats: HashMap<ei::Seat, SeatState>,
+    devices: HashMap<ei::Device, DeviceState>,
+    last_serial: u32,
+    sequence: u32,
+    started_at: Instant,
+    last_poll_at: Instant,
+    abs_x: f32,
+    abs_y: f32,
+}
+
+impl WaylandEiDriver {
+    pub fn connect() -> Result<Self, String> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("Failed to build tokio runtime for libei: {}", e))?;
+
+        let stream = rt.block_on(Self::open_portal_eis_stream())?;
+        stream
+            .set_nonblocking(true)
+            .map_err(|e| format!("Failed to set EIS socket nonblocking: {}", e))?;
+
+        let context = ei::Context::new(stream)
+            .map_err(|e| format!("Failed to create libei context: {:?}", e))?;
+
+        let HandshakeResp {
+            connection,
+            serial,
+            ..
+        } = reis::handshake::ei_handshake_blocking(
+            &context,
+            "ecosystem-pc",
+            ei::handshake::ContextType::Sender,
+        )
+        .map_err(|e| format!("libei handshake failed: {:?}", e))?;
+
+        let _ = context.flush();
+
+        let mut driver = Self {
+            context,
+            _connection: connection,
+            seats: HashMap::new(),
+            devices: HashMap::new(),
+            last_serial: serial,
+            sequence: serial.wrapping_add(1),
+            started_at: Instant::now(),
+            last_poll_at: Instant::now(),
+            abs_x: 960.0,
+            abs_y: 540.0,
+        };
+
+        // Wait up to 3 seconds for seat capabilities + resumed virtual pointer/keyboard devices.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            driver.poll_events();
+            let has_pointer = driver.devices.values().any(|d| {
+                d.emulating
+                    && (d.interface::<ei::Pointer>().is_some()
+                        || d.interface::<ei::PointerAbsolute>().is_some())
+            });
+            if has_pointer {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let summary: Vec<String> = driver
+            .devices
+            .values()
+            .map(|d| {
+                let mut ifaces: Vec<&str> = d.interfaces.keys().map(|s| s.as_str()).collect();
+                ifaces.sort();
+                format!("{}[emulating={}]({})", d.name, d.emulating, ifaces.join(","))
+            })
+            .collect();
+        println!(
+            "[Ecosystem][WaylandEI] Connected devices ({}): {}",
+            summary.len(),
+            summary.join(" | ")
+        );
+
+        if driver.devices.is_empty() {
+            return Err("libei connected but compositor exposed 0 input devices".to_string());
+        }
+
+        Ok(driver)
+    }
+
+    async fn open_portal_eis_stream() -> Result<UnixStream, String> {
+        let proxy = RemoteDesktop::new()
+            .await
+            .map_err(|e| format!("RemoteDesktop portal unavailable: {}", e))?;
+        let session = proxy
+            .create_session()
+            .await
+            .map_err(|e| format!("create_session failed: {}", e))?;
+        proxy
+            .select_devices(
+                &session,
+                DeviceType::Pointer | DeviceType::Keyboard,
+                None,
+                PersistMode::ExplicitlyRevoked,
+            )
+            .await
+            .map_err(|e| format!("select_devices failed: {}", e))?;
+        proxy
+            .start(&session, None)
+            .await
+            .map_err(|e| format!("portal start/approval failed: {}", e))?;
+        let fd = proxy
+            .connect_to_eis(&session)
+            .await
+            .map_err(|e| format!("connect_to_eis failed: {}", e))?;
+        Ok(UnixStream::from(fd))
+    }
+
+    pub fn poll_events(&mut self) {
+        match self.context.read() {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
+            Err(_) => return,
+        }
+
+        let mut to_start: Vec<ei::Device> = Vec::new();
+
+        while let Some(result) = self.context.pending_event() {
+            let PendingRequestResult::Request(event) = result else {
+                continue;
+            };
+
+            match event {
+                ei::Event::Connection(_, ei::connection::Event::Seat { seat }) => {
+                    self.seats.insert(seat, SeatState::default());
+                }
+                ei::Event::Connection(_, ei::connection::Event::Ping { ping }) => {
+                    if ping.is_alive() {
+                        ping.done(0);
+                    }
+                }
+                ei::Event::Seat(seat, req) => {
+                    let seat_state = self.seats.entry(seat.clone()).or_default();
+                    match req {
+                        ei::seat::Event::Capability { mask, interface } => {
+                            seat_state.capabilities.insert(interface, mask);
+                        }
+                        ei::seat::Event::Done => {
+                            let mut mask = 0u64;
+                            for cap in [
+                                "ei_pointer",
+                                "ei_pointer_absolute",
+                                "ei_button",
+                                "ei_scroll",
+                                "ei_keyboard",
+                            ] {
+                                if let Some(bits) = seat_state.capabilities.get(cap) {
+                                    mask |= *bits;
+                                }
+                            }
+                            seat.bind(mask);
+                        }
+                        ei::seat::Event::Device { device } => {
+                            self.devices.insert(device, DeviceState::default());
+                        }
+                        _ => {}
+                    }
+                }
+                ei::Event::Device(device, req) => {
+                    let dev = self.devices.entry(device.clone()).or_default();
+                    match req {
+                        ei::device::Event::Name { name } => dev.name = name,
+                        ei::device::Event::Interface { object } => {
+                            dev.interfaces.insert(object.interface().to_string(), object);
+                        }
+                        ei::device::Event::Region {
+                            offset_x,
+                            offset_y,
+                            width,
+                            hight,
+                            ..
+                        } => {
+                            dev.max_x = dev.max_x.max((offset_x + width) as f32);
+                            dev.max_y = dev.max_y.max((offset_y + hight) as f32);
+                        }
+                        ei::device::Event::Resumed { serial } => {
+                            self.last_serial = serial;
+                            dev.resumed = true;
+                            if !dev.emulating {
+                                to_start.push(device.clone());
+                            }
+                        }
+                        ei::device::Event::Paused { serial } => {
+                            self.last_serial = serial;
+                            dev.resumed = false;
+                            dev.emulating = false;
+                        }
+                        ei::device::Event::Destroyed { .. } => {
+                            self.devices.remove(&device);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for device in to_start {
+            if device.is_alive() {
+                device.start_emulating(self.last_serial, self.sequence);
+                self.sequence = self.sequence.wrapping_add(1);
+                if let Some(dev) = self.devices.get_mut(&device) {
+                    dev.emulating = true;
+                }
+            }
+        }
+
+        let _ = self.context.flush();
+    }
+
+    fn timestamp_us(&self) -> u64 {
+        self.started_at.elapsed().as_micros() as u64
+    }
+
+    fn next_frame(&mut self, device: &ei::Device) {
+        let ts = self.timestamp_us();
+        device.frame(self.sequence, ts);
+        self.sequence = self.sequence.wrapping_add(1);
+        let _ = self.context.flush();
+    }
+
+    fn maybe_poll_events(&mut self) {
+        if self.last_poll_at.elapsed() >= Duration::from_millis(250) {
+            self.last_poll_at = Instant::now();
+            self.poll_events();
+        }
+    }
+
+    pub fn move_rel(&mut self, dx: f32, dy: f32) {
+        self.maybe_poll_events();
+
+        // Preferred: relative pointer motion (`ei_pointer`)
+        let rel_target = self.devices.iter().find_map(|(dev, data)| {
+            if data.emulating {
+                data.interface::<ei::Pointer>().map(|p| (dev.clone(), p))
+            } else {
+                None
+            }
+        });
+
+        if let Some((device, pointer)) = rel_target {
+            if pointer.is_alive() {
+                pointer.motion_relative(dx, dy);
+                self.next_frame(&device);
+                return;
+            }
+        }
+
+        // Fallback: absolute pointer (`ei_pointer_absolute`) if compositor only exposes absolute
+        let abs_target = self.devices.iter().find_map(|(dev, data)| {
+            if data.emulating {
+                data.interface::<ei::PointerAbsolute>()
+                    .map(|p| (dev.clone(), p, data.max_x, data.max_y))
+            } else {
+                None
+            }
+        });
+
+        if let Some((device, pointer_abs, max_x, max_y)) = abs_target {
+            if pointer_abs.is_alive() {
+                let bound_x = if max_x > 1.0 { max_x } else { 1920.0 };
+                let bound_y = if max_y > 1.0 { max_y } else { 1080.0 };
+                self.abs_x = (self.abs_x + dx).clamp(0.0, bound_x);
+                self.abs_y = (self.abs_y + dy).clamp(0.0, bound_y);
+                pointer_abs.motion_absolute(self.abs_x, self.abs_y);
+                self.next_frame(&device);
+            }
+        }
+    }
+
+    pub fn button(&mut self, btn_code: u32, press: bool, release: bool) {
+        self.poll_events();
+        let target = self.devices.iter().find_map(|(dev, data)| {
+            if data.emulating {
+                data.interface::<ei::Button>().map(|b| (dev.clone(), b))
+            } else {
+                None
+            }
+        });
+
+        if let Some((device, button)) = target {
+            if !button.is_alive() {
+                return;
+            }
+            if press {
+                button.button(btn_code, ei::button::ButtonState::Press);
+                self.next_frame(&device);
+            }
+            if release {
+                button.button(btn_code, ei::button::ButtonState::Released);
+                self.next_frame(&device);
+            }
+        }
+    }
+
+    pub fn scroll(&mut self, dx: f32, dy: f32) {
+        self.maybe_poll_events();
+        let target = self.devices.iter().find_map(|(dev, data)| {
+            if data.emulating {
+                data.interface::<ei::Scroll>().map(|s| (dev.clone(), s))
+            } else {
+                None
+            }
+        });
+
+        if let Some((device, scroll)) = target {
+            if scroll.is_alive() {
+                // EIS scroll units are logical pixels (~15px per wheel notch)
+                scroll.scroll(dx * 15.0, dy * 15.0);
+                self.next_frame(&device);
+            }
+        }
+    }
+
+    pub fn key_click(&mut self, evdev_code: u32, with_shift: bool) {
+        self.poll_events();
+        let target = self.devices.iter().find_map(|(dev, data)| {
+            if data.emulating {
+                data.interface::<ei::Keyboard>().map(|k| (dev.clone(), k))
+            } else {
+                None
+            }
+        });
+
+        if let Some((device, kb)) = target {
+            if !kb.is_alive() {
+                return;
+            }
+            const KEY_LEFTSHIFT: u32 = 42;
+            if with_shift {
+                kb.key(KEY_LEFTSHIFT, ei::keyboard::KeyState::Press);
+                self.next_frame(&device);
+            }
+            kb.key(evdev_code, ei::keyboard::KeyState::Press);
+            self.next_frame(&device);
+            kb.key(evdev_code, ei::keyboard::KeyState::Released);
+            self.next_frame(&device);
+            if with_shift {
+                kb.key(KEY_LEFTSHIFT, ei::keyboard::KeyState::Released);
+                self.next_frame(&device);
+            }
+        }
+    }
+
+    pub fn type_text(&mut self, text: &str) {
+        for ch in text.chars() {
+            if let Some((code, shift)) = char_to_evdev(ch) {
+                self.key_click(code, shift);
+            }
+        }
+    }
+}
+
+pub fn named_key_to_evdev(name: &str) -> Option<u32> {
+    match name {
+        "Return" | "DpadCenter" => Some(28),
+        "Backspace" | "Back" => Some(14),
+        "Escape" => Some(1),
+        "Space" => Some(57),
+        "LeftArrow" | "DpadLeft" => Some(105),
+        "RightArrow" | "DpadRight" => Some(106),
+        "UpArrow" | "DpadUp" => Some(103),
+        "DownArrow" | "DpadDown" => Some(108),
+        "Home" => Some(102),
+        "MediaPlayPause" | "MediaPlay" => Some(164),
+        _ => None,
+    }
+}
+
+fn char_to_evdev(c: char) -> Option<(u32, bool)> {
+    Some(match c {
+        'a' => (30, false), 'A' => (30, true),
+        'b' => (48, false), 'B' => (48, true),
+        'c' => (46, false), 'C' => (46, true),
+        'd' => (32, false), 'D' => (32, true),
+        'e' => (18, false), 'E' => (18, true),
+        'f' => (33, false), 'F' => (33, true),
+        'g' => (34, false), 'G' => (34, true),
+        'h' => (35, false), 'H' => (35, true),
+        'i' => (23, false), 'I' => (23, true),
+        'j' => (36, false), 'J' => (36, true),
+        'k' => (37, false), 'K' => (37, true),
+        'l' => (38, false), 'L' => (38, true),
+        'm' => (50, false), 'M' => (50, true),
+        'n' => (49, false), 'N' => (49, true),
+        'o' => (24, false), 'O' => (24, true),
+        'p' => (25, false), 'P' => (25, true),
+        'q' => (16, false), 'Q' => (16, true),
+        'r' => (19, false), 'R' => (19, true),
+        's' => (31, false), 'S' => (31, true),
+        't' => (20, false), 'T' => (20, true),
+        'u' => (22, false), 'U' => (22, true),
+        'v' => (47, false), 'V' => (47, true),
+        'w' => (17, false), 'W' => (17, true),
+        'x' => (45, false), 'X' => (45, true),
+        'y' => (21, false), 'Y' => (21, true),
+        'z' => (44, false), 'Z' => (44, true),
+        '1' => (2, false),  '!' => (2, true),
+        '2' => (3, false),  '@' => (3, true),
+        '3' => (4, false),  '#' => (4, true),
+        '4' => (5, false),  '$' => (5, true),
+        '5' => (6, false),  '%' => (6, true),
+        '6' => (7, false),  '^' => (7, true),
+        '7' => (8, false),  '&' => (8, true),
+        '8' => (9, false),  '*' => (9, true),
+        '9' => (10, false), '(' => (10, true),
+        '0' => (11, false), ')' => (11, true),
+        ' ' => (57, false),
+        '\n' => (28, false),
+        '\t' => (15, false),
+        '-' => (12, false), '_' => (12, true),
+        '=' => (13, false), '+' => (13, true),
+        '[' => (26, false), '{' => (26, true),
+        ']' => (27, false), '}' => (27, true),
+        ';' => (39, false), ':' => (39, true),
+        '\'' => (40, false), '"' => (40, true),
+        ',' => (51, false), '<' => (51, true),
+        '.' => (52, false), '>' => (52, true),
+        '/' => (53, false), '?' => (53, true),
+        '\\' => (43, false), '|' => (43, true),
+        '`' => (41, false), '~' => (41, true),
+        _ => return None,
+    })
+}

@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ecosystem.local/proto/discovery.json",
+  "title": "DiscoveryBeacon",
+  "description": "Peer discovery metadata advertised via mDNS (_ecosystem._tcp.local.) or broadcast beacons.",
+  "type": "object",
+  "required": ["type", "device_id", "timestamp", "device_name", "device_type", "ip", "port", "fingerprint"],
+  "properties": {
+    "type": { "const": "discovery_beacon" },
+    "device_id": { "type": "string", "minLength": 1 },
+    "timestamp": { "type": "integer", "minimum": 0 },
+    "device_name": { "type": "string", "minLength": 1 },
+    "device_type": { "type": "string", "enum": ["pc", "phone", "tv"] },
+    "ip": { "type": "string", "minLength": 1 },
+    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+    "fingerprint": { "type": "string", "minLength": 8 }
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ecosystem.local/proto/pairing.json",
+  "title": "PairingHandshake",
+  "description": "6-digit one-time PIN validation and Ed25519 public key exchange.",
+  "type": "object",
+  "required": ["type", "device_id", "timestamp"],
+  "properties": {
+    "device_id": { "type": "string", "minLength": 1 },
+    "timestamp": { "type": "integer", "minimum": 0 },
+    "type": { "type": "string", "enum": ["pair_request", "pair_response"] }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "type": { "const": "pair_request" },
+        "pin": { "type": "string", "pattern": "^[0-9]{6}$" },
+        "device_name": { "type": "string", "minLength": 1 },
+        "device_type": { "type": "string", "enum": ["pc", "phone", "tv"] },
+        "public_key": { "type": "string", "minLength": 32 }
+      },
+      "required": ["pin", "device_name", "device_type", "public_key"]
+    },
+    {
+      "properties": {
+        "type": { "const": "pair_response" },
+        "accepted": { "type": "boolean" },
+        "public_key": { "type": "string" },
+        "reason": { "type": "string" }
+      },
+      "required": ["accepted"]
+    }
+  ]
+}

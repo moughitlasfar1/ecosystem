@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ecosystem.local/proto/cast_intent.json",
+  "title": "CastIntent",
+  "description": "Direct LAN HTTP media cast command targeting Android TV receiver.",
+  "type": "object",
+  "required": ["type", "device_id", "timestamp", "url", "media_type", "action"],
+  "properties": {
+    "type": { "const": "cast_intent" },
+    "device_id": { "type": "string", "minLength": 1 },
+    "timestamp": { "type": "integer", "minimum": 0 },
+    "url": { "type": "string", "minLength": 1 },
+    "media_type": { "type": "string", "enum": ["video", "audio", "image"] },
+    "action": { "type": "string", "enum": ["play", "pause", "resume", "stop", "seek"] },
+    "title": { "type": "string" },
+    "position_ms": { "type": "integer", "minimum": 0 }
+  },
+  "additionalProperties": false
+}

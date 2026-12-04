@@ -1,0 +1,45 @@
+# Node / Vite / Svelte
+node_modules/
+dist/
+.vite/
+*.local
+
+# Rust / Cargo / Tauri
+target/
+pc-client/src-tauri/gen/schemas/
+
+# Flutter / Dart / Android
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+.pub-cache/
+.pub/
+build/
+*.iml
+.idea/
+**/android/.gradle/
+**/android/local.properties
+**/android/app/debug/
+**/android/app/profile/
+**/android/app/release/
+*.apk
+*.aab
+
+# Java compiled classes (keep tools/fast-input/fast_input.dex embedded by Rust)
+*.class
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Secrets & OS
+.env
+.env.*
+*.pem
+*.key
+*.keystore
+*.jks
+.DS_Store
+Thumbs.db

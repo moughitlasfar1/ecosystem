@@ -1,0 +1,176 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ecosystem.local/proto/events.json",
+  "title": "EcosystemNetworkMessage",
+  "description": "Tagged-union wire protocol for discovery, pairing, remote input, clipboard sync, and LAN media casting across PC, Android Phone, and Android TV.",
+  "type": "object",
+  "required": ["type", "device_id", "timestamp"],
+  "properties": {
+    "device_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Stable unique identifier for the sending device"
+    },
+    "timestamp": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Unix epoch timestamp in milliseconds"
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Optional monotonic sequence number for latency/ordering tracking"
+    },
+    "type": {
+      "type": "string",
+      "enum": [
+        "mouse_move",
+        "mouse_click",
+        "mouse_scroll",
+        "text_input",
+        "clipboard_sync",
+        "key_action",
+        "discovery_beacon",
+        "pair_request",
+        "pair_response",
+        "cast_intent",
+        "notification_mirror",
+        "launch_app",
+        "file_transfer",
+        "ack"
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "type": { "const": "mouse_move" },
+        "dx": { "type": "number", "description": "Relative horizontal delta" },
+        "dy": { "type": "number", "description": "Relative vertical delta" }
+      },
+      "required": ["dx", "dy"]
+    },
+    {
+      "properties": {
+        "type": { "const": "mouse_click" },
+        "button": { "type": "string", "enum": ["left", "right", "middle"] },
+        "state": { "type": "string", "enum": ["click", "down", "up"] }
+      },
+      "required": ["button", "state"]
+    },
+    {
+      "properties": {
+        "type": { "const": "mouse_scroll" },
+        "dx": { "type": "number", "default": 0 },
+        "dy": { "type": "number" }
+      },
+      "required": ["dy"]
+    },
+    {
+      "properties": {
+        "type": { "const": "text_input" },
+        "text": { "type": "string" }
+      },
+      "required": ["text"]
+    },
+    {
+      "properties": {
+        "type": { "const": "clipboard_sync" },
+        "mime_type": { "type": "string", "default": "text/plain" },
+        "payload": { "type": "string" }
+      },
+      "required": ["payload"]
+    },
+    {
+      "properties": {
+        "type": { "const": "key_action" },
+        "key": {
+          "type": "string",
+          "description": "e.g., Return, Backspace, Escape, Space, LeftArrow, RightArrow, UpArrow, DownArrow, DpadUp, DpadDown, DpadLeft, DpadRight, DpadCenter, Back, Home, MediaPlayPause"
+        }
+      },
+      "required": ["key"]
+    },
+    {
+      "properties": {
+        "type": { "const": "discovery_beacon" },
+        "device_name": { "type": "string", "minLength": 1 },
+        "device_type": { "type": "string", "enum": ["pc", "phone", "tv"] },
+        "ip": { "type": "string", "minLength": 1 },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "fingerprint": { "type": "string", "minLength": 8 }
+      },
+      "required": ["device_name", "device_type", "ip", "port", "fingerprint"]
+    },
+    {
+      "properties": {
+        "type": { "const": "pair_request" },
+        "pin": { "type": "string", "pattern": "^[0-9]{6}$" },
+        "device_name": { "type": "string", "minLength": 1 },
+        "device_type": { "type": "string", "enum": ["pc", "phone", "tv"] },
+        "public_key": { "type": "string", "minLength": 32, "description": "Base64-encoded Ed25519 public key" }
+      },
+      "required": ["pin", "device_name", "device_type", "public_key"]
+    },
+    {
+      "properties": {
+        "type": { "const": "pair_response" },
+        "accepted": { "type": "boolean" },
+        "public_key": { "type": "string", "description": "Receiver Base64-encoded Ed25519 public key when accepted" },
+        "reason": { "type": "string" }
+      },
+      "required": ["accepted"]
+    },
+    {
+      "properties": {
+        "type": { "const": "cast_intent" },
+        "url": { "type": "string", "minLength": 1 },
+        "media_type": { "type": "string", "enum": ["video", "audio", "image"] },
+        "action": { "type": "string", "enum": ["play", "pause", "resume", "stop", "seek"] },
+        "title": { "type": "string" },
+        "position_ms": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["url", "media_type", "action"]
+    },
+    {
+      "properties": {
+        "type": { "const": "notification_mirror" },
+        "notification_id": { "type": "string", "minLength": 1 },
+        "package_name": { "type": "string", "minLength": 1 },
+        "app_name": { "type": "string", "minLength": 1 },
+        "title": { "type": "string" },
+        "body": { "type": "string" },
+        "category": { "type": "string", "default": "msg" },
+        "dismissed": { "type": "boolean", "default": false }
+      },
+      "required": ["notification_id", "package_name", "app_name", "title", "body"]
+    },
+    {
+      "properties": {
+        "type": { "const": "launch_app" },
+        "package_name": { "type": "string", "minLength": 1 },
+        "app_name": { "type": "string" }
+      },
+      "required": ["package_name"]
+    },
+    {
+      "properties": {
+        "type": { "const": "file_transfer" },
+        "filename": { "type": "string", "minLength": 1 },
+        "size_bytes": { "type": "integer", "minimum": 0 },
+        "download_url": { "type": "string" },
+        "target": { "type": "string", "enum": ["pc", "phone", "tv"] }
+      },
+      "required": ["filename", "size_bytes"]
+    },
+    {
+      "properties": {
+        "type": { "const": "ack" },
+        "ack_seq": { "type": "integer", "minimum": 0 },
+        "status": { "type": "string", "enum": ["ok", "error"] },
+        "error": { "type": "string" }
+      },
+      "required": ["ack_seq", "status"]
+    }
+  ]
+}

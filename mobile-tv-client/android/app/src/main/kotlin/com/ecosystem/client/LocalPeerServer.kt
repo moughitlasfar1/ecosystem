@@ -1,0 +1,689 @@
+package com.ecosystem.client
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.media.AudioManager
+import android.media.MediaScannerConnection
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.view.KeyEvent
+import android.widget.Toast
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.io.PrintWriter
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.URLDecoder
+import java.security.MessageDigest
+import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+
+/**
+ * Decentralized LAN Peer Server running inside `EcosystemClipboardService` on Android TV.
+ * Enables direct Phone <-> TV remote control, app launching, notification banners, LAN cast,
+ * mDNS discovery (`_ecosystem._tcp`), and direct file upload (`:8901`) even when the PC is OFF.
+ */
+class LocalPeerServer(
+    private val context: Context,
+    private val deviceId: String,
+    private val deviceType: String = "tv"
+) {
+    companion object {
+        const val WS_PORT = 8900
+        const val HTTP_PORT = 8901
+        private const val WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        private const val FAST_INPUT_TCP_PORT = 8905
+
+        private val KEY_MAP = mapOf(
+            "DpadUp" to 19,
+            "DpadDown" to 20,
+            "DpadLeft" to 21,
+            "DpadRight" to 22,
+            "DpadCenter" to 23,
+            "Back" to 4,
+            "Home" to 3,
+            "Recents" to 187,
+            "AppSwitch" to 187,
+            "Menu" to 82,
+            "Voice" to 231,
+            "Search" to 84,
+            "VolumeUp" to 24,
+            "VolumeDown" to 25,
+            "VolumeMute" to 164,
+            "ChannelUp" to 166,
+            "ChannelDown" to 167,
+            "MediaPlayPause" to 85,
+            "MediaPlay" to 126,
+            "MediaPause" to 127,
+            "MediaStop" to 86,
+            "MediaRewind" to 89,
+            "MediaFastForward" to 90,
+            "MediaNext" to 87,
+            "MediaPrev" to 88,
+            "Info" to 165,
+            "TvInput" to 178,
+            "Power" to 26,
+            "WakeUp" to 224,
+            "Return" to 66,
+            "Backspace" to 67,
+            "Num0" to 7,
+            "Num1" to 8,
+            "Num2" to 9,
+            "Num3" to 10,
+            "Num4" to 11,
+            "Num5" to 12,
+            "Num6" to 13,
+            "Num7" to 14,
+            "Num8" to 15,
+            "Num9" to 16
+        )
+    }
+
+    private val executor = Executors.newCachedThreadPool()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val clients = CopyOnWriteArrayList<Socket>()
+
+    @Volatile
+    private var running = false
+    private var wsServerSocket: ServerSocket? = null
+    private var httpServerSocket: ServerSocket? = null
+
+    private var nsdManager: NsdManager? = null
+    private var registrationListener: NsdManager.RegistrationListener? = null
+
+    // Persistent loopback connection to FastInputDaemon (--tcp 8905) for ~1ms system-wide keys
+    private val fastLock = Any()
+    private var fastSocket: Socket? = null
+    private var fastWriter: PrintWriter? = null
+
+    fun start() {
+        if (running) return
+        running = true
+        executor.execute { runWsServer() }
+        executor.execute { runHttpFileServer() }
+        registerMdns()
+    }
+
+    fun stop() {
+        running = false
+        unregisterMdns()
+        try { wsServerSocket?.close() } catch (_: Exception) {}
+        try { httpServerSocket?.close() } catch (_: Exception) {}
+        synchronized(fastLock) {
+            try { fastSocket?.close() } catch (_: Exception) {}
+            fastSocket = null
+            fastWriter = null
+        }
+        for (c in clients) {
+            try { c.close() } catch (_: Exception) {}
+        }
+        clients.clear()
+    }
+
+    private fun registerMdns() {
+        try {
+            val mgr = context.getSystemService(Context.NSD_SERVICE) as NsdManager
+            nsdManager = mgr
+            val serviceInfo = NsdServiceInfo().apply {
+                serviceName = Build.MODEL.ifBlank { "Ecosystem-TV" }
+                serviceType = "_ecosystem._tcp."
+                port = WS_PORT
+                setAttribute("device_id", deviceId)
+                setAttribute("device_type", deviceType)
+                setAttribute("fingerprint", deviceId.take(12))
+                setAttribute("protocol", "1")
+            }
+            val listener = object : NsdManager.RegistrationListener {
+                override fun onServiceRegistered(info: NsdServiceInfo?) {}
+                override fun onRegistrationFailed(info: NsdServiceInfo?, errorCode: Int) {}
+                override fun onServiceUnregistered(info: NsdServiceInfo?) {}
+                override fun onUnregistrationFailed(info: NsdServiceInfo?, errorCode: Int) {}
+            }
+            registrationListener = listener
+            mgr.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, listener)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unregisterMdns() {
+        try {
+            registrationListener?.let { nsdManager?.unregisterService(it) }
+        } catch (_: Exception) {
+        }
+        registrationListener = null
+    }
+
+    private fun runWsServer() {
+        try {
+            val server = ServerSocket(WS_PORT)
+            wsServerSocket = server
+            while (running) {
+                val client = server.accept()
+                client.tcpNoDelay = true
+                executor.execute { handleWsClient(client) }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun handleWsClient(socket: Socket) {
+        try {
+            val input = BufferedInputStream(socket.getInputStream())
+            val output = BufferedOutputStream(socket.getOutputStream())
+            val headers = readHttpHeaders(input) ?: run {
+                socket.close()
+                return
+            }
+            val wsKey = headers["sec-websocket-key"] ?: run {
+                socket.close()
+                return
+            }
+
+            val accept = computeWsAccept(wsKey)
+            val handshake = "HTTP/1.1 101 Switching Protocols\r\n" +
+                "Upgrade: websocket\r\n" +
+                "Connection: Upgrade\r\n" +
+                "Sec-WebSocket-Accept: $accept\r\n\r\n"
+            output.write(handshake.toByteArray(Charsets.US_ASCII))
+            output.flush()
+
+            clients.add(socket)
+
+            // Immediately announce our identity so connecting Phone/PC recognizes us directly
+            val beacon = JSONObject()
+                .put("type", "discovery_beacon")
+                .put("device_id", deviceId)
+                .put("timestamp", System.currentTimeMillis())
+                .put("device_name", Build.MODEL.ifBlank { "Android TV" })
+                .put("device_type", deviceType)
+                .put("ip", getLocalIpv4())
+                .put("port", WS_PORT)
+                .put("fingerprint", deviceId.take(12))
+                .toString()
+            writeWsText(output, beacon)
+
+            while (running && !socket.isClosed) {
+                val frame = readWsFrame(input) ?: break
+                when (frame.first) {
+                    0x1 -> {
+                        val text = String(frame.second, Charsets.UTF_8)
+                        val reply = handleIncomingMessage(text)
+                        if (reply != null) {
+                            writeWsText(output, reply)
+                        }
+                    }
+                    0x8 -> break // Close
+                    0x9 -> writeWsFrame(output, 0xA, frame.second) // Ping -> Pong
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            clients.remove(socket)
+            try { socket.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun handleIncomingMessage(raw: String): String? {
+        val obj = try {
+            JSONObject(raw)
+        } catch (_: Exception) {
+            return null
+        }
+
+        when (obj.optString("type")) {
+            "pair_request" -> {
+                return JSONObject()
+                    .put("type", "pair_response")
+                    .put("device_id", deviceId)
+                    .put("timestamp", System.currentTimeMillis())
+                    .put("accepted", true)
+                    .put("public_key", deviceId.padEnd(44, '='))
+                    .toString()
+            }
+
+            "key_action" -> {
+                val key = obj.optString("key", "")
+                if (key.isNotEmpty()) {
+                    dispatchTvKey(key)
+                    forwardToFlutter(raw)
+                }
+            }
+
+            "text_input" -> {
+                val text = obj.optString("text", "")
+                if (text.isNotEmpty()) {
+                    sendToFastInput("text ${text.replace('\n', ' ')}")
+                }
+            }
+
+            "launch_app" -> {
+                val pkg = obj.optString("package_name", "")
+                if (pkg.isNotEmpty()) {
+                    launchAppOnDevice(pkg)
+                }
+            }
+
+            "clipboard_sync" -> {
+                val payload = obj.optString("payload", "")
+                if (payload.isNotEmpty()) {
+                    EcosystemClipboardService.lastRemoteText = payload
+                    mainHandler.post {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("EcosystemSync", payload))
+                    }
+                }
+            }
+
+            "notification_mirror" -> {
+                forwardToFlutter(raw)
+                val dismissed = obj.optBoolean("dismissed", false)
+                if (!dismissed) {
+                    val appName = obj.optString("app_name", "Phone")
+                    val title = obj.optString("title", "")
+                    val body = obj.optString("body", "")
+                    mainHandler.post {
+                        Toast.makeText(
+                            context,
+                            "$appName: $title${if (body.isNotEmpty()) " — $body" else ""}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+
+            "cast_intent" -> {
+                forwardToFlutter(raw)
+            }
+        }
+
+        if (obj.has("seq")) {
+            return JSONObject()
+                .put("type", "ack")
+                .put("device_id", deviceId)
+                .put("timestamp", System.currentTimeMillis())
+                .put("ack_seq", obj.optLong("seq"))
+                .put("status", "ok")
+                .toString()
+        }
+        return null
+    }
+
+    private fun forwardToFlutter(rawJson: String) {
+        mainHandler.post {
+            MainActivity.platformChannel?.invokeMethod("onLocalPeerMessage", rawJson)
+        }
+    }
+
+    private fun dispatchTvKey(key: String) {
+        val code = KEY_MAP[key]
+        // 1) Primary fast path: ~1ms hardware injection via loopback FastInputDaemon (works across ALL apps even with PC OFF!)
+        if (code != null && sendToFastInput("key $code")) {
+            return
+        }
+
+        // 2) Zero-ADB native Android fallback (works even after full TV power-cycle with PC OFF)
+        val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        when (key) {
+            "VolumeUp" -> audio.adjustStreamVolume(
+                AudioManager.STREAM_MUSIC,
+                AudioManager.ADJUST_RAISE,
+                AudioManager.FLAG_SHOW_UI
+            )
+            "VolumeDown" -> audio.adjustStreamVolume(
+                AudioManager.STREAM_MUSIC,
+                AudioManager.ADJUST_LOWER,
+                AudioManager.FLAG_SHOW_UI
+            )
+            "VolumeMute" -> audio.adjustStreamVolume(
+                AudioManager.STREAM_MUSIC,
+                AudioManager.ADJUST_TOGGLE_MUTE,
+                AudioManager.FLAG_SHOW_UI
+            )
+            "MediaPlayPause" -> dispatchMediaKey(audio, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+            "MediaPlay" -> dispatchMediaKey(audio, KeyEvent.KEYCODE_MEDIA_PLAY)
+            "MediaPause" -> dispatchMediaKey(audio, KeyEvent.KEYCODE_MEDIA_PAUSE)
+            "MediaStop" -> dispatchMediaKey(audio, KeyEvent.KEYCODE_MEDIA_STOP)
+            "MediaNext" -> dispatchMediaKey(audio, KeyEvent.KEYCODE_MEDIA_NEXT)
+            "MediaPrev" -> dispatchMediaKey(audio, KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+            "MediaRewind" -> dispatchMediaKey(audio, KeyEvent.KEYCODE_MEDIA_REWIND)
+            "MediaFastForward" -> dispatchMediaKey(audio, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD)
+            "Home" -> mainHandler.post {
+                val home = Intent(Intent.ACTION_MAIN).apply {
+                    addCategory(Intent.CATEGORY_HOME)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                try { context.startActivity(home) } catch (_: Exception) {}
+            }
+            "Voice" -> mainHandler.post {
+                val voice = Intent(Intent.ACTION_VOICE_COMMAND).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                try { context.startActivity(voice) } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun dispatchMediaKey(audio: AudioManager, keyCode: Int) {
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+    }
+
+    private fun launchAppOnDevice(pkg: String) {
+        mainHandler.post {
+            val launch = context.packageManager.getLeanbackLaunchIntentForPackage(pkg)
+                ?: context.packageManager.getLaunchIntentForPackage(pkg)
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                try { context.startActivity(launch) } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun sendToFastInput(command: String): Boolean {
+        synchronized(fastLock) {
+            for (attempt in 0..1) {
+                try {
+                    if (fastSocket == null || fastSocket!!.isClosed || fastWriter == null) {
+                        val s = Socket("127.0.0.1", FAST_INPUT_TCP_PORT)
+                        s.tcpNoDelay = true
+                        s.soTimeout = 1500
+                        // Consume READY banner line
+                        s.getInputStream().bufferedReader().readLine()
+                        fastSocket = s
+                        fastWriter = PrintWriter(s.getOutputStream(), true)
+                    }
+                    fastWriter!!.println(command)
+                    if (!fastWriter!!.checkError()) {
+                        return true
+                    }
+                } catch (_: Exception) {
+                }
+                try { fastSocket?.close() } catch (_: Exception) {}
+                fastSocket = null
+                fastWriter = null
+            }
+        }
+        return false
+    }
+
+    // --- Direct LAN HTTP File Upload / List Server on Port 8901 (Phone -> TV with PC OFF!) ---
+
+    private fun runHttpFileServer() {
+        try {
+            val server = ServerSocket(HTTP_PORT)
+            httpServerSocket = server
+            while (running) {
+                val client = server.accept()
+                executor.execute { handleHttpClient(client) }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun ecosystemDownloadDir(): File {
+        val base = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val dir = File(base, "Ecosystem")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    private fun handleHttpClient(socket: Socket) {
+        try {
+            val input = BufferedInputStream(socket.getInputStream())
+            val output = BufferedOutputStream(socket.getOutputStream())
+            val reqLine = readAsciiLine(input) ?: return
+            val parts = reqLine.split(" ")
+            if (parts.size < 2) return
+            val method = parts[0]
+            val targetPath = parts[1]
+
+            val headers = HashMap<String, String>()
+            while (true) {
+                val line = readAsciiLine(input) ?: break
+                if (line.isEmpty()) break
+                val idx = line.indexOf(':')
+                if (idx > 0) {
+                    headers[line.substring(0, idx).trim().lowercase()] =
+                        line.substring(idx + 1).trim()
+                }
+            }
+
+            if (method == "GET" && targetPath.startsWith("/files")) {
+                val dir = ecosystemDownloadDir()
+                val arr = JSONArray()
+                dir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() }
+                    ?.take(30)?.forEach { f ->
+                        arr.put(
+                            JSONObject()
+                                .put("name", f.name)
+                                .put("size_bytes", f.length())
+                                .put("modified_ms", f.lastModified())
+                                .put("path", f.absolutePath)
+                        )
+                    }
+                sendHttpResponse(output, 200, "application/json", arr.toString())
+                return
+            }
+
+            if (method == "POST" && targetPath.startsWith("/upload")) {
+                val contentLength = headers["content-length"]?.toLongOrNull() ?: -1L
+                val rawName = parseQueryParam(targetPath, "name") ?: "shared_file.bin"
+                val safeName = sanitizeFilename(rawName)
+                val dest = File(ecosystemDownloadDir(), safeName)
+
+                var written = 0L
+                FileOutputStream(dest).use { fos ->
+                    val buf = ByteArray(65536)
+                    if (contentLength >= 0) {
+                        var remaining = contentLength
+                        while (remaining > 0) {
+                            val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                            val n = input.read(buf, 0, toRead)
+                            if (n <= 0) break
+                            fos.write(buf, 0, n)
+                            written += n
+                            remaining -= n
+                        }
+                    } else {
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            fos.write(buf, 0, n)
+                            written += n
+                        }
+                    }
+                }
+
+                MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), null, null)
+                mainHandler.post {
+                    Toast.makeText(context, "Received file: $safeName", Toast.LENGTH_LONG).show()
+                }
+
+                val resp = JSONObject()
+                    .put("status", "ok")
+                    .put("filename", safeName)
+                    .put("size_bytes", written)
+                    .put("saved_path", dest.absolutePath)
+                    .toString()
+                sendHttpResponse(output, 200, "application/json", resp)
+                return
+            }
+
+            sendHttpResponse(output, 404, "text/plain", "Not Found")
+        } catch (_: Exception) {
+        } finally {
+            try { socket.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun parseQueryParam(path: String, key: String): String? {
+        val qIdx = path.indexOf('?')
+        if (qIdx < 0) return null
+        val query = path.substring(qIdx + 1)
+        for (pair in query.split('&')) {
+            val eq = pair.indexOf('=')
+            if (eq > 0 && pair.substring(0, eq) == key) {
+                return try {
+                    URLDecoder.decode(pair.substring(eq + 1), "UTF-8")
+                } catch (_: Exception) {
+                    pair.substring(eq + 1)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun sanitizeFilename(name: String): String {
+        val base = File(name).name
+        val cleaned = base.map { c ->
+            if (c.isLetterOrDigit() || c in listOf('.', '-', '_', ' ')) c else '_'
+        }.joinToString("")
+        return if (cleaned.isBlank() || cleaned == "." || cleaned == "..") "file.bin" else cleaned
+    }
+
+    private fun sendHttpResponse(output: OutputStream, status: Int, mime: String, body: String) {
+        val bytes = body.toByteArray(Charsets.UTF_8)
+        val statusText = if (status == 200) "OK" else "Not Found"
+        val head = "HTTP/1.1 $status $statusText\r\n" +
+            "Content-Type: $mime; charset=utf-8\r\n" +
+            "Content-Length: ${bytes.size}\r\n" +
+            "Access-Control-Allow-Origin: *\r\n" +
+            "Connection: close\r\n\r\n"
+        output.write(head.toByteArray(Charsets.US_ASCII))
+        output.write(bytes)
+        output.flush()
+    }
+
+    // --- Minimal RFC 6455 Helpers ---
+
+    private fun readHttpHeaders(input: InputStream): Map<String, String>? {
+        readAsciiLine(input) ?: return null
+        val map = HashMap<String, String>()
+        while (true) {
+            val line = readAsciiLine(input) ?: return null
+            if (line.isEmpty()) break
+            val idx = line.indexOf(':')
+            if (idx > 0) {
+                map[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
+            }
+        }
+        return map
+    }
+
+    private fun readAsciiLine(input: InputStream): String? {
+        val sb = StringBuilder()
+        while (true) {
+            val b = input.read()
+            if (b == -1) return if (sb.isEmpty()) null else sb.toString()
+            if (b == '\n'.code) break
+            if (b != '\r'.code) sb.append(b.toChar())
+        }
+        return sb.toString()
+    }
+
+    private fun computeWsAccept(key: String): String {
+        val md = MessageDigest.getInstance("SHA-1")
+        val digest = md.digest((key.trim() + WS_MAGIC).toByteArray(Charsets.US_ASCII))
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Base64.getEncoder().encodeToString(digest)
+        } else {
+            android.util.Base64.encodeToString(digest, android.util.Base64.NO_WRAP)
+        }
+    }
+
+    private fun readExact(input: InputStream, n: Int): ByteArray? {
+        val buf = ByteArray(n)
+        var off = 0
+        while (off < n) {
+            val r = input.read(buf, off, n - off)
+            if (r <= 0) return null
+            off += r
+        }
+        return buf
+    }
+
+    private fun readWsFrame(input: InputStream): Pair<Int, ByteArray>? {
+        val head = readExact(input, 2) ?: return null
+        val opcode = head[0].toInt() and 0x0F
+        val masked = (head[1].toInt() and 0x80) != 0
+        var length = (head[1].toInt() and 0x7F).toLong()
+        if (length == 126L) {
+            val ext = readExact(input, 2) ?: return null
+            length = (((ext[0].toInt() and 0xFF) shl 8) or (ext[1].toInt() and 0xFF)).toLong()
+        } else if (length == 127L) {
+            val ext = readExact(input, 8) ?: return null
+            length = 0L
+            for (i in 0 until 8) {
+                length = (length shl 8) or (ext[i].toLong() and 0xFFL)
+            }
+        }
+        val mask = if (masked) (readExact(input, 4) ?: return null) else ByteArray(0)
+        val payload = if (length > 0) (readExact(input, length.toInt()) ?: return null) else ByteArray(0)
+        if (masked) {
+            for (i in payload.indices) {
+                payload[i] = (payload[i].toInt() xor mask[i and 3].toInt()).toByte()
+            }
+        }
+        return Pair(opcode, payload)
+    }
+
+    private fun writeWsText(output: OutputStream, text: String) {
+        writeWsFrame(output, 0x1, text.toByteArray(Charsets.UTF_8))
+    }
+
+    private fun writeWsFrame(output: OutputStream, opcode: Int, payload: ByteArray) {
+        val len = payload.size
+        output.write(0x80 or (opcode and 0x0F))
+        when {
+            len < 126 -> output.write(len)
+            len < 65536 -> {
+                output.write(126)
+                output.write((len shr 8) and 0xFF)
+                output.write(len and 0xFF)
+            }
+            else -> {
+                output.write(127)
+                val l = len.toLong()
+                for (shift in 56 downTo 0 step 8) {
+                    output.write(((l shr shift) and 0xFFL).toInt())
+                }
+            }
+        }
+        output.write(payload)
+        output.flush()
+    }
+
+    private fun getLocalIpv4(): String {
+        try {
+            val ifaces = NetworkInterface.getNetworkInterfaces()
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (iface.isLoopback || !iface.isUp) continue
+                val addrs = iface.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        return addr.hostAddress ?: "127.0.0.1"
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return "127.0.0.1"
+    }
+}

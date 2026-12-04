@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>Ecosystem Wireless Touchpad</title>
+<style>
+  * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+  body {
+    margin: 0;
+    background: #0f1117;
+    color: #e6eaf2;
+    font-family: system-ui, -apple-system, sans-serif;
+    touch-action: none;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    height: 100dvh;
+    padding: 10px;
+    gap: 10px;
+  }
+  .top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 0.85rem;
+  }
+  .status {
+    padding: 6px 10px;
+    border-radius: 999px;
+    background: #2b1d1a;
+    color: #fca5a5;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .status.ok { background: #123326; color: #34d399; }
+  .sens { display: flex; align-items: center; gap: 6px; color: #94a3b8; }
+  #pad {
+    flex: 1;
+    background: #171b24;
+    border: 2px solid #262c3a;
+    border-radius: 18px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    color: #64748b;
+    font-size: 1rem;
+    text-align: center;
+    padding: 16px;
+  }
+  #pad.active { border-color: #4f8cff; }
+  .btn-bar { display: flex; height: 60px; gap: 8px; }
+  .btn-bar button {
+    flex: 1;
+    border: 1px solid #262c3a;
+    border-radius: 12px;
+    font-size: 0.98rem;
+    font-weight: 600;
+    background: #1e2433;
+    color: #e6eaf2;
+  }
+  .btn-bar button:active { background: #4f8cff; color: #fff; }
+  .input-bar { display: flex; gap: 6px; }
+  .input-bar input {
+    flex: 1;
+    min-width: 0;
+    background: #171b24;
+    color: #fff;
+    border: 1px solid #262c3a;
+    border-radius: 10px;
+    padding: 10px 12px;
+    font-size: 0.95rem;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  .input-bar button {
+    border: none;
+    border-radius: 10px;
+    padding: 0 12px;
+    background: #4f8cff;
+    color: #fff;
+    font-weight: 600;
+    font-size: 0.9rem;
+  }
+  .input-bar button.sec { background: #262c3a; }
+</style>
+</head>
+<body>
+  <div class="top">
+    <span id="status" class="status">Connecting...</span>
+    <label class="sens">
+      Speed <input id="sens" type="range" min="0.6" max="3.5" step="0.1" value="1.6" />
+    </label>
+  </div>
+
+  <div id="pad">
+    <div><strong>Touchpad Ready</strong></div>
+    <div style="font-size:0.85rem">1 finger: move / tap click • 2 fingers: scroll</div>
+    <div id="debug" style="font-size:0.78rem;color:#4f8cff"></div>
+  </div>
+
+  <div class="btn-bar">
+    <button id="left">Left Click</button>
+    <button id="middle">Middle</button>
+    <button id="right">Right Click</button>
+  </div>
+
+  <div class="input-bar">
+    <input id="txt" type="text" placeholder="Type text or paste clipboard..." />
+    <button id="sendTxt">Type</button>
+    <button id="sendClip" class="sec">Clip</button>
+    <button id="enterKey" class="sec">↵</button>
+    <button id="bsKey" class="sec">⌫</button>
+  </div>
+
+<script>
+  const wsHost = location.hostname || "192.168.1.6";
+  const wsUrl = `ws://${wsHost}:8900`;
+  const statusEl = document.getElementById("status");
+  const debugEl = document.getElementById("debug");
+  const pad = document.getElementById("pad");
+  const sensInput = document.getElementById("sens");
+  const txtInput = document.getElementById("txt");
+
+  let ws = null;
+  let sentCount = 0;
+
+  function connect() {
+    statusEl.className = "status";
+    statusEl.textContent = `Connecting ${wsHost}:8900...`;
+    ws = new WebSocket(wsUrl);
+    ws.onopen = () => {
+      statusEl.className = "status ok";
+      statusEl.textContent = `Connected • ${wsHost}:8900`;
+    };
+    ws.onclose = () => {
+      statusEl.className = "status";
+      statusEl.textContent = "Disconnected — retrying...";
+      setTimeout(connect, 1500);
+    };
+    ws.onerror = () => {
+      statusEl.className = "status";
+      statusEl.textContent = `Cannot reach ${wsHost}:8900`;
+    };
+  }
+  connect();
+
+  function send(obj) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ device_id: "pixel_web_test", timestamp: Date.now(), ...obj }));
+      sentCount++;
+      debugEl.textContent = `Last: ${obj.type} (#${sentCount})`;
+    }
+  }
+
+  let lastX = 0, lastY = 0, startX = 0, startY = 0, startTime = 0, moved = false, fingers = 0;
+
+  pad.addEventListener("touchstart", e => {
+    pad.classList.add("active");
+    fingers = e.touches.length;
+    const t = e.touches[0];
+    lastX = startX = t.clientX;
+    lastY = startY = t.clientY;
+    startTime = Date.now();
+    moved = false;
+    e.preventDefault();
+  }, { passive: false });
+
+  pad.addEventListener("touchmove", e => {
+    const t = e.touches[0];
+    const dx = t.clientX - lastX;
+    const dy = t.clientY - lastY;
+    lastX = t.clientX;
+    lastY = t.clientY;
+
+    if (Math.hypot(t.clientX - startX, t.clientY - startY) > 6) moved = true;
+
+    if (e.touches.length >= 2) {
+      send({ type: "mouse_scroll", dx: dx * 0.2, dy: dy * 0.25 });
+    } else {
+      const s = parseFloat(sensInput.value);
+      send({ type: "mouse_move", dx: dx * s, dy: dy * s });
+    }
+    e.preventDefault();
+  }, { passive: false });
+
+  pad.addEventListener("touchend", e => {
+    if (e.touches.length === 0) {
+      pad.classList.remove("active");
+      const elapsed = Date.now() - startTime;
+      if (!moved && elapsed < 220) {
+        send({ type: "mouse_click", button: fingers >= 2 ? "right" : "left", state: "click" });
+      }
+      fingers = 0;
+    }
+    e.preventDefault();
+  }, { passive: false });
+
+  document.getElementById("left").onclick = () => send({ type: "mouse_click", button: "left", state: "click" });
+  document.getElementById("middle").onclick = () => send({ type: "mouse_click", button: "middle", state: "click" });
+  document.getElementById("right").onclick = () => send({ type: "mouse_click", button: "right", state: "click" });
+
+  document.getElementById("sendTxt").onclick = () => {
+    if (!txtInput.value) return;
+    send({ type: "text_input", text: txtInput.value });
+    txtInput.value = "";
+  };
+  document.getElementById("sendClip").onclick = () => {
+    if (!txtInput.value) return;
+    send({ type: "clipboard_sync", mime_type: "text/plain", payload: txtInput.value });
+    txtInput.value = "";
+  };
+  document.getElementById("enterKey").onclick = () => send({ type: "key_action", key: "Return" });
+  document.getElementById("bsKey").onclick = () => send({ type: "key_action", key: "Backspace" });
+</script>
+</body>
+</html>

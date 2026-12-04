@@ -1,0 +1,52 @@
+:root {
+  color-scheme: dark;
+  /* Pixel Material 3 Expressive Dark Tonal Palette */
+  --md-surface: #10131a;
+  --md-surface-low: #161a23;
+  --md-surface-container: #1c222e;
+  --md-surface-high: #252d3d;
+  --md-surface-highest: #30394d;
+  --md-on-surface: #e3e7f2;
+  --md-on-surface-variant: #9aa5bc;
+  --md-outline-variant: rgba(168, 199, 250, 0.14);
+
+  --md-primary: #a8c7fa;
+  --md-on-primary: #062e6f;
+  --md-primary-container: #1f3b6e;
+  --md-on-primary-container: #d3e3fd;
+
+  --md-secondary-container: #2a3346;
+  --md-on-secondary-container: #d8e2f8;
+
+  --md-tertiary: #6dd58c;
+  --md-tertiary-container: #143624;
+  --md-on-tertiary-container: #c4eed0;
+
+  --md-error: #f2b8b5;
+  --md-error-container: #5c1a17;
+
+  --radius-xl: 28px;
+  --radius-lg: 20px;
+  --radius-md: 14px;
+  --radius-pill: 999px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--md-surface);
+  color: var(--md-on-surface);
+  font-family: 'Google Sans', 'Roboto', 'Inter', system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+select {
+  font-family: inherit;
+}

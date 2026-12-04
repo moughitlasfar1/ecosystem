@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ecosystem.local/proto/input_events.json",
+  "title": "InputEvent",
+  "description": "Low-latency pointer, gesture, and keyboard input events.",
+  "type": "object",
+  "required": ["type", "device_id", "timestamp"],
+  "properties": {
+    "device_id": { "type": "string", "minLength": 1 },
+    "timestamp": { "type": "integer", "minimum": 0 },
+    "seq": { "type": "integer", "minimum": 0 },
+    "type": {
+      "type": "string",
+      "enum": ["mouse_move", "mouse_click", "mouse_scroll", "text_input", "key_action"]
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "type": { "const": "mouse_move" },
+        "dx": { "type": "number" },
+        "dy": { "type": "number" }
+      },
+      "required": ["dx", "dy"]
+    },
+    {
+      "properties": {
+        "type": { "const": "mouse_click" },
+        "button": { "type": "string", "enum": ["left", "right", "middle"] },
+        "state": { "type": "string", "enum": ["click", "down", "up"] }
+      },
+      "required": ["button", "state"]
+    },
+    {
+      "properties": {
+        "type": { "const": "mouse_scroll" },
+        "dx": { "type": "number" },
+        "dy": { "type": "number" }
+      },
+      "required": ["dy"]
+    },
+    {
+      "properties": {
+        "type": { "const": "text_input" },
+        "text": { "type": "string" }
+      },
+      "required": ["text"]
+    },
+    {
+      "properties": {
+        "type": { "const": "key_action" },
+        "key": { "type": "string", "minLength": 1 }
+      },
+      "required": ["key"]
+    }
+  ]
+}

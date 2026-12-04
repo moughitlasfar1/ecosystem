@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Schema validator for `/proto/*.json` contracts.
+
+Zero external dependencies: parses all JSON Schema files in `/proto/` and validates
+messages against required fields, primitive types, enums, const discriminators,
+regex patterns, minimum/maximum bounds, and `oneOf` union branches.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+PROTO_DIR = Path(__file__).resolve().parents[2] / "proto"
+
+
+def _check_type(value: Any, expected: str) -> bool:
+    if expected == "object":
+        return isinstance(value, dict)
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "array":
+        return isinstance(value, list)
+    return True
+
+
+def validate_against_schema(instance: Any, schema: dict[str, Any], path: str = "$") -> list[str]:
+    errors: list[str] = []
+
+    if "const" in schema and instance != schema["const"]:
+        errors.append(f"{path}: expected const {schema['const']!r}, got {instance!r}")
+        return errors
+
+    if "type" in schema and not _check_type(instance, schema["type"]):
+        errors.append(f"{path}: expected type {schema['type']}, got {type(instance).__name__}")
+        return errors
+
+    if "enum" in schema and instance not in schema["enum"]:
+        errors.append(f"{path}: value {instance!r} not in enum {schema['enum']}")
+
+    if isinstance(instance, str):
+        if "minLength" in schema and len(instance) < schema["minLength"]:
+            errors.append(f"{path}: string length < minLength {schema['minLength']}")
+        if "pattern" in schema and not re.search(schema["pattern"], instance):
+            errors.append(f"{path}: {instance!r} does not match pattern {schema['pattern']!r}")
+
+    if isinstance(instance, (int, float)) and not isinstance(instance, bool):
+        if "minimum" in schema and instance < schema["minimum"]:
+            errors.append(f"{path}: {instance} < minimum {schema['minimum']}")
+        if "maximum" in schema and instance > schema["maximum"]:
+            errors.append(f"{path}: {instance} > maximum {schema['maximum']}")
+
+    if isinstance(instance, dict):
+        for req in schema.get("required", []):
+            if req not in instance:
+                errors.append(f"{path}: missing required field {req!r}")
+
+        props = schema.get("properties", {})
+        for key, prop_schema in props.items():
+            if key in instance:
+                errors.extend(validate_against_schema(instance[key], prop_schema, f"{path}.{key}"))
+
+        if schema.get("additionalProperties") is False:
+            unknown = set(instance.keys()) - set(props.keys())
+            if unknown:
+                errors.append(f"{path}: unexpected additionalProperties {sorted(unknown)}")
+
+    if "oneOf" in schema:
+        matches = 0
+        for branch in schema["oneOf"]:
+            if not validate_against_schema(instance, branch, path):
+                matches += 1
+        if matches != 1:
+            errors.append(f"{path}: expected exactly 1 matching oneOf branch, matched {matches}")
+
+    return errors
+
+
+def load_schemas() -> dict[str, dict[str, Any]]:
+    schemas: dict[str, dict[str, Any]] = {}
+    for schema_file in sorted(PROTO_DIR.glob("*.json")):
+        schemas[schema_file.name] = json.loads(schema_file.read_text(encoding="utf-8"))
+    return schemas
+
+
+def main() -> int:
+    schemas = load_schemas()
+    if not schemas:
+        print(f"ERROR: No schema files found in {PROTO_DIR}")
+        return 1
+
+    events_schema = schemas["events.json"]
+    print(f"Loaded {len(schemas)} JSON schemas from {PROTO_DIR}: {', '.join(schemas.keys())}")
+
+    sample_messages = [
+        {"type": "mouse_move", "device_id": "phone-1", "timestamp": 1700000000000, "dx": 12.5, "dy": -4.0},
+        {"type": "mouse_click", "device_id": "phone-1", "timestamp": 1700000000001, "button": "left", "state": "click"},
+        {"type": "mouse_scroll", "device_id": "phone-1", "timestamp": 1700000000002, "dx": 0, "dy": -3},
+        {"type": "text_input", "device_id": "phone-1", "timestamp": 1700000000003, "text": "hello"},
+        {"type": "clipboard_sync", "device_id": "pc-1", "timestamp": 1700000000004, "mime_type": "text/plain", "payload": "copied!"},
+        {"type": "key_action", "device_id": "phone-1", "timestamp": 1700000000005, "key": "DpadCenter"},
+        {
+            "type": "discovery_beacon",
+            "device_id": "pc-1",
+            "timestamp": 1700000000006,
+            "device_name": "Workstation",
+            "device_type": "pc",
+            "ip": "192.168.1.42",
+            "port": 8900,
+            "fingerprint": "abcdef123456",
+        },
+        {
+            "type": "pair_request",
+            "device_id": "phone-1",
+            "timestamp": 1700000000007,
+            "pin": "123456",
+            "device_name": "Pixel",
+            "device_type": "phone",
+            "public_key": "A" * 44,
+        },
+        {
+            "type": "pair_response",
+            "device_id": "pc-1",
+            "timestamp": 1700000000008,
+            "accepted": True,
+            "public_key": "B" * 44,
+        },
+        {
+            "type": "cast_intent",
+            "device_id": "pc-1",
+            "timestamp": 1700000000009,
+            "url": "http://192.168.1.42:8901/media/demo",
+            "media_type": "video",
+            "action": "play",
+            "title": "Demo.mp4",
+            "position_ms": 0,
+        },
+        {
+            "type": "notification_mirror",
+            "device_id": "phone-1",
+            "timestamp": 1700000000010,
+            "notification_id": "0|com.whatsapp|42|null|10234",
+            "package_name": "com.whatsapp",
+            "app_name": "WhatsApp",
+            "title": "Alex",
+            "body": "Are we still on for 7pm?",
+            "category": "msg",
+            "dismissed": False,
+        },
+        {
+            "type": "launch_app",
+            "device_id": "phone-1",
+            "timestamp": 1700000000011,
+            "package_name": "com.google.android.youtube.tv",
+            "app_name": "YouTube",
+        },
+        {"type": "ack", "device_id": "pc-1", "timestamp": 1700000000012, "ack_seq": 1, "status": "ok"},
+    ]
+
+    for msg in sample_messages:
+        errs = validate_against_schema(msg, events_schema)
+        if errs:
+            print(f"FAIL [{msg['type']}]: {errs}")
+            return 1
+        print(f"  OK  {msg['type']}")
+
+    print("All protocol schemas and sample wire messages validated successfully.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

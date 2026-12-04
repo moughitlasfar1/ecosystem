@@ -1,0 +1,61 @@
+{
+  "workspace": "ecosystem-workspace",
+  "service_type": "_ecosystem._tcp.local.",
+  "default_ws_port": 8900,
+  "default_media_port": 8901,
+  "agents": [
+    {
+      "id": "protocol-network",
+      "name": "Protocol & Network Agent",
+      "owns": [
+        "proto/",
+        "pc-client/src-tauri/src/protocol.rs",
+        "pc-client/src-tauri/src/discovery.rs",
+        "mobile-tv-client/lib/core/protocol.dart",
+        "mobile-tv-client/lib/core/discovery_service.dart",
+        "mobile-tv-client/lib/core/ws_client.dart"
+      ],
+      "responsibilities": [
+        "Maintain JSON Schema Draft 2020-12 contracts across all targets",
+        "Maintain mDNS/DNS-SD discovery drivers in Rust (mdns-sd) and Dart (nsd)",
+        "Ensure low-latency WebSocket framing and backward-compatible message envelopes"
+      ]
+    },
+    {
+      "id": "systems-desktop",
+      "name": "Systems & Desktop Agent (Rust/Tauri)",
+      "owns": [
+        "pc-client/"
+      ],
+      "responsibilities": [
+        "OS input emulation for Windows (Win32) and Linux (X11/Wayland) via enigo",
+        "Global clipboard synchronization via arboard with echo suppression",
+        "System tray lifecycle, Ed25519 pairing store, and local axum media streaming server"
+      ]
+    },
+    {
+      "id": "android-tv",
+      "name": "Android & TV Agent (Flutter/Kotlin)",
+      "owns": [
+        "mobile-tv-client/"
+      ],
+      "responsibilities": [
+        "Android ForegroundService clipboard listener and notification bridge",
+        "Phone multi-touch gesture pad and virtual TV remote",
+        "Android TV Leanback 10-foot UI with FocusNode/KeyEvent D-Pad navigation and LAN media player"
+      ]
+    },
+    {
+      "id": "qa-integration",
+      "name": "QA & Integration Agent",
+      "owns": [
+        "tools/test-harness/"
+      ],
+      "responsibilities": [
+        "Validate all /proto schemas and wire payloads",
+        "Run mock WebSocket server and end-to-end handshake/feature integration tests",
+        "Benchmark input event latency and throughput"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ecosystem.local/proto/clipboard.json",
+  "title": "ClipboardSync",
+  "description": "Bidirectional clipboard synchronization message.",
+  "type": "object",
+  "required": ["type", "device_id", "timestamp", "payload"],
+  "properties": {
+    "type": { "const": "clipboard_sync" },
+    "device_id": { "type": "string", "minLength": 1 },
+    "timestamp": { "type": "integer", "minimum": 0 },
+    "mime_type": { "type": "string", "default": "text/plain" },
+    "payload": { "type": "string" }
+  },
+  "additionalProperties": false
+}
