@@ -7,12 +7,16 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.InputStreamReader;
 import java.io.PrintWriter;
 import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 
 /**
  * Persistent zero-latency Android input injector (~2ms per event vs ~2000ms for `input keyevent`).
@@ -20,14 +24,17 @@ import java.net.Socket;
  * Modes:
  *   1. Stdin mode (used by PC ADB bridge):
  *      CLASSPATH=/data/local/tmp/fast_input.dex app_process / FastInputDaemon
- *   2. Localhost TCP daemon mode (used by TV peer server so Phone -> TV works even when PC is OFF!):
- *      CLASSPATH=/data/local/tmp/fast_input.dex app_process / FastInputDaemon --tcp 8905
+ *   2. Authenticated localhost TCP daemon mode (used by TV peer server so Phone -> TV works with PC OFF):
+ *      CLASSPATH=/data/local/tmp/fast_input.dex app_process / FastInputDaemon --tcp 8905 --token-file /path/to/token
+ *      (or --token <secret>)
  *
- * Line protocol:
- *   key <keycode>
- *   tap <x> <y>
- *   swipe <x1> <y1> <x2> <y2> <duration_ms>
- *   text <raw_text>
+ * Authenticated TCP line protocol:
+ *   First line MUST be: auth <shared_secret>
+ *   Subsequent lines:
+ *     key <keycode>
+ *     tap <x> <y>
+ *     swipe <x1> <y1> <x2> <y2> <duration_ms>
+ *     text <raw_text>
  */
 public class FastInputDaemon {
     private static Object inputManagerInstance;
@@ -142,7 +149,28 @@ public class FastInputDaemon {
         }
     }
 
-    private static void runTcpServer(int port) throws Exception {
+    private static boolean constantTimeEquals(String a, String b) {
+        if (a == null || b == null) return false;
+        return MessageDigest.isEqual(
+                a.getBytes(StandardCharsets.UTF_8),
+                b.getBytes(StandardCharsets.UTF_8)
+        );
+    }
+
+    private static String readTokenFile(String path) throws Exception {
+        File file = new File(path);
+        try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
+            String line = br.readLine();
+            return line == null ? "" : line.trim();
+        }
+    }
+
+    private static void runTcpServer(int port, final String requiredToken) throws Exception {
+        if (requiredToken == null || requiredToken.length() < 16) {
+            throw new IllegalArgumentException(
+                    "Refusing to start TCP daemon without a strong --token or --token-file (>= 16 chars)");
+        }
         ServerSocket server = new ServerSocket(port, 16, InetAddress.getByName("127.0.0.1"));
         System.out.println("READY_TCP:" + port);
         System.out.flush();
@@ -152,9 +180,21 @@ public class FastInputDaemon {
             client.setTcpNoDelay(true);
             new Thread(() -> {
                 try (Socket s = client;
-                     BufferedReader br = new BufferedReader(new InputStreamReader(s.getInputStream()));
+                     BufferedReader br = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
                      PrintWriter pw = new PrintWriter(s.getOutputStream(), true)) {
-                    pw.println("READY");
+                    pw.println("READY_AUTH_REQUIRED");
+                    String firstLine = br.readLine();
+                    if (firstLine == null || !firstLine.startsWith("auth ")) {
+                        pw.println("ERR UNAUTHENTICATED");
+                        return;
+                    }
+                    String candidate = firstLine.substring(5).trim();
+                    if (!constantTimeEquals(candidate, requiredToken)) {
+                        pw.println("ERR UNAUTHENTICATED");
+                        return;
+                    }
+                    pw.println("OK");
+
                     String line;
                     while ((line = br.readLine()) != null) {
                         handleLine(line);
@@ -168,13 +208,22 @@ public class FastInputDaemon {
     public static void main(String[] args) throws Exception {
         initInjector();
         if (args.length >= 2 && "--tcp".equals(args[0])) {
-            runTcpServer(Integer.parseInt(args[1]));
+            int port = Integer.parseInt(args[1]);
+            String token = null;
+            for (int i = 2; i < args.length - 1; i++) {
+                if ("--token".equals(args[i])) {
+                    token = args[i + 1].trim();
+                } else if ("--token-file".equals(args[i])) {
+                    token = readTokenFile(args[i + 1]);
+                }
+            }
+            runTcpServer(port, token);
             return;
         }
 
         System.out.println("READY");
         System.out.flush();
-        BufferedReader reader = new BufferedReader(new InputStreamReader(System.in));
+        BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
         String line;
         while ((line = reader.readLine()) != null) {
             handleLine(line);

@@ -37,6 +37,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
 
   String _deviceId = 'phone-init';
   String _publicKey = '';
+  String _privateSeed = '';
   int _tabIndex = 0; // 0 = Trackpad, 1 = TV Remote, 2 = Files
   List<DiscoveredPeer> _peers = [];
   Set<String> _trustedIds = {};
@@ -46,6 +47,12 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   DiscoveredPeer? _tvPeer;
   bool _pcConnected = false;
   bool _tvConnected = false;
+  bool _pcAuthenticated = false;
+  bool _tvAuthenticated = false;
+  String? _pcSessionToken;
+  String? _tvSessionToken;
+  String? _pendingPcPin;
+  String? _pendingTvPin;
   bool _notifAccessEnabled = false;
 
   StreamSubscription? _peersSub;
@@ -76,7 +83,6 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   }
 
   bool _isPeerRecognized(DiscoveredPeer peer) {
-    if (peer.deviceType == 'tv') return true; // TV peer server auto-links on LAN
     if (_trustedIds.contains(peer.deviceId)) return true;
     if (peer.fingerprint.isNotEmpty &&
         peer.fingerprint != 'manual' &&
@@ -101,31 +107,51 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   Future<void> _bootstrap() async {
     _deviceId = await _pairing.getOrCreateDeviceId('phone');
     _publicKey = await _pairing.getOrCreatePublicKeyBase64();
+    _privateSeed = await _pairing.getOrCreatePrivateSeedBase64();
     await _reloadTrustCache();
-    await widget.platformBridge.startClipboardService();
+    await widget.platformBridge.startClipboardService(
+      deviceId: _deviceId,
+      privateSeedB64: _privateSeed,
+    );
     _notifAccessEnabled = await widget.platformBridge.isNotificationAccessEnabled();
 
     _peersSub = _discovery.peersStream.listen(_onPeersDiscovered);
 
     _pcConnSub = _pcWs.connectionState.listen((ok) {
-      if (mounted) setState(() => _pcConnected = ok);
+      if (mounted) {
+        setState(() {
+          _pcConnected = ok;
+          if (!ok) {
+            _pcAuthenticated = false;
+            _pcSessionToken = null;
+          }
+        });
+      }
     });
     _tvConnSub = _tvWs.connectionState.listen((ok) {
-      if (mounted) setState(() => _tvConnected = ok);
+      if (mounted) {
+        setState(() {
+          _tvConnected = ok;
+          if (!ok) {
+            _tvAuthenticated = false;
+            _tvSessionToken = null;
+          }
+        });
+      }
     });
 
     _pcInSub = _pcWs.incoming.listen((m) => _handleIncoming(m, isTv: false));
     _tvInSub = _tvWs.incoming.listen((m) => _handleIncoming(m, isTv: true));
 
-    // Independently auto-reconnect to BOTH saved PC and saved TV (whichever is powered on!)
+    // Independently auto-reconnect to BOTH saved PC and saved TV (authenticated via Ed25519 challenge)
     final savedPc = await widget.platformBridge.getSavedPeer(role: 'pc');
     if (savedPc != null && mounted) {
-      await _connectPeer(savedPc, autoSendIdentity: true);
+      await _connectPeer(savedPc);
     }
 
     final savedTv = await widget.platformBridge.getSavedPeer(role: 'tv');
     if (savedTv != null && mounted) {
-      await _connectPeer(savedTv, autoSendIdentity: true);
+      await _connectPeer(savedTv);
     }
 
     if (mounted) setState(() {});
@@ -137,29 +163,36 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     setState(() => _peers = list);
 
     for (final peer in list) {
+      final recognized = _isPeerRecognized(peer);
+      if (!recognized) continue;
       if (peer.deviceType == 'tv') {
         final ipChanged = _tvPeer == null ||
             _tvPeer!.host != peer.host ||
             _tvPeer!.port != peer.port;
         if (!_tvConnected || ipChanged) {
-          await _connectPeer(peer, autoSendIdentity: true);
+          await _connectPeer(peer);
         }
       } else {
-        final recognized = _isPeerRecognized(peer);
-        final matchesName = _pcPeer != null && _pcPeer!.name == peer.name;
-        if (recognized || matchesName) {
-          final ipChanged = _pcPeer == null ||
-              _pcPeer!.host != peer.host ||
-              _pcPeer!.port != peer.port;
-          if (!_pcConnected || ipChanged) {
-            await _connectPeer(peer, autoSendIdentity: true);
-          }
+        final ipChanged = _pcPeer == null ||
+            _pcPeer!.host != peer.host ||
+            _pcPeer!.port != peer.port;
+        if (!_pcConnected || ipChanged) {
+          await _connectPeer(peer);
         }
       }
     }
   }
 
+  void _showAuthBanner(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message), behavior: SnackBarBehavior.floating),
+    );
+  }
+
   Future<void> _handleIncoming(EcosystemMessage msg, {required bool isTv}) async {
+    final ws = isTv ? _tvWs : _pcWs;
+
     if (msg.type == 'discovery_beacon') {
       final stableId = msg.deviceId;
       final devType = (msg.fields['device_type'] as String?) ?? (isTv ? 'tv' : 'pc');
@@ -190,22 +223,80 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
         });
       }
 
-      if (fp.isNotEmpty) {
-        await _pairing.saveTrustedPeer(stableId, fp, fingerprint: fp);
-        await _reloadTrustCache();
-      }
       await widget.platformBridge.configureBackgroundLink(
         peer: upgraded,
         deviceId: _deviceId,
+        privateSeedB64: _privateSeed,
         role: devType == 'tv' ? 'tv' : 'pc',
       );
+    } else if (msg.type == 'auth_challenge') {
+      final nonce = msg.fields['nonce'] as String?;
+      if (nonce == null || nonce.isEmpty) return;
+
+      final signature = await _pairing.signNonceBase64(nonce);
+      final pendingPin = isTv ? _pendingTvPin : _pendingPcPin;
+
+      if (pendingPin != null && pendingPin.length == 6) {
+        if (isTv) {
+          _pendingTvPin = null;
+        } else {
+          _pendingPcPin = null;
+        }
+        ws.send(
+          EcosystemMessage.pairRequest(
+            deviceId: _deviceId,
+            pin: pendingPin,
+            deviceName: 'Pixel Phone',
+            deviceType: 'phone',
+            publicKey: _publicKey,
+            signature: signature,
+          ),
+        );
+      } else {
+        ws.send(
+          EcosystemMessage.authResponse(
+            deviceId: _deviceId,
+            signature: signature,
+          ),
+        );
+      }
+    } else if (msg.type == 'auth_result') {
+      final ok = msg.fields['authenticated'] == true;
+      final token = msg.fields['session_token'] as String?;
+      if (mounted) {
+        setState(() {
+          if (isTv) {
+            _tvAuthenticated = ok;
+            _tvSessionToken = ok ? token : null;
+          } else {
+            _pcAuthenticated = ok;
+            _pcSessionToken = ok ? token : null;
+          }
+        });
+      }
     } else if (msg.type == 'pair_response') {
       final accepted = msg.fields['accepted'] == true;
       final peerKey = msg.fields['public_key'] as String?;
+      final token = msg.fields['session_token'] as String?;
+      final reason = msg.fields['reason'] as String?;
       final stablePeerId = msg.deviceId;
       if (accepted && peerKey != null && stablePeerId.isNotEmpty) {
         await _pairing.saveTrustedPeer(stablePeerId, peerKey);
         await _reloadTrustCache();
+        if (mounted) {
+          setState(() {
+            if (isTv) {
+              _tvAuthenticated = true;
+              _tvSessionToken = token;
+            } else {
+              _pcAuthenticated = true;
+              _pcSessionToken = token;
+            }
+          });
+        }
+        _showAuthBanner('Paired & authenticated securely');
+      } else if (!accepted && reason != null && reason.isNotEmpty) {
+        _showAuthBanner('Pairing failed: $reason');
       }
     }
   }
@@ -218,12 +309,24 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     final isTv = peer.deviceType == 'tv';
     final ws = isTv ? _tvWs : _pcWs;
 
+    if (pin != null && pin.length == 6) {
+      if (isTv) {
+        _pendingTvPin = pin;
+      } else {
+        _pendingPcPin = pin;
+      }
+    }
+
     if (mounted) {
       setState(() {
         if (isTv) {
           _tvPeer = peer;
+          _tvAuthenticated = false;
+          _tvSessionToken = null;
         } else {
           _pcPeer = peer;
+          _pcAuthenticated = false;
+          _pcSessionToken = null;
         }
       });
     }
@@ -232,30 +335,9 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     await widget.platformBridge.configureBackgroundLink(
       peer: peer,
       deviceId: _deviceId,
+      privateSeedB64: _privateSeed,
       role: isTv ? 'tv' : 'pc',
     );
-
-    if (pin != null && pin.length == 6) {
-      ws.send(
-        EcosystemMessage.pairRequest(
-          deviceId: _deviceId,
-          pin: pin,
-          deviceName: 'Pixel Phone',
-          deviceType: 'phone',
-          publicKey: _publicKey,
-        ),
-      );
-    } else if (autoSendIdentity) {
-      ws.send(
-        EcosystemMessage.pairRequest(
-          deviceId: _deviceId,
-          pin: '000000',
-          deviceName: 'Pixel Phone',
-          deviceType: 'phone',
-          publicKey: _publicKey,
-        ),
-      );
-    }
   }
 
   Future<void> _connectAndPair(DiscoveredPeer peer) async {
@@ -263,8 +345,8 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
       peer.deviceId,
       fingerprint: peer.fingerprint,
     );
-    if (alreadyTrusted || peer.deviceType == 'tv') {
-      await _connectPeer(peer, autoSendIdentity: true);
+    if (alreadyTrusted) {
+      await _connectPeer(peer);
       return;
     }
 
@@ -278,8 +360,10 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           controller: pinController,
           keyboardType: TextInputType.number,
           maxLength: 6,
-          decoration: const InputDecoration(
-            labelText: '6-digit PIN shown on PC',
+          decoration: InputDecoration(
+            labelText: peer.deviceType == 'tv'
+                ? '6-digit PIN shown on TV'
+                : '6-digit PIN shown on PC',
           ),
         ),
         actions: [
@@ -577,9 +661,10 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   }
 
   String _pillLabel() {
-    if (_pcConnected && _tvConnected) return 'PC • TV';
-    if (_tvConnected) return 'TV Direct';
-    if (_pcConnected) return 'PC Linked';
+    if (_pcAuthenticated && _tvAuthenticated) return 'PC • TV';
+    if (_tvAuthenticated) return 'TV Direct';
+    if (_pcAuthenticated) return 'PC Linked';
+    if (_pcConnected || _tvConnected) return 'Pair Needed';
     return 'Connect';
   }
 
@@ -600,18 +685,20 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final anyConnected = _pcConnected || _tvConnected;
+    final anyConnected = _pcAuthenticated || _tvAuthenticated;
 
-    // Smart P2P routing: TV Remote prefers direct TV socket (works with PC OFF!), falls back to PC relay
-    final tvRemoteSocket = _tvConnected ? _tvWs : _pcWs;
+    // Smart P2P routing: TV Remote prefers authenticated direct TV socket, falls back to PC relay
+    final tvRemoteSocket = _tvAuthenticated ? _tvWs : _pcWs;
 
     final pages = [
       TouchpadScreen(deviceId: _deviceId, wsClient: _pcWs),
       RemoteScreen(deviceId: _deviceId, wsClient: tvRemoteSocket),
       FilesScreen(
         platformBridge: widget.platformBridge,
-        pcPeer: _pcConnected ? _pcPeer : null,
-        tvPeer: _tvConnected ? _tvPeer : null,
+        pcPeer: _pcAuthenticated ? _pcPeer : null,
+        tvPeer: _tvAuthenticated ? _tvPeer : null,
+        pcSessionToken: _pcSessionToken,
+        tvSessionToken: _tvSessionToken,
       ),
     ];
 

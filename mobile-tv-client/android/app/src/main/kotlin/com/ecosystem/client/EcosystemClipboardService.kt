@@ -22,16 +22,19 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
- * Decentralized 24/7 Ecosystem Background Service (`stopWithTask=false`, `START_STICKY`).
+ * Authenticated Decentralized Ecosystem Background Service (`stopWithTask=false`, `START_STICKY`).
  *
- * - On **Android TV**: runs `LocalPeerServer` (`:8900` WS + `:8901` HTTP File Server + mDNS `_ecosystem._tcp`)
- *   so your Phone can discover, control, notify, cast, and send files directly to your TV even when the PC is OFF!
- * - On **Phone & TV**: maintains independent persistent WebSocket links to every saved peer (`pc` and `tv`),
- *   broadcasting clipboard and notifications directly to whichever devices are currently powered on.
+ * - On **Android TV**: runs hardened `LocalPeerServer` (`:8900` Ed25519-authenticated WS +
+ *   `:8901` Bearer-authenticated HTTP File Server + mDNS `_ecosystem._tcp`).
+ * - On **Phone & TV**: authenticates every background WebSocket link via Ed25519 `auth_challenge` ->
+ *   `auth_response` using the shared identity seed before syncing clipboard or notifications.
+ * - On **Android 15+ (API 35+)**: handles `onTimeout()` gracefully when the 6-hour `dataSync`
+ *   foreground-service limit is reached, posting a 1-tap resume notification instead of crashing.
  */
 class EcosystemClipboardService : Service() {
     companion object {
@@ -55,6 +58,32 @@ class EcosystemClipboardService : Service() {
                 .getString(KEY_DEVICE_ID, "android-peer") ?: "android-peer"
         }
 
+        fun getLocalServerInfo(context: Context): Map<String, Any> {
+            val sec = instance?.securityStore ?: DeviceSecurityStore(context)
+            return mapOf(
+                "pin" to sec.currentPin(),
+                "fingerprint" to sec.fingerprint(),
+                "publicKey" to sec.publicKeyBase64(),
+                "fastInputTokenPath" to File(context.filesDir, "fast_input.token").absolutePath
+            )
+        }
+
+        fun rotateLocalPin(context: Context): String {
+            val sec = instance?.securityStore ?: DeviceSecurityStore(context)
+            return sec.rotatePin()
+        }
+
+        fun syncIdentity(context: Context, deviceId: String, privateSeedB64: String?) {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_DEVICE_ID, deviceId)
+                .apply()
+            if (!privateSeedB64.isNullOrBlank()) {
+                val sec = instance?.securityStore ?: DeviceSecurityStore(context)
+                sec.setSeedBase64(privateSeedB64)
+            }
+        }
+
         fun savePeerConfig(
             context: Context,
             role: String,
@@ -62,8 +91,10 @@ class EcosystemClipboardService : Service() {
             host: String,
             port: Int,
             deviceId: String,
-            peerName: String
+            peerName: String,
+            privateSeedB64: String? = null
         ) {
+            syncIdentity(context, deviceId, privateSeedB64)
             val keyRole = if (role == "tv") "tv" else "pc"
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
@@ -105,6 +136,7 @@ class EcosystemClipboardService : Service() {
     private data class PeerSocketState(
         @Volatile var socket: WebSocket? = null,
         @Volatile var connected: Boolean = false,
+        @Volatile var authenticated: Boolean = false,
         @Volatile var currentUrl: String? = null,
         @Volatile var peerName: String = "",
         var retryDelayMs: Long = 2000L,
@@ -112,6 +144,7 @@ class EcosystemClipboardService : Service() {
     )
 
     private lateinit var clipboardManager: ClipboardManager
+    private lateinit var securityStore: DeviceSecurityStore
     private val mainHandler = Handler(Looper.getMainLooper())
     private val httpClient = OkHttpClient.Builder()
         .pingInterval(15, TimeUnit.SECONDS)
@@ -147,6 +180,7 @@ class EcosystemClipboardService : Service() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        securityStore = DeviceSecurityStore(this)
         ensureNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification("Mesh ready"))
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -154,8 +188,8 @@ class EcosystemClipboardService : Service() {
 
         if (isRunningOnTv()) {
             val tvId = currentDeviceId(this)
-            localServer = LocalPeerServer(this, tvId, "tv").also { it.start() }
-            updateNotification("TV Peer Server active (:8900 / :8901)")
+            localServer = LocalPeerServer(this, tvId, securityStore, "tv").also { it.start() }
+            updateNotification("TV Peer Server active (PIN: ${securityStore.currentPin()})")
         }
 
         connectRole("pc")
@@ -172,10 +206,26 @@ class EcosystemClipboardService : Service() {
         return START_STICKY
     }
 
+    /**
+     * Android 15+ (API 35+) enforces a 6-hour daily foreground-service budget for `dataSync`.
+     * Gracefully exit foreground mode and prompt the user to tap to resume instead of crashing.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_DETACH)
+        }
+        updateNotification("Background link paused by Android — Tap to resume")
+        stopSelf(startId)
+    }
+
     override fun onTaskRemoved(rootIntent: Intent?) {
         val restart = Intent(applicationContext, EcosystemClipboardService::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            applicationContext.startForegroundService(restart)
+            try {
+                applicationContext.startForegroundService(restart)
+            } catch (_: Exception) {
+                // On Android 12+/15+, background FGS starts can be restricted after timeout
+            }
         } else {
             applicationContext.startService(restart)
         }
@@ -203,6 +253,7 @@ class EcosystemClipboardService : Service() {
         state.socket?.cancel()
         state.socket = null
         state.connected = false
+        state.authenticated = false
         state.retryDelayMs = 2000L
         connectRole(role)
     }
@@ -221,28 +272,32 @@ class EcosystemClipboardService : Service() {
 
         state.currentUrl = wsUrl
         state.peerName = peerName
+        state.authenticated = false
         state.socket?.cancel()
 
         val request = Request.Builder().url(wsUrl).build()
         state.socket = httpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
                 state.connected = true
+                state.authenticated = false
                 state.retryDelayMs = 2000L
                 refreshStatusNotification()
             }
 
             override fun onMessage(ws: WebSocket, text: String) {
-                handleInboundMessage(text)
+                handleInboundMessage(ws, state, text)
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
                 state.connected = false
+                state.authenticated = false
                 refreshStatusNotification()
                 scheduleReconnect(role, state)
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
                 state.connected = false
+                state.authenticated = false
                 refreshStatusNotification()
                 scheduleReconnect(role, state)
             }
@@ -258,11 +313,11 @@ class EcosystemClipboardService : Service() {
     }
 
     private fun refreshStatusNotification() {
-        val activeNames = peers.values.filter { it.connected }.map { it.peerName }
+        val activeNames = peers.values.filter { it.authenticated }.map { it.peerName }
         val text = when {
-            activeNames.isNotEmpty() -> "Linked: ${activeNames.joinToString(" • ")}"
-            isRunningOnTv() -> "TV Peer Server active (waiting for Phone or PC)"
-            else -> "Searching for online devices..."
+            activeNames.isNotEmpty() -> "Authenticated: ${activeNames.joinToString(" • ")}"
+            isRunningOnTv() -> "TV Peer Server active (PIN: ${securityStore.currentPin()})"
+            else -> "Searching for paired devices..."
         }
         updateNotification(text)
     }
@@ -270,7 +325,7 @@ class EcosystemClipboardService : Service() {
     private fun broadcastToAllPeers(json: String): Boolean {
         var sentAny = false
         for (state in peers.values) {
-            if (state.connected) {
+            if (state.connected && state.authenticated) {
                 if (state.socket?.send(json) == true) {
                     sentAny = true
                 }
@@ -279,11 +334,30 @@ class EcosystemClipboardService : Service() {
         return sentAny
     }
 
-    private fun handleInboundMessage(raw: String) {
+    private fun handleInboundMessage(ws: WebSocket, state: PeerSocketState, raw: String) {
         try {
             val obj = JSONObject(raw)
             when (obj.optString("type")) {
+                "auth_challenge" -> {
+                    val nonceB64 = obj.optString("nonce", "")
+                    val nonce = DeviceSecurityStore.decodeBase64(nonceB64) ?: return
+                    val sig = securityStore.signNonce(nonce)
+                    val reply = JSONObject()
+                        .put("type", "auth_response")
+                        .put("device_id", currentDeviceId(this))
+                        .put("timestamp", System.currentTimeMillis())
+                        .put("signature", sig)
+                        .toString()
+                    ws.send(reply)
+                }
+
+                "auth_result" -> {
+                    state.authenticated = obj.optBoolean("authenticated", false)
+                    refreshStatusNotification()
+                }
+
                 "clipboard_sync" -> {
+                    if (!state.authenticated) return
                     val payload = obj.optString("payload", "")
                     if (payload.isNotEmpty() && payload != lastRemoteText) {
                         lastRemoteText = payload
@@ -294,9 +368,13 @@ class EcosystemClipboardService : Service() {
                         }
                     }
                 }
+
                 "launch_app" -> {
+                    if (!state.authenticated) return
                     val pkg = obj.optString("package_name", "")
-                    if (pkg.isNotEmpty()) {
+                    if (pkg.isNotEmpty() && pkg.contains('.') &&
+                        pkg.all { it.isLetterOrDigit() || it == '.' || it == '_' }
+                    ) {
                         mainHandler.post {
                             val launch = packageManager.getLeanbackLaunchIntentForPackage(pkg)
                                 ?: packageManager.getLaunchIntentForPackage(pkg)

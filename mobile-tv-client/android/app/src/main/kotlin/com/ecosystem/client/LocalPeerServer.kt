@@ -34,13 +34,21 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 
 /**
- * Decentralized LAN Peer Server running inside `EcosystemClipboardService` on Android TV.
- * Enables direct Phone <-> TV remote control, app launching, notification banners, LAN cast,
- * mDNS discovery (`_ecosystem._tcp`), and direct file upload (`:8901`) even when the PC is OFF.
+ * Hardened Decentralized LAN Peer Server running inside `EcosystemClipboardService` on Android TV.
+ *
+ * Security controls:
+ * - Real RFC 8032 Ed25519 identity keypair + SHA-256 fingerprint (`DeviceSecurityStore`)
+ * - Rejects browser `Origin` headers (HTTP 403) on both `:8900` WebSocket and `:8901` HTTP
+ * - Sends per-connection 32-byte random challenge nonce; gates ALL input/app/clipboard/cast events
+ *   behind verified Ed25519 `auth_response` or PIN + proof-of-possession `pair_request`
+ * - Enforces constant-time 6-digit PIN with 5-attempt lockout, automatic PIN rotation & 30s cooldown
+ * - Gates `:8901` `/upload` & `/files` with per-session Bearer tokens, 512 MiB cap, and atomic no-overwrite
+ * - Authenticates to loopback `FastInputDaemon` with shared per-device token (`auth <token>`)
  */
 class LocalPeerServer(
     private val context: Context,
     private val deviceId: String,
+    private val security: DeviceSecurityStore,
     private val deviceType: String = "tv"
 ) {
     companion object {
@@ -48,6 +56,7 @@ class LocalPeerServer(
         const val HTTP_PORT = 8901
         private const val WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
         private const val FAST_INPUT_TCP_PORT = 8905
+        private const val MAX_UPLOAD_BYTES = 512L * 1024L * 1024L
 
         private val KEY_MAP = mapOf(
             "DpadUp" to 19,
@@ -94,6 +103,11 @@ class LocalPeerServer(
         )
     }
 
+    private class ConnectionSession(val nonce: ByteArray) {
+        var authenticatedDeviceId: String? = null
+        var sessionToken: String? = null
+    }
+
     private val executor = Executors.newCachedThreadPool()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val clients = CopyOnWriteArrayList<Socket>()
@@ -106,7 +120,6 @@ class LocalPeerServer(
     private var nsdManager: NsdManager? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
 
-    // Persistent loopback connection to FastInputDaemon (--tcp 8905) for ~1ms system-wide keys
     private val fastLock = Any()
     private var fastSocket: Socket? = null
     private var fastWriter: PrintWriter? = null
@@ -114,6 +127,7 @@ class LocalPeerServer(
     fun start() {
         if (running) return
         running = true
+        persistFastInputTokenFile()
         executor.execute { runWsServer() }
         executor.execute { runHttpFileServer() }
         registerMdns()
@@ -135,6 +149,19 @@ class LocalPeerServer(
         clients.clear()
     }
 
+    private fun persistFastInputTokenFile() {
+        try {
+            val token = security.getOrCreateFastInputToken()
+            val file = File(context.filesDir, "fast_input.token")
+            file.writeText("$token\n", Charsets.UTF_8)
+            file.setReadable(false, false)
+            file.setReadable(true, true)
+            file.setWritable(false, false)
+            file.setWritable(true, true)
+        } catch (_: Exception) {
+        }
+    }
+
     private fun registerMdns() {
         try {
             val mgr = context.getSystemService(Context.NSD_SERVICE) as NsdManager
@@ -145,8 +172,8 @@ class LocalPeerServer(
                 port = WS_PORT
                 setAttribute("device_id", deviceId)
                 setAttribute("device_type", deviceType)
-                setAttribute("fingerprint", deviceId.take(12))
-                setAttribute("protocol", "1")
+                setAttribute("fingerprint", security.fingerprint())
+                setAttribute("protocol", "2")
             }
             val listener = object : NsdManager.RegistrationListener {
                 override fun onServiceRegistered(info: NsdServiceInfo?) {}
@@ -182,6 +209,7 @@ class LocalPeerServer(
     }
 
     private fun handleWsClient(socket: Socket) {
+        val session = ConnectionSession(DeviceSecurityStore.generateNonce())
         try {
             val input = BufferedInputStream(socket.getInputStream())
             val output = BufferedOutputStream(socket.getOutputStream())
@@ -189,7 +217,16 @@ class LocalPeerServer(
                 socket.close()
                 return
             }
+
+            // Reject browser-originated WebSocket upgrades (native clients do not send Origin)
+            if (headers.containsKey("origin")) {
+                sendHttpResponse(output, 403, "text/plain", "Browser Origin not permitted")
+                socket.close()
+                return
+            }
+
             val wsKey = headers["sec-websocket-key"] ?: run {
+                sendHttpResponse(output, 400, "text/plain", "Missing Sec-WebSocket-Key")
                 socket.close()
                 return
             }
@@ -204,7 +241,7 @@ class LocalPeerServer(
 
             clients.add(socket)
 
-            // Immediately announce our identity so connecting Phone/PC recognizes us directly
+            // 1) Announce device metadata with real SHA-256 fingerprint
             val beacon = JSONObject()
                 .put("type", "discovery_beacon")
                 .put("device_id", deviceId)
@@ -213,16 +250,25 @@ class LocalPeerServer(
                 .put("device_type", deviceType)
                 .put("ip", getLocalIpv4())
                 .put("port", WS_PORT)
-                .put("fingerprint", deviceId.take(12))
+                .put("fingerprint", security.fingerprint())
                 .toString()
             writeWsText(output, beacon)
+
+            // 2) Send fresh 32-byte random Ed25519 challenge nonce
+            val challenge = JSONObject()
+                .put("type", "auth_challenge")
+                .put("device_id", deviceId)
+                .put("timestamp", System.currentTimeMillis())
+                .put("nonce", DeviceSecurityStore.encodeBase64(session.nonce))
+                .toString()
+            writeWsText(output, challenge)
 
             while (running && !socket.isClosed) {
                 val frame = readWsFrame(input) ?: break
                 when (frame.first) {
                     0x1 -> {
                         val text = String(frame.second, Charsets.UTF_8)
-                        val reply = handleIncomingMessage(text)
+                        val reply = handleIncomingMessage(text, session)
                         if (reply != null) {
                             writeWsText(output, reply)
                         }
@@ -233,29 +279,104 @@ class LocalPeerServer(
             }
         } catch (_: Exception) {
         } finally {
+            security.revokeSessionToken(session.sessionToken)
             clients.remove(socket)
             try { socket.close() } catch (_: Exception) {}
         }
     }
 
-    private fun handleIncomingMessage(raw: String): String? {
+    private fun handleIncomingMessage(raw: String, session: ConnectionSession): String? {
         val obj = try {
             JSONObject(raw)
         } catch (_: Exception) {
             return null
         }
 
-        when (obj.optString("type")) {
-            "pair_request" -> {
-                return JSONObject()
-                    .put("type", "pair_response")
-                    .put("device_id", deviceId)
-                    .put("timestamp", System.currentTimeMillis())
-                    .put("accepted", true)
-                    .put("public_key", deviceId.padEnd(44, '='))
-                    .toString()
+        val type = obj.optString("type")
+        val sourceDeviceId = obj.optString("device_id", "")
+
+        when (type) {
+            "auth_response" -> {
+                val sig = obj.optString("signature", "")
+                val ok = sourceDeviceId.isNotBlank() &&
+                    security.verifyTrustedPeer(sourceDeviceId, session.nonce, sig)
+                return if (ok) {
+                    security.revokeSessionToken(session.sessionToken)
+                    val token = security.issueSessionToken(sourceDeviceId)
+                    session.authenticatedDeviceId = sourceDeviceId
+                    session.sessionToken = token
+                    JSONObject()
+                        .put("type", "auth_result")
+                        .put("device_id", deviceId)
+                        .put("timestamp", System.currentTimeMillis())
+                        .put("authenticated", true)
+                        .put("session_token", token)
+                        .toString()
+                } else {
+                    JSONObject()
+                        .put("type", "auth_result")
+                        .put("device_id", deviceId)
+                        .put("timestamp", System.currentTimeMillis())
+                        .put("authenticated", false)
+                        .put("reason", "Ed25519 authentication failed or peer not paired")
+                        .toString()
+                }
             }
 
+            "pair_request" -> {
+                val pin = obj.optString("pin", "")
+                val pubKey = obj.optString("public_key", "")
+                val sig = obj.optString("signature", "")
+                val err = if (sourceDeviceId.isBlank()) {
+                    "Missing device_id"
+                } else {
+                    security.verifyAndPair(pin, sourceDeviceId, pubKey, sig, session.nonce)
+                }
+
+                return if (err == null) {
+                    security.revokeSessionToken(session.sessionToken)
+                    val token = security.issueSessionToken(sourceDeviceId)
+                    session.authenticatedDeviceId = sourceDeviceId
+                    session.sessionToken = token
+                    JSONObject()
+                        .put("type", "pair_response")
+                        .put("device_id", deviceId)
+                        .put("timestamp", System.currentTimeMillis())
+                        .put("accepted", true)
+                        .put("public_key", security.publicKeyBase64())
+                        .put("session_token", token)
+                        .toString()
+                } else {
+                    JSONObject()
+                        .put("type", "pair_response")
+                        .put("device_id", deviceId)
+                        .put("timestamp", System.currentTimeMillis())
+                        .put("accepted", false)
+                        .put("reason", err)
+                        .toString()
+                }
+            }
+
+            "discovery_beacon", "auth_challenge", "auth_result", "pair_response", "ack" -> return null
+        }
+
+        // Strict authentication gate: block all operational commands until Ed25519 auth succeeds
+        val authedId = session.authenticatedDeviceId
+        if (authedId == null || authedId != sourceDeviceId || !security.isTrusted(authedId)) {
+            if (obj.has("seq")) {
+                return JSONObject()
+                    .put("type", "ack")
+                    .put("device_id", deviceId)
+                    .put("timestamp", System.currentTimeMillis())
+                    .put("ack_seq", obj.optLong("seq"))
+                    .put("status", "error")
+                    .put("error", "unauthenticated")
+                    .toString()
+            }
+            return null
+        }
+
+        when (type) {
             "key_action" -> {
                 val key = obj.optString("key", "")
                 if (key.isNotEmpty()) {
@@ -273,7 +394,7 @@ class LocalPeerServer(
 
             "launch_app" -> {
                 val pkg = obj.optString("package_name", "")
-                if (pkg.isNotEmpty()) {
+                if (isSafePackageName(pkg)) {
                     launchAppOnDevice(pkg)
                 }
             }
@@ -323,6 +444,11 @@ class LocalPeerServer(
         return null
     }
 
+    private fun isSafePackageName(pkg: String): Boolean {
+        if (pkg.isBlank() || pkg.length > 160 || !pkg.contains('.')) return false
+        return pkg.all { it.isLetterOrDigit() || it == '.' || it == '_' }
+    }
+
     private fun forwardToFlutter(rawJson: String) {
         mainHandler.post {
             MainActivity.platformChannel?.invokeMethod("onLocalPeerMessage", rawJson)
@@ -331,12 +457,10 @@ class LocalPeerServer(
 
     private fun dispatchTvKey(key: String) {
         val code = KEY_MAP[key]
-        // 1) Primary fast path: ~1ms hardware injection via loopback FastInputDaemon (works across ALL apps even with PC OFF!)
         if (code != null && sendToFastInput("key $code")) {
             return
         }
 
-        // 2) Zero-ADB native Android fallback (works even after full TV power-cycle with PC OFF)
         val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         when (key) {
             "VolumeUp" -> audio.adjustStreamVolume(
@@ -402,10 +526,18 @@ class LocalPeerServer(
                         val s = Socket("127.0.0.1", FAST_INPUT_TCP_PORT)
                         s.tcpNoDelay = true
                         s.soTimeout = 1500
-                        // Consume READY banner line
-                        s.getInputStream().bufferedReader().readLine()
+                        val reader = s.getInputStream().bufferedReader()
+                        val writer = PrintWriter(s.getOutputStream(), true)
+                        val banner = reader.readLine() ?: throw IllegalStateException("EOF")
+                        if (banner.startsWith("READY_AUTH_REQUIRED")) {
+                            writer.println("auth ${security.getOrCreateFastInputToken()}")
+                            val authResp = reader.readLine()
+                            if (authResp != "OK") {
+                                throw SecurityException("FastInputDaemon auth rejected")
+                            }
+                        }
                         fastSocket = s
-                        fastWriter = PrintWriter(s.getOutputStream(), true)
+                        fastWriter = writer
                     }
                     fastWriter!!.println(command)
                     if (!fastWriter!!.checkError()) {
@@ -421,7 +553,7 @@ class LocalPeerServer(
         return false
     }
 
-    // --- Direct LAN HTTP File Upload / List Server on Port 8901 (Phone -> TV with PC OFF!) ---
+    // --- Authenticated LAN HTTP File Upload / List Server on Port 8901 ---
 
     private fun runHttpFileServer() {
         try {
@@ -440,6 +572,20 @@ class LocalPeerServer(
         val dir = File(base, "Ecosystem")
         if (!dir.exists()) dir.mkdirs()
         return dir
+    }
+
+    private fun createUniqueFile(dir: File, filename: String): File {
+        val dot = filename.lastIndexOf('.')
+        val stem = if (dot > 0) filename.substring(0, dot) else filename
+        val ext = if (dot > 0) filename.substring(dot) else ""
+        for (idx in 0 until 1000) {
+            val candidateName = if (idx == 0) filename else "$stem ($idx)$ext"
+            val candidate = File(dir, candidateName)
+            if (candidate.createNewFile()) {
+                return candidate
+            }
+        }
+        throw IllegalStateException("Too many colliding filenames")
     }
 
     private fun handleHttpClient(socket: Socket) {
@@ -463,6 +609,20 @@ class LocalPeerServer(
                 }
             }
 
+            // Reject any browser-originated request
+            if (headers.containsKey("origin")) {
+                sendHttpResponse(output, 403, "text/plain", "Browser Origin not permitted")
+                return
+            }
+
+            // Require valid Bearer session token issued after Ed25519 authentication
+            val authHeader = headers["authorization"] ?: ""
+            val bearer = if (authHeader.startsWith("Bearer ")) authHeader.substring(7).trim() else null
+            if (security.validateSessionToken(bearer) == null) {
+                sendHttpResponse(output, 401, "text/plain", "Unauthorized")
+                return
+            }
+
             if (method == "GET" && targetPath.startsWith("/files")) {
                 val dir = ecosystemDownloadDir()
                 val arr = JSONArray()
@@ -482,41 +642,67 @@ class LocalPeerServer(
 
             if (method == "POST" && targetPath.startsWith("/upload")) {
                 val contentLength = headers["content-length"]?.toLongOrNull() ?: -1L
+                if (contentLength > MAX_UPLOAD_BYTES) {
+                    sendHttpResponse(output, 413, "text/plain", "Payload Too Large")
+                    return
+                }
+
                 val rawName = parseQueryParam(targetPath, "name") ?: "shared_file.bin"
                 val safeName = sanitizeFilename(rawName)
-                val dest = File(ecosystemDownloadDir(), safeName)
+                val dest = createUniqueFile(ecosystemDownloadDir(), safeName)
 
                 var written = 0L
-                FileOutputStream(dest).use { fos ->
-                    val buf = ByteArray(65536)
-                    if (contentLength >= 0) {
-                        var remaining = contentLength
-                        while (remaining > 0) {
-                            val toRead = minOf(buf.size.toLong(), remaining).toInt()
-                            val n = input.read(buf, 0, toRead)
-                            if (n <= 0) break
-                            fos.write(buf, 0, n)
-                            written += n
-                            remaining -= n
-                        }
-                    } else {
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            fos.write(buf, 0, n)
-                            written += n
+                var overflow = false
+                try {
+                    FileOutputStream(dest).use { fos ->
+                        val buf = ByteArray(65536)
+                        if (contentLength >= 0) {
+                            var remaining = contentLength
+                            while (remaining > 0) {
+                                val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                                val n = input.read(buf, 0, toRead)
+                                if (n <= 0) break
+                                written += n
+                                if (written > MAX_UPLOAD_BYTES) {
+                                    overflow = true
+                                    break
+                                }
+                                fos.write(buf, 0, n)
+                                remaining -= n
+                            }
+                        } else {
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                written += n
+                                if (written > MAX_UPLOAD_BYTES) {
+                                    overflow = true
+                                    break
+                                }
+                                fos.write(buf, 0, n)
+                            }
                         }
                     }
+                } catch (e: Exception) {
+                    dest.delete()
+                    sendHttpResponse(output, 500, "text/plain", "Upload failed")
+                    return
+                }
+
+                if (overflow) {
+                    dest.delete()
+                    sendHttpResponse(output, 413, "text/plain", "Payload Too Large")
+                    return
                 }
 
                 MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), null, null)
                 mainHandler.post {
-                    Toast.makeText(context, "Received file: $safeName", Toast.LENGTH_LONG).show()
+                    Toast.makeText(context, "Received file: ${dest.name}", Toast.LENGTH_LONG).show()
                 }
 
                 val resp = JSONObject()
                     .put("status", "ok")
-                    .put("filename", safeName)
+                    .put("filename", dest.name)
                     .put("size_bytes", written)
                     .put("saved_path", dest.absolutePath)
                     .toString()
@@ -558,11 +744,18 @@ class LocalPeerServer(
 
     private fun sendHttpResponse(output: OutputStream, status: Int, mime: String, body: String) {
         val bytes = body.toByteArray(Charsets.UTF_8)
-        val statusText = if (status == 200) "OK" else "Not Found"
+        val statusText = when (status) {
+            200 -> "OK"
+            400 -> "Bad Request"
+            401 -> "Unauthorized"
+            403 -> "Forbidden"
+            413 -> "Payload Too Large"
+            500 -> "Internal Server Error"
+            else -> "Not Found"
+        }
         val head = "HTTP/1.1 $status $statusText\r\n" +
             "Content-Type: $mime; charset=utf-8\r\n" +
             "Content-Length: ${bytes.size}\r\n" +
-            "Access-Control-Allow-Origin: *\r\n" +
             "Connection: close\r\n\r\n"
         output.write(head.toByteArray(Charsets.US_ASCII))
         output.write(bytes)
@@ -632,6 +825,7 @@ class LocalPeerServer(
                 length = (length shl 8) or (ext[i].toLong() and 0xFFL)
             }
         }
+        if (length < 0 || length > 16L * 1024L * 1024L) return null
         val mask = if (masked) (readExact(input, 4) ?: return null) else ByteArray(0)
         val payload = if (length > 0) (readExact(input, length.toInt()) ?: return null) else ByteArray(0)
         if (masked) {

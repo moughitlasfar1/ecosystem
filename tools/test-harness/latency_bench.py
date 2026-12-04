@@ -1,29 +1,52 @@
 #!/usr/bin/env python3
-"""WebSocket input event latency benchmark.
-
-Measures round-trip latency (min / p50 / p95 / p99 / max) for `mouse_move`
-packets against either a running PC/Mock server or an ephemeral local mock server.
-"""
+"""WebSocket input event latency benchmark (with Ed25519 authentication)."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import json
 import statistics
 import time
 
+from ed25519_pure import Ed25519Keypair
 from mock_server import MockEcosystemServer, now_ms
 from ws_proto import connect_ws, start_ws_server
 
 
-async def run_benchmark(host: str, port: int, count: int) -> dict[str, float]:
+async def run_benchmark(
+    host: str,
+    port: int,
+    count: int,
+    *,
+    pin: str = "123456",
+) -> dict[str, float]:
     conn = await connect_ws(host, port)
-    # Consume initial discovery beacon if present
-    try:
-        await asyncio.wait_for(conn.recv_text(), timeout=0.2)
-    except asyncio.TimeoutError:
-        pass
+    # Consume initial discovery beacon and auth_challenge
+    _beacon = json.loads(await asyncio.wait_for(conn.recv_text(), timeout=1.0) or "{}")
+    challenge = json.loads(await asyncio.wait_for(conn.recv_text(), timeout=1.0) or "{}")
+    nonce = base64.b64decode(challenge["nonce"])
+
+    kp = Ed25519Keypair()
+    await conn.send_text(
+        json.dumps(
+            {
+                "type": "pair_request",
+                "device_id": "bench-phone",
+                "timestamp": now_ms(),
+                "pin": pin,
+                "device_name": "Bench Phone",
+                "device_type": "phone",
+                "public_key": kp.public_b64,
+                "signature": kp.sign_b64(nonce),
+            }
+        )
+    )
+    pair_resp = json.loads(await asyncio.wait_for(conn.recv_text(), timeout=1.0) or "{}")
+    if not pair_resp.get("accepted"):
+        await conn.close()
+        raise RuntimeError(f"Benchmark authentication failed: {pair_resp}")
 
     latencies_ms: list[float] = []
     start_all = time.perf_counter()
@@ -47,6 +70,8 @@ async def run_benchmark(host: str, port: int, count: int) -> dict[str, float]:
                 raise RuntimeError("Connection closed during benchmark")
             msg = json.loads(raw)
             if msg.get("type") == "ack" and msg.get("ack_seq") == seq:
+                if msg.get("status") != "ok":
+                    raise RuntimeError(f"Unexpected error ack: {msg}")
                 latencies_ms.append((time.perf_counter() - t0) * 1000.0)
                 break
 
@@ -71,15 +96,15 @@ async def run_benchmark(host: str, port: int, count: int) -> dict[str, float]:
     }
 
 
-async def _main_async(host: str, port: int, count: int, standalone: bool) -> None:
+async def _main_async(host: str, port: int, count: int, pin: str, standalone: bool) -> None:
     server = None
     if standalone:
-        mock = MockEcosystemServer(quiet=True)
+        mock = MockEcosystemServer(pin=pin, quiet=True)
         server = await start_ws_server(host, 0, mock.handle_client)
         port = server.sockets[0].getsockname()[1]
 
     try:
-        stats = await run_benchmark(host, port, count)
+        stats = await run_benchmark(host, port, count, pin=pin)
         print(
             f"Input Event Latency Benchmark ({int(stats['count'])} mouse_move packets):\n"
             f"  Throughput : {stats['throughput_eps']:.1f} events/sec\n"
@@ -98,19 +123,16 @@ async def _main_async(host: str, port: int, count: int, standalone: bool) -> Non
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark Ecosystem WebSocket input latency")
-    parser.add_argument("--host", default=None, help="Target server host (implies external server)")
-    parser.add_argument("--port", type=int, default=None, help="Target server port (implies external server)")
+    parser.add_argument("--host", default=None)
+    parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--pin", default="123456")
     parser.add_argument("--count", type=int, default=200)
-    parser.add_argument(
-        "--external",
-        action="store_true",
-        help="Connect to an already-running server instead of spawning a local mock",
-    )
+    parser.add_argument("--external", action="store_true")
     args = parser.parse_args()
     use_external = args.external or args.host is not None or args.port is not None
     host = args.host or "127.0.0.1"
     port = args.port or 8900
-    asyncio.run(_main_async(host, port, args.count, standalone=not use_external))
+    asyncio.run(_main_async(host, port, args.count, args.pin, standalone=not use_external))
 
 
 if __name__ == "__main__":

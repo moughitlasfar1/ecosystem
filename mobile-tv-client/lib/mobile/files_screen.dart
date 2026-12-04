@@ -12,12 +12,16 @@ class FilesScreen extends StatefulWidget {
   final PlatformBridge platformBridge;
   final DiscoveredPeer? pcPeer;
   final DiscoveredPeer? tvPeer;
+  final String? pcSessionToken;
+  final String? tvSessionToken;
 
   const FilesScreen({
     super.key,
     required this.platformBridge,
     required this.pcPeer,
     required this.tvPeer,
+    required this.pcSessionToken,
+    required this.tvSessionToken,
   });
 
   @override
@@ -40,7 +44,9 @@ class _FilesScreenState extends State<FilesScreen> {
   void didUpdateWidget(covariant FilesScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.pcPeer?.host != widget.pcPeer?.host ||
-        oldWidget.tvPeer?.host != widget.tvPeer?.host) {
+        oldWidget.tvPeer?.host != widget.tvPeer?.host ||
+        oldWidget.pcSessionToken != widget.pcSessionToken ||
+        oldWidget.tvSessionToken != widget.tvSessionToken) {
       _refreshFiles();
     }
   }
@@ -57,25 +63,30 @@ class _FilesScreenState extends State<FilesScreen> {
 
   Future<void> _sendFile(String target) async {
     String? uploadHost;
+    String? authToken;
     String uploadTarget = target;
 
     if (target == 'tv') {
       // Direct Phone -> TV transfer even when PC is completely OFF!
-      if (widget.tvPeer != null) {
+      if (widget.tvPeer != null && widget.tvSessionToken != null) {
         uploadHost = widget.tvPeer!.host;
+        authToken = widget.tvSessionToken;
         uploadTarget = 'tv';
-      } else if (widget.pcPeer != null) {
+      } else if (widget.pcPeer != null && widget.pcSessionToken != null) {
         uploadHost = widget.pcPeer!.host;
+        authToken = widget.pcSessionToken;
         uploadTarget = 'tv';
       }
     } else {
       uploadHost = widget.pcPeer?.host;
+      authToken = widget.pcSessionToken;
       uploadTarget = 'pc';
     }
 
-    if (uploadHost == null || uploadHost.isEmpty) {
-      setState(() => _bannerMsg =
-          target == 'tv' ? 'Android TV is offline.' : 'PC is offline.');
+    if (uploadHost == null || uploadHost.isEmpty || authToken == null || authToken.isEmpty) {
+      setState(() => _bannerMsg = target == 'tv'
+          ? 'Pair & authenticate with TV or PC first.'
+          : 'Pair & authenticate with PC first.');
       return;
     }
 
@@ -88,6 +99,7 @@ class _FilesScreenState extends State<FilesScreen> {
       final result = await widget.platformBridge.pickAndUploadFile(
         host: uploadHost,
         target: uploadTarget,
+        authToken: authToken,
       );
       if (!mounted) return;
       if (result == null || result['cancelled'] == true) {
@@ -110,12 +122,24 @@ class _FilesScreenState extends State<FilesScreen> {
   }
 
   Future<void> _refreshFiles() async {
-    final host = widget.pcPeer?.host ?? widget.tvPeer?.host;
-    if (host == null || host.isEmpty) return;
+    final String? host;
+    final String? token;
+    if (widget.pcPeer != null && widget.pcSessionToken != null) {
+      host = widget.pcPeer!.host;
+      token = widget.pcSessionToken;
+    } else if (widget.tvPeer != null && widget.tvSessionToken != null) {
+      host = widget.tvPeer!.host;
+      token = widget.tvSessionToken;
+    } else {
+      return;
+    }
+    if (host.isEmpty || token == null || token.isEmpty) return;
+
     setState(() => _loadingFiles = true);
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
     try {
       final req = await client.getUrl(Uri.parse('http://$host:8901/files'));
+      req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
       final resp = await req.close().timeout(const Duration(seconds: 4));
       if (resp.statusCode == 200 && mounted) {
         final body = await resp.transform(utf8.decoder).join();

@@ -119,6 +119,25 @@ def main() -> int:
             "fingerprint": "abcdef123456",
         },
         {
+            "type": "auth_challenge",
+            "device_id": "pc-1",
+            "timestamp": 1700000000006,
+            "nonce": "N" * 44,
+        },
+        {
+            "type": "auth_response",
+            "device_id": "phone-1",
+            "timestamp": 1700000000006,
+            "signature": "S" * 88,
+        },
+        {
+            "type": "auth_result",
+            "device_id": "pc-1",
+            "timestamp": 1700000000006,
+            "authenticated": True,
+            "session_token": "a" * 64,
+        },
+        {
             "type": "pair_request",
             "device_id": "phone-1",
             "timestamp": 1700000000007,
@@ -126,6 +145,7 @@ def main() -> int:
             "device_name": "Pixel",
             "device_type": "phone",
             "public_key": "A" * 44,
+            "signature": "S" * 88,
         },
         {
             "type": "pair_response",
@@ -133,6 +153,7 @@ def main() -> int:
             "timestamp": 1700000000008,
             "accepted": True,
             "public_key": "B" * 44,
+            "session_token": "b" * 64,
         },
         {
             "type": "cast_intent",

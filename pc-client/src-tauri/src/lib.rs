@@ -19,7 +19,7 @@ use tokio::sync::broadcast;
 use crate::discovery::DiscoveryAdvertiser;
 use crate::media_server::{MediaRegistry, SharedFileEntry};
 use crate::network_listener::{MirroredNotification, ServiceState};
-use crate::pairing::{PairedPeer, PairingManager};
+use crate::pairing::{PairedPeer, PairingManager, SessionTokenStore};
 use crate::protocol::{EcosystemEvent, WireEnvelope};
 use crate::tv_adb_bridge::{AdbDeviceInfo, DeviceCommand, DeviceTarget};
 
@@ -239,8 +239,14 @@ fn list_received_files() -> Vec<SharedFileEntry> {
 #[tauri::command]
 fn open_received_folder() -> Result<(), String> {
     let dir = media_server::received_dir();
-    std::process::Command::new("xdg-open")
-        .arg(dir)
+    #[cfg(target_os = "windows")]
+    let mut cmd = std::process::Command::new("explorer");
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("open");
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let mut cmd = std::process::Command::new("xdg-open");
+
+    cmd.arg(dir)
         .spawn()
         .map_err(|e| format!("Failed to open folder: {}", e))?;
     Ok(())
@@ -292,6 +298,7 @@ pub fn run() {
 
     let (outbound_tx, _) = broadcast::channel::<String>(64);
     let media_registry = MediaRegistry::default();
+    let sessions = Arc::new(SessionTokenStore::new());
 
     let advertiser = DiscoveryAdvertiser::start(
         &device_id,
@@ -307,6 +314,7 @@ pub fn run() {
         device_name.clone(),
         WS_PORT,
         Arc::clone(&pairing),
+        Arc::clone(&sessions),
         outbound_tx.clone(),
     ));
 
@@ -369,10 +377,13 @@ pub fn run() {
                     .await;
             });
 
-            // Spawn local HTTP range-streaming server on port 8901 for Android TV casting
+            // Spawn authenticated local HTTP server on port 8901 for casting & file transfer
             let media_reg = media_registry.clone();
+            let media_sessions = Arc::clone(&sessions);
             tauri::async_runtime::spawn(async move {
-                if let Err(e) = media_server::start_media_server(MEDIA_PORT, media_reg).await {
+                if let Err(e) =
+                    media_server::start_media_server(MEDIA_PORT, media_reg, media_sessions).await
+                {
                     eprintln!("[Ecosystem][Media] Fatal server error: {}", e);
                 }
             });

@@ -1,27 +1,45 @@
 #!/usr/bin/env python3
-"""Local mock PC/TV WebSocket server for independent UI and protocol testing.
+"""Hardened local mock PC/TV WebSocket server for independent UI and protocol testing.
 
-Implements:
+Implements full security parity with PC Hub and Android TV LocalPeerServer:
+- Rejects browser-originated WebSocket upgrades (403 Forbidden)
+- Sends per-connection 32-byte random `auth_challenge` nonce
+- Verifies real RFC 8032 Ed25519 signatures (proof-of-possession on `pair_request` and stored-key on `auth_response`)
+- Constant-time PIN comparison with 5-attempt lockout, automatic PIN rotation & cooldown
+- Gates all operational events and outbound broadcasts behind authenticated sessions
 - JSON Schema validation against `/proto/events.json`
-- 6-digit PIN pairing handshake & Ed25519 public key exchange simulation
-- Low-latency `ack` responses when `seq` is provided
-- Multi-peer broadcast for `clipboard_sync` and `cast_intent`
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import hmac
 import json
+import os
+import secrets
 import time
+from dataclasses import dataclass
 from typing import Any
 
+from ed25519_pure import Ed25519Keypair, verify_ed25519
 from schema_validator import load_schemas, validate_against_schema
 from ws_proto import WebSocketConnection, start_ws_server
+
+MAX_PIN_ATTEMPTS = 5
+PIN_COOLDOWN_SECS = 30.0
 
 
 def now_ms() -> int:
     return int(time.time() * 1000)
+
+
+@dataclass
+class _ConnState:
+    nonce: bytes
+    authenticated_device_id: str | None = None
+    session_token: str | None = None
 
 
 class MockEcosystemServer:
@@ -31,15 +49,21 @@ class MockEcosystemServer:
         device_id: str = "pc-mock-001",
         pin: str = "123456",
         quiet: bool = False,
+        cooldown_secs: float = PIN_COOLDOWN_SECS,
     ) -> None:
         self.device_id = device_id
         self.pin = pin
         self.quiet = quiet
-        self.public_key = "MOCK_PC_ED25519_PUBLIC_KEY_BASE64_0000000000=="
+        self.cooldown_secs = cooldown_secs
+        self.failed_attempts = 0
+        self.cooldown_until = 0.0
+        self.keypair = Ed25519Keypair()
+        self.public_key = self.keypair.public_b64
         self.events_schema = load_schemas()["events.json"]
-        self.clients: set[WebSocketConnection] = set()
+        self.clients: dict[WebSocketConnection, _ConnState] = {}
         self.received_events: list[dict[str, Any]] = []
         self.paired_devices: dict[str, dict[str, Any]] = {}
+        self.active_sessions: dict[str, str] = {}
         self.clipboard_value: str = ""
         self.active_notifications: dict[str, dict[str, Any]] = {}
 
@@ -47,11 +71,15 @@ class MockEcosystemServer:
         if not self.quiet:
             print(f"[MockServer] {msg}")
 
+    def _rotate_pin(self) -> str:
+        self.pin = f"{secrets.randbelow(1_000_000):06d}"
+        return self.pin
+
     async def handle_client(self, conn: WebSocketConnection) -> None:
-        self.clients.add(conn)
+        cstate = _ConnState(nonce=os.urandom(32))
+        self.clients[conn] = cstate
         self._log(f"Peer connected: {conn.peername}")
 
-        # Emit an initial discovery_beacon so connecting UIs see server metadata immediately
         beacon = {
             "type": "discovery_beacon",
             "device_id": self.device_id,
@@ -60,22 +88,32 @@ class MockEcosystemServer:
             "device_type": "pc",
             "ip": "127.0.0.1",
             "port": 8900,
-            "fingerprint": self.public_key[:12],
+            "fingerprint": self.keypair.fingerprint,
         }
         await conn.send_text(json.dumps(beacon))
+
+        challenge = {
+            "type": "auth_challenge",
+            "device_id": self.device_id,
+            "timestamp": now_ms(),
+            "nonce": base64.b64encode(cstate.nonce).decode("ascii"),
+        }
+        await conn.send_text(json.dumps(challenge))
 
         try:
             while True:
                 raw = await conn.recv_text()
                 if raw is None:
                     break
-                await self._process_raw(conn, raw)
+                await self._process_raw(conn, cstate, raw)
         finally:
-            self.clients.discard(conn)
+            if cstate.session_token:
+                self.active_sessions.pop(cstate.session_token, None)
+            self.clients.pop(conn, None)
             await conn.close()
             self._log(f"Peer disconnected: {conn.peername}")
 
-    async def _process_raw(self, conn: WebSocketConnection, raw: str) -> None:
+    async def _process_raw(self, conn: WebSocketConnection, cstate: _ConnState, raw: str) -> None:
         try:
             msg = json.loads(raw)
         except json.JSONDecodeError as exc:
@@ -100,26 +138,122 @@ class MockEcosystemServer:
                 )
             return
 
-        self.received_events.append(msg)
         msg_type = msg["type"]
+        source_id = msg["device_id"]
+
+        if msg_type == "auth_response":
+            peer = self.paired_devices.get(source_id)
+            ok = peer is not None and verify_ed25519(
+                peer["public_key"], cstate.nonce, msg["signature"]
+            )
+            if ok:
+                token = secrets.token_hex(32)
+                cstate.authenticated_device_id = source_id
+                cstate.session_token = token
+                self.active_sessions[token] = source_id
+                reply = {
+                    "type": "auth_result",
+                    "device_id": self.device_id,
+                    "timestamp": now_ms(),
+                    "authenticated": True,
+                    "session_token": token,
+                }
+            else:
+                reply = {
+                    "type": "auth_result",
+                    "device_id": self.device_id,
+                    "timestamp": now_ms(),
+                    "authenticated": False,
+                    "reason": "Ed25519 signature verification failed or peer not paired",
+                }
+            await conn.send_text(json.dumps(reply))
+            return
 
         if msg_type == "pair_request":
-            accepted = msg["pin"] == self.pin
-            if accepted:
-                self.paired_devices[msg["device_id"]] = {
-                    "device_name": msg["device_name"],
-                    "device_type": msg["device_type"],
-                    "public_key": msg["public_key"],
+            if not verify_ed25519(msg["public_key"], cstate.nonce, msg["signature"]):
+                reply = {
+                    "type": "pair_response",
+                    "device_id": self.device_id,
+                    "timestamp": now_ms(),
+                    "accepted": False,
+                    "reason": "Proof-of-possession signature verification failed",
                 }
+                await conn.send_text(json.dumps(reply))
+                return
+
+            now_mono = time.monotonic()
+            if now_mono < self.cooldown_until:
+                rem = max(1, int(self.cooldown_until - now_mono))
+                reply = {
+                    "type": "pair_response",
+                    "device_id": self.device_id,
+                    "timestamp": now_ms(),
+                    "accepted": False,
+                    "reason": f"Too many failed PIN attempts. PIN rotated — retry in {rem}s",
+                }
+                await conn.send_text(json.dumps(reply))
+                return
+
+            if not hmac.compare_digest(msg["pin"], self.pin):
+                self.failed_attempts += 1
+                if self.failed_attempts >= MAX_PIN_ATTEMPTS:
+                    self._rotate_pin()
+                    self.failed_attempts = 0
+                    self.cooldown_until = now_mono + self.cooldown_secs
+                    reason = f"Too many failed PIN attempts. PIN rotated — retry in {int(self.cooldown_secs)}s"
+                else:
+                    reason = "Invalid 6-digit pairing PIN"
+                reply = {
+                    "type": "pair_response",
+                    "device_id": self.device_id,
+                    "timestamp": now_ms(),
+                    "accepted": False,
+                    "reason": reason,
+                }
+                await conn.send_text(json.dumps(reply))
+                return
+
+            self._rotate_pin()
+            self.failed_attempts = 0
+            self.cooldown_until = 0.0
+            self.paired_devices[source_id] = {
+                "device_name": msg["device_name"],
+                "device_type": msg["device_type"],
+                "public_key": msg["public_key"],
+            }
+            token = secrets.token_hex(32)
+            cstate.authenticated_device_id = source_id
+            cstate.session_token = token
+            self.active_sessions[token] = source_id
             reply = {
                 "type": "pair_response",
                 "device_id": self.device_id,
                 "timestamp": now_ms(),
-                "accepted": accepted,
-                **({"public_key": self.public_key} if accepted else {"reason": "Invalid 6-digit pairing PIN"}),
+                "accepted": True,
+                "public_key": self.public_key,
+                "session_token": token,
             }
             await conn.send_text(json.dumps(reply))
             return
+
+        # Strict authentication gate for all non-auth events
+        if cstate.authenticated_device_id != source_id or source_id not in self.paired_devices:
+            if "seq" in msg:
+                await conn.send_text(
+                    json.dumps(
+                        {
+                            "type": "ack",
+                            "device_id": self.device_id,
+                            "timestamp": now_ms(),
+                            "ack_seq": msg["seq"],
+                            "status": "error",
+                            "error": "unauthenticated",
+                        }
+                    )
+                )
+            return
+
+        self.received_events.append(msg)
 
         if msg_type == "clipboard_sync":
             self.clipboard_value = msg["payload"]
@@ -145,13 +279,13 @@ class MockEcosystemServer:
             await conn.send_text(json.dumps(ack))
 
     async def _broadcast(self, payload: str, *, exclude: WebSocketConnection | None = None) -> None:
-        for peer in list(self.clients):
-            if peer is exclude or peer.closed:
+        for peer, pstate in list(self.clients.items()):
+            if peer is exclude or peer.closed or pstate.authenticated_device_id is None:
                 continue
             try:
                 await peer.send_text(payload)
             except Exception:
-                self.clients.discard(peer)
+                self.clients.pop(peer, None)
 
 
 async def _run_cli(host: str, port: int, pin: str) -> None:

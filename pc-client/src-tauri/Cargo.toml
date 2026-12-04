@@ -22,8 +22,11 @@ serde_json = "1.0"
 arboard = "3.4"
 # Zero-config LAN discovery (_ecosystem._tcp.local.)
 mdns-sd = "0.11"
-# Ed25519 key generation & peer trust fingerprinting
+# Ed25519 key generation, signature verification, constant-time PIN & SHA-256 fingerprints
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+sha2 = "0.10"
+subtle = "2.6"
+hex = "0.4"
 rand = "0.8"
 base64 = "0.22"
 uuid = { version = "1.10", features = ["v4"] }

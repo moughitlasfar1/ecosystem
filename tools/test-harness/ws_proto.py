@@ -128,14 +128,22 @@ class WebSocketConnection:
         return None
 
 
-async def connect_ws(host: str, port: int, path: str = "/") -> WebSocketConnection:
+async def connect_ws(
+    host: str,
+    port: int,
+    path: str = "/",
+    *,
+    origin: str | None = None,
+) -> WebSocketConnection:
     reader, writer = await asyncio.open_connection(host, port)
     key = base64.b64encode(os.urandom(16)).decode("ascii")
+    origin_hdr = f"Origin: {origin}\r\n" if origin else ""
     request = (
         f"GET {path} HTTP/1.1\r\n"
         f"Host: {host}:{port}\r\n"
         f"Upgrade: websocket\r\n"
         f"Connection: Upgrade\r\n"
+        f"{origin_hdr}"
         f"Sec-WebSocket-Key: {key}\r\n"
         f"Sec-WebSocket-Version: 13\r\n\r\n"
     )
@@ -183,6 +191,12 @@ async def start_ws_server(
                 if ":" in line:
                     k, v = line.split(":", 1)
                     headers[k.strip().lower()] = v.strip()
+
+            if "origin" in headers:
+                writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                await writer.drain()
+                writer.close()
+                return
 
             sec_key = headers.get("sec-websocket-key")
             if not sec_key:

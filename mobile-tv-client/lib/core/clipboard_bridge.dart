@@ -3,8 +3,8 @@ import 'dart:convert';
 import 'package:flutter/services.dart';
 import 'protocol.dart';
 
-/// Bridges Flutter with Android's decentralized `EcosystemClipboardService` & `LocalPeerServer`
-/// (24/7 multi-peer background links + direct TV peer server on :8900/:8901).
+/// Bridges Flutter with Android's authenticated `EcosystemClipboardService` & `LocalPeerServer`
+/// (multi-peer background links + direct TV peer server on :8900/:8901).
 class PlatformBridge {
   static const MethodChannel _channel = MethodChannel('com.ecosystem.client/platform');
 
@@ -38,15 +38,40 @@ class PlatformBridge {
     }
   }
 
-  Future<void> startClipboardService() async {
+  Future<void> startClipboardService({
+    String? deviceId,
+    String? privateSeedB64,
+  }) async {
     try {
-      await _channel.invokeMethod('startClipboardService');
+      await _channel.invokeMethod('startClipboardService', {
+        if (deviceId != null) 'deviceId': deviceId,
+        if (privateSeedB64 != null) 'privateSeedB64': privateSeedB64,
+      });
     } catch (_) {}
+  }
+
+  Future<Map<String, dynamic>?> getLocalServerInfo() async {
+    try {
+      final raw = await _channel.invokeMethod<Map>('getLocalServerInfo');
+      if (raw == null) return null;
+      return Map<String, dynamic>.from(raw);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<String?> rotateLocalPin() async {
+    try {
+      return await _channel.invokeMethod<String>('rotateLocalPin');
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<void> configureBackgroundLink({
     required DiscoveredPeer peer,
     required String deviceId,
+    String? privateSeedB64,
     String? role,
   }) async {
     try {
@@ -57,6 +82,7 @@ class PlatformBridge {
         'port': peer.port,
         'deviceId': deviceId,
         'peerName': peer.name,
+        if (privateSeedB64 != null) 'privateSeedB64': privateSeedB64,
       });
     } catch (_) {}
   }
@@ -115,11 +141,13 @@ class PlatformBridge {
   Future<Map<String, dynamic>?> pickAndUploadFile({
     required String host,
     required String target,
+    required String authToken,
     int mediaPort = 8901,
   }) async {
     final raw = await _channel.invokeMethod<Map>('pickAndUploadFile', {
       'baseUrl': 'http://$host:$mediaPort',
       'target': target,
+      'authToken': authToken,
     });
     if (raw == null) return null;
     return Map<String, dynamic>.from(raw);

@@ -1,31 +1,65 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ecosystem.local/proto/pairing.json",
-  "title": "PairingHandshake",
-  "description": "6-digit one-time PIN validation and Ed25519 public key exchange.",
+  "title": "PairingAndAuthHandshake",
+  "description": "Ed25519 challenge-response authentication, 6-digit PIN pairing with proof-of-possession, and session token issuance.",
   "type": "object",
   "required": ["type", "device_id", "timestamp"],
   "properties": {
     "device_id": { "type": "string", "minLength": 1 },
     "timestamp": { "type": "integer", "minimum": 0 },
-    "type": { "type": "string", "enum": ["pair_request", "pair_response"] }
+    "type": {
+      "type": "string",
+      "enum": [
+        "auth_challenge",
+        "auth_response",
+        "auth_result",
+        "pair_request",
+        "pair_response"
+      ]
+    }
   },
   "oneOf": [
+    {
+      "properties": {
+        "type": { "const": "auth_challenge" },
+        "nonce": { "type": "string", "minLength": 32 }
+      },
+      "required": ["nonce"]
+    },
+    {
+      "properties": {
+        "type": { "const": "auth_response" },
+        "signature": { "type": "string", "minLength": 64 }
+      },
+      "required": ["signature"]
+    },
+    {
+      "properties": {
+        "type": { "const": "auth_result" },
+        "authenticated": { "type": "boolean" },
+        "session_token": { "type": "string", "minLength": 32 },
+        "reason": { "type": "string" }
+      },
+      "required": ["authenticated"]
+    },
     {
       "properties": {
         "type": { "const": "pair_request" },
         "pin": { "type": "string", "pattern": "^[0-9]{6}$" },
         "device_name": { "type": "string", "minLength": 1 },
         "device_type": { "type": "string", "enum": ["pc", "phone", "tv"] },
-        "public_key": { "type": "string", "minLength": 32 }
+        "public_key": { "type": "string", "minLength": 32 },
+        "signature": { "type": "string", "minLength": 64 }
       },
-      "required": ["pin", "device_name", "device_type", "public_key"]
+      "required": ["pin", "device_name", "device_type", "public_key", "signature"]
     },
     {
       "properties": {
         "type": { "const": "pair_response" },
         "accepted": { "type": "boolean" },
         "public_key": { "type": "string" },
+        "session_token": { "type": "string", "minLength": 32 },
         "reason": { "type": "string" }
       },
       "required": ["accepted"]

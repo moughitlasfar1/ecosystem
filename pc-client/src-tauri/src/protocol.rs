@@ -50,12 +50,28 @@ pub enum EcosystemEvent {
         fingerprint: String,
     },
 
+    #[serde(rename = "auth_challenge")]
+    AuthChallenge { nonce: String },
+
+    #[serde(rename = "auth_response")]
+    AuthResponse { signature: String },
+
+    #[serde(rename = "auth_result")]
+    AuthResult {
+        authenticated: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_token: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+
     #[serde(rename = "pair_request")]
     PairRequest {
         pin: String,
         device_name: String,
         device_type: String,
         public_key: String,
+        signature: String,
     },
 
     #[serde(rename = "pair_response")]
@@ -63,6 +79,8 @@ pub enum EcosystemEvent {
         accepted: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         public_key: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_token: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },

@@ -90,12 +90,24 @@ class EcosystemMessage {
         fields: {'mime_type': mimeType, 'payload': payload},
       );
 
+  factory EcosystemMessage.authResponse({
+    required String deviceId,
+    required String signature,
+  }) =>
+      EcosystemMessage(
+        type: 'auth_response',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        fields: {'signature': signature},
+      );
+
   factory EcosystemMessage.pairRequest({
     required String deviceId,
     required String pin,
     required String deviceName,
     required String deviceType,
     required String publicKey,
+    required String signature,
   }) =>
       EcosystemMessage(
         type: 'pair_request',
@@ -106,6 +118,7 @@ class EcosystemMessage {
           'device_name': deviceName,
           'device_type': deviceType,
           'public_key': publicKey,
+          'signature': signature,
         },
       );
 

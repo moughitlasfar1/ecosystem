@@ -47,8 +47,14 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
   final List<FocusNode> _tileNodes = List.generate(4, (_) => FocusNode());
 
   String _deviceId = 'tv-init';
+  String _publicKey = '';
+  String _privateSeed = '';
+  String _localPin = '------';
+  String _localFingerprint = '';
+  String? _pendingHubPin;
   DiscoveredPeer? _hub;
   bool _connected = false;
+  bool _authenticated = false;
   int _focusedIndex = 0;
   String _statusSubtitle = 'Direct Peer Ready (:8900) • Works with Phone or PC';
   _TvNotificationBanner? _activeBanner;
@@ -69,7 +75,13 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
 
   Future<void> _bootstrap() async {
     _deviceId = await _pairing.getOrCreateDeviceId('tv');
-    await widget.platformBridge.startClipboardService();
+    _publicKey = await _pairing.getOrCreatePublicKeyBase64();
+    _privateSeed = await _pairing.getOrCreatePrivateSeedBase64();
+    await widget.platformBridge.startClipboardService(
+      deviceId: _deviceId,
+      privateSeedB64: _privateSeed,
+    );
+    await _refreshLocalServerInfo();
 
     // Receive events BOTH from PC Hub AND directly from Phone via LocalPeerServer (PC OFF!)
     _incomingSub = _wsClient.incoming.listen(_onRemoteEvent);
@@ -78,9 +90,10 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
       if (!mounted) return;
       setState(() {
         _connected = ok;
+        if (!ok) _authenticated = false;
         _statusSubtitle = ok
-            ? 'Linked to ${_hub?.name ?? "PC Hub"} + Direct Phone Ready'
-            : 'Direct Peer Ready (:8900) • Phone works even with PC off';
+            ? 'Linked to ${_hub?.name ?? "PC Hub"} • TV PIN: $_localPin'
+            : 'Direct Peer Ready (:8900) • TV PIN: $_localPin';
       });
     });
 
@@ -89,10 +102,15 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
       await _linkToHub(saved);
     }
 
-    _peersSub = _discovery.peersStream.listen((peers) {
+    _peersSub = _discovery.peersStream.listen((peers) async {
       final pcPeers = peers.where((p) => p.deviceType == 'pc').toList();
       if (pcPeers.isEmpty) return;
       final pcHub = pcPeers.first;
+      final trusted = await _pairing.isPeerTrusted(
+        pcHub.deviceId,
+        fingerprint: pcHub.fingerprint,
+      );
+      if (!trusted) return;
       final ipChanged = _hub == null ||
           _hub!.host != pcHub.host ||
           _hub!.port != pcHub.port;
@@ -104,21 +122,39 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
     await _discovery.start();
   }
 
-  Future<void> _linkToHub(DiscoveredPeer peer) async {
+  Future<void> _refreshLocalServerInfo() async {
+    final info = await widget.platformBridge.getLocalServerInfo();
+    if (info != null && mounted) {
+      setState(() {
+        _localPin = (info['pin'] as String?) ?? _localPin;
+        _localFingerprint = (info['fingerprint'] as String?) ?? _localFingerprint;
+        _statusSubtitle = _connected
+            ? 'Linked to ${_hub?.name ?? "PC Hub"} • TV PIN: $_localPin'
+            : 'Direct Peer Ready (:8900) • TV PIN: $_localPin';
+      });
+    }
+  }
+
+  Future<void> _linkToHub(DiscoveredPeer peer, {String? pin}) async {
+    if (pin != null && pin.length == 6) {
+      _pendingHubPin = pin;
+    }
     if (mounted) {
       setState(() {
         _hub = peer;
-        _statusSubtitle = 'Linking to ${peer.name}...';
+        _authenticated = false;
+        _statusSubtitle = 'Authenticating with ${peer.name}...';
       });
     }
     _wsClient.connect(peer.wsUri);
     await widget.platformBridge.configureBackgroundLink(
       peer: peer,
       deviceId: _deviceId,
+      privateSeedB64: _privateSeed,
     );
   }
 
-  void _onRemoteEvent(EcosystemMessage msg) {
+  Future<void> _onRemoteEvent(EcosystemMessage msg) async {
     if (msg.type == 'discovery_beacon') {
       final name = (msg.fields['device_name'] as String?) ?? _hub?.name ?? 'PC Hub';
       final host = _hub?.host ?? (msg.fields['ip'] as String?) ?? '';
@@ -133,8 +169,54 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
             port: port,
             fingerprint: (msg.fields['fingerprint'] as String?) ?? '',
           );
-          _statusSubtitle = 'Connected to $name • Ready for Cast & Alerts';
         });
+      }
+    } else if (msg.type == 'auth_challenge') {
+      final nonce = msg.fields['nonce'] as String?;
+      if (nonce == null || nonce.isEmpty) return;
+      final sig = await _pairing.signNonceBase64(nonce);
+      final pin = _pendingHubPin;
+      if (pin != null && pin.length == 6) {
+        _pendingHubPin = null;
+        _wsClient.send(
+          EcosystemMessage.pairRequest(
+            deviceId: _deviceId,
+            pin: pin,
+            deviceName: 'Android TV',
+            deviceType: 'tv',
+            publicKey: _publicKey,
+            signature: sig,
+          ),
+        );
+      } else {
+        _wsClient.send(
+          EcosystemMessage.authResponse(
+            deviceId: _deviceId,
+            signature: sig,
+          ),
+        );
+      }
+    } else if (msg.type == 'auth_result') {
+      final ok = msg.fields['authenticated'] == true;
+      if (mounted) {
+        setState(() {
+          _authenticated = ok;
+          _statusSubtitle = ok
+              ? 'Authenticated with ${_hub?.name ?? "PC Hub"} • TV PIN: $_localPin'
+              : 'Pair needed for PC Hub • TV PIN: $_localPin';
+        });
+      }
+    } else if (msg.type == 'pair_response') {
+      final accepted = msg.fields['accepted'] == true;
+      final peerKey = msg.fields['public_key'] as String?;
+      if (accepted && peerKey != null && msg.deviceId.isNotEmpty) {
+        await _pairing.saveTrustedPeer(msg.deviceId, peerKey);
+        if (mounted) {
+          setState(() {
+            _authenticated = true;
+            _statusSubtitle = 'Paired with ${_hub?.name ?? "PC Hub"} • TV PIN: $_localPin';
+          });
+        }
       }
     } else if (msg.type == 'cast_intent') {
       final url = msg.fields['url'] as String?;
@@ -222,27 +304,45 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
 
   Future<void> _showManualConnectDialog() async {
     final hostCtrl = TextEditingController(text: _hub?.host ?? '192.168.1.6');
-    final host = await showDialog<String>(
+    final pinCtrl = TextEditingController();
+    final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Link PC Hub'),
-        content: TextField(
-          controller: hostCtrl,
-          decoration: const InputDecoration(labelText: 'PC LAN IP'),
+        title: const Text('Pair & Link PC Hub'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: hostCtrl,
+              decoration: const InputDecoration(labelText: 'PC LAN IP'),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: pinCtrl,
+              keyboardType: TextInputType.number,
+              maxLength: 6,
+              decoration: const InputDecoration(
+                labelText: '6-digit PIN shown on PC (first time)',
+              ),
+            ),
+          ],
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(ctx),
+            onPressed: () => Navigator.pop(ctx, false),
             child: const Text('Cancel'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(ctx, hostCtrl.text.trim()),
+            onPressed: () => Navigator.pop(ctx, true),
             child: const Text('Link'),
           ),
         ],
       ),
     );
-    if (host == null || host.isEmpty) return;
+    if (confirmed != true) return;
+    final host = hostCtrl.text.trim();
+    final pin = pinCtrl.text.trim();
+    if (host.isEmpty) return;
     await _linkToHub(
       DiscoveredPeer(
         deviceId: '$host:8900',
@@ -252,12 +352,21 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
         port: 8900,
         fingerprint: 'manual',
       ),
+      pin: pin.length == 6 ? pin : null,
     );
   }
 
-  void _activateTile(int index) {
+  Future<void> _activateTile(int index) async {
+    if (index == 1) {
+      final rotated = await widget.platformBridge.rotateLocalPin();
+      if (rotated != null && mounted) {
+        setState(() => _localPin = rotated);
+        await _refreshLocalServerInfo();
+      }
+      return;
+    }
     if (index == 2) {
-      _showManualConnectDialog();
+      await _showManualConnectDialog();
       return;
     }
     if (index == 3) {
@@ -285,11 +394,17 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
     final cs = Theme.of(context).colorScheme;
     final tiles = [
       ('Cast Ready', Icons.cast_connected_rounded, 'Stream movies directly over Wi-Fi'),
-      ('Remote Ready', Icons.settings_remote_rounded, 'Controlled from Pixel & PC'),
       (
-        _connected ? 'Hub Linked' : 'Link PC Hub',
-        _connected ? Icons.check_circle_rounded : Icons.lan_rounded,
-        _hub != null ? _hub!.name : 'Automatic discovery active'
+        'TV Pairing PIN: $_localPin',
+        Icons.pin_rounded,
+        _localFingerprint.isNotEmpty
+            ? 'SHA-256: $_localFingerprint • Select to rotate'
+            : 'Enter this PIN on Phone to pair directly'
+      ),
+      (
+        _authenticated ? 'PC Hub Authenticated' : 'Pair PC Hub',
+        _authenticated ? Icons.verified_user_rounded : Icons.lan_rounded,
+        _hub != null ? _hub!.name : 'Select to pair with PC'
       ),
       ('Controller Mode', Icons.touch_app_rounded, 'Switch to touch & remote UI'),
     ];

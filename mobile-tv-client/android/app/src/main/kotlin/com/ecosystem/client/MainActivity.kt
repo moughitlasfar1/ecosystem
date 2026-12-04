@@ -39,6 +39,7 @@ class MainActivity : FlutterActivity() {
     private var pendingUploadResult: MethodChannel.Result? = null
     private var pendingUploadBaseUrl: String = ""
     private var pendingUploadTarget: String = "pc"
+    private var pendingUploadAuthToken: String = ""
     private val mainHandler = Handler(Looper.getMainLooper())
     private val uploadClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -61,6 +62,11 @@ class MainActivity : FlutterActivity() {
                 }
 
                 "startClipboardService" -> {
+                    val deviceId = call.argument<String>("deviceId")
+                    val privateSeedB64 = call.argument<String>("privateSeedB64")
+                    if (!deviceId.isNullOrBlank()) {
+                        EcosystemClipboardService.syncIdentity(this, deviceId, privateSeedB64)
+                    }
                     val intent = Intent(this, EcosystemClipboardService::class.java)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         startForegroundService(intent)
@@ -70,6 +76,14 @@ class MainActivity : FlutterActivity() {
                     result.success(true)
                 }
 
+                "getLocalServerInfo" -> {
+                    result.success(EcosystemClipboardService.getLocalServerInfo(this))
+                }
+
+                "rotateLocalPin" -> {
+                    result.success(EcosystemClipboardService.rotateLocalPin(this))
+                }
+
                 "configureBackgroundLink" -> {
                     val role = call.argument<String>("role") ?: "pc"
                     val wsUrl = call.argument<String>("wsUrl") ?: ""
@@ -77,6 +91,7 @@ class MainActivity : FlutterActivity() {
                     val port = call.argument<Int>("port") ?: 8900
                     val deviceId = call.argument<String>("deviceId") ?: "phone-bg"
                     val peerName = call.argument<String>("peerName") ?: "Ecosystem Peer"
+                    val privateSeedB64 = call.argument<String>("privateSeedB64")
 
                     EcosystemClipboardService.savePeerConfig(
                         this,
@@ -85,7 +100,8 @@ class MainActivity : FlutterActivity() {
                         host = host,
                         port = port,
                         deviceId = deviceId,
-                        peerName = peerName
+                        peerName = peerName,
+                        privateSeedB64 = privateSeedB64
                     )
                     result.success(true)
                 }
@@ -98,14 +114,20 @@ class MainActivity : FlutterActivity() {
                 "pickAndUploadFile" -> {
                     val baseUrl = call.argument<String>("baseUrl") ?: ""
                     val target = call.argument<String>("target") ?: "pc"
+                    val authToken = call.argument<String>("authToken") ?: ""
                     if (baseUrl.isBlank()) {
-                        result.error("NO_HOST", "Not connected to PC Hub", null)
+                        result.error("NO_HOST", "Not connected to peer", null)
+                        return@setMethodCallHandler
+                    }
+                    if (authToken.isBlank()) {
+                        result.error("UNAUTHENTICATED", "Pair and authenticate with peer before transferring files", null)
                         return@setMethodCallHandler
                     }
                     pendingUploadResult?.error("CANCELLED", "Replaced by new picker", null)
                     pendingUploadResult = result
                     pendingUploadBaseUrl = baseUrl.trimEnd('/')
                     pendingUploadTarget = target
+                    pendingUploadAuthToken = authToken
 
                     val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
@@ -171,6 +193,7 @@ class MainActivity : FlutterActivity() {
 
         val baseUrl = pendingUploadBaseUrl
         val target = pendingUploadTarget
+        val authToken = pendingUploadAuthToken
 
         Thread {
             try {
@@ -190,7 +213,11 @@ class MainActivity : FlutterActivity() {
                     }
                 }
 
-                val request = Request.Builder().url(url).post(body).build()
+                val request = Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer $authToken")
+                    .post(body)
+                    .build()
                 uploadClient.newCall(request).execute().use { resp ->
                     val respText = resp.body?.string() ?: ""
                     mainHandler.post {
