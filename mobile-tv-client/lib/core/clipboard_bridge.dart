@@ -261,6 +261,20 @@ class PlatformBridge {
     } catch (_) {}
   }
 
+  Future<bool> startContinuityMic() async {
+    try {
+      return await _channel.invokeMethod<bool>('startContinuityMic') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> stopContinuityMic() async {
+    try {
+      await _channel.invokeMethod('stopContinuityMic');
+    } catch (_) {}
+  }
+
   Future<void> dispose() async {
     await _localPeerMsgController.close();
     await _sharedFilesController.close();

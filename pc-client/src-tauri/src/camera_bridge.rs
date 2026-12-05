@@ -10,6 +10,8 @@ use std::sync::Mutex;
 pub struct CameraStatus {
     pub active: bool,
     pub facing: String,
+    pub rotation: u32,
+    pub mirror: bool,
     pub v4l2_device: Option<String>,
     pub v4l2_ready: bool,
     pub frames_received: u64,
@@ -45,6 +47,8 @@ pub struct CameraBridgeManager {
     active: AtomicBool,
     stream_gen: AtomicU64,
     facing: Mutex<String>,
+    rotation: std::sync::atomic::AtomicU32,
+    mirror: AtomicBool,
     v4l2_device: Mutex<Option<String>>,
     frames_received: AtomicU64,
     ffmpeg_stdin: Mutex<Option<ChildStdin>>,
@@ -64,6 +68,8 @@ impl CameraBridgeManager {
             active: AtomicBool::new(false),
             stream_gen: AtomicU64::new(0),
             facing: Mutex::new("back".to_string()),
+            rotation: std::sync::atomic::AtomicU32::new(90),
+            mirror: AtomicBool::new(false),
             v4l2_device: Mutex::new(detect_v4l2loopback_device()),
             frames_received: AtomicU64::new(0),
             ffmpeg_stdin: Mutex::new(None),
@@ -95,15 +101,30 @@ impl CameraBridgeManager {
         CameraStatus {
             active: self.active.load(Ordering::SeqCst),
             facing: self.current_facing(),
+            rotation: self.rotation.load(Ordering::SeqCst),
+            mirror: self.mirror.load(Ordering::SeqCst),
             v4l2_ready: dev.is_some(),
             v4l2_device: dev,
             frames_received: self.frames_received.load(Ordering::SeqCst),
         }
     }
 
-    pub fn begin_incoming_stream(&self, width: u32, height: u32, fps: u32) -> u64 {
+    pub fn begin_incoming_stream(
+        &self,
+        width: u32,
+        height: u32,
+        fps: u32,
+        rotation: u32,
+        mirror: bool,
+    ) -> u64 {
         self.end_incoming_stream();
-        let gen = self.stream_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen_id = self.stream_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let rot = match rotation {
+            90 | 180 | 270 => rotation,
+            _ => 0,
+        };
+        self.rotation.store(rot, Ordering::SeqCst);
+        self.mirror.store(mirror, Ordering::SeqCst);
         self.frames_received.store(0, Ordering::SeqCst);
         self.active.store(true, Ordering::SeqCst);
 
@@ -114,8 +135,23 @@ impl CameraBridgeManager {
 
         #[cfg(target_os = "linux")]
         if let Some(v4l2_dev) = dev {
-            let size_arg = format!("{}x{}", width.clamp(160, 1920), height.clamp(120, 1080));
+            let mut vf_parts: Vec<&str> = Vec::new();
+            match rot {
+                90 => vf_parts.push("transpose=1"),
+                180 => {
+                    vf_parts.push("transpose=1");
+                    vf_parts.push("transpose=1");
+                }
+                270 => vf_parts.push("transpose=2"),
+                _ => {}
+            }
+            if mirror {
+                vf_parts.push("hflip");
+            }
+            vf_parts.push("format=yuv420p");
+            let vf_arg = vf_parts.join(",");
             let fps_arg = fps.clamp(5, 60).to_string();
+            let _ = (width, height);
             match Command::new("ffmpeg")
                 .args([
                     "-hide_banner",
@@ -127,10 +163,8 @@ impl CameraBridgeManager {
                     &fps_arg,
                     "-i",
                     "pipe:0",
-                    "-s",
-                    &size_arg,
-                    "-pix_fmt",
-                    "yuv420p",
+                    "-vf",
+                    &vf_arg,
                     "-f",
                     "v4l2",
                     &v4l2_dev,
@@ -149,8 +183,8 @@ impl CameraBridgeManager {
                         *g = Some(child);
                     }
                     println!(
-                        "[Ecosystem][Camera] Streaming Continuity Camera into virtual webcam {} ({} @ {}fps)",
-                        v4l2_dev, size_arg, fps_arg
+                        "[Ecosystem][Camera] Streaming upright Continuity Camera into {} (rot={}°, mirror={}, {}fps)",
+                        v4l2_dev, rot, mirror, fps_arg
                     );
                 }
                 Err(err) => {
@@ -159,14 +193,15 @@ impl CameraBridgeManager {
             }
         } else {
             println!(
-                "[Ecosystem][Camera] Preview mode active (load v4l2loopback via tools/linux/setup_v4l2loopback.sh for /dev/video10)"
+                "[Ecosystem][Camera] Preview mode active (rot={}°, mirror={}; load v4l2loopback for /dev/video10)",
+                rot, mirror
             );
         }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (width, height, fps);
         }
-        gen
+        gen_id
     }
 
     pub fn end_incoming_stream_if_gen(&self, gen: u64) {

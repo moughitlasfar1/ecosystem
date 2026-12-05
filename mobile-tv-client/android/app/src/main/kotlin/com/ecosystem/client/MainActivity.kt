@@ -36,6 +36,7 @@ class MainActivity : FlutterActivity() {
     private var pendingPickResult: MethodChannel.Result? = null
     private var pendingCameraResult: MethodChannel.Result? = null
     private var pendingCameraFacing: String = "back"
+    private var pendingMicResult: MethodChannel.Result? = null
     private val pendingSharedPaths = mutableListOf<String>()
     private val pendingSharedTexts = mutableListOf<Map<String, String>>()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -259,6 +260,29 @@ class MainActivity : FlutterActivity() {
                     result.success(true)
                 }
 
+                "startContinuityMic" -> {
+                    val granted = ContextCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (!granted) {
+                        pendingMicResult?.success(false)
+                        pendingMicResult = result
+                        ActivityCompat.requestPermissions(
+                            this,
+                            arrayOf(Manifest.permission.RECORD_AUDIO),
+                            8903
+                        )
+                    } else {
+                        result.success(EcosystemClipboardService.startMicStream())
+                    }
+                }
+
+                "stopContinuityMic" -> {
+                    EcosystemClipboardService.stopMicStream()
+                    result.success(true)
+                }
+
                 else -> result.notImplemented()
             }
         }
@@ -285,6 +309,16 @@ class MainActivity : FlutterActivity() {
             if (granted) {
                 val ok = EcosystemClipboardService.startCameraStream(pendingCameraFacing)
                 cb?.success(ok)
+            } else {
+                cb?.success(false)
+            }
+        } else if (requestCode == 8903) {
+            val cb = pendingMicResult
+            pendingMicResult = null
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                cb?.success(EcosystemClipboardService.startMicStream())
             } else {
                 cb?.success(false)
             }

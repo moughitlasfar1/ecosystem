@@ -208,7 +208,8 @@ class ContinuityCameraStreamer(
             when (inner.optString("type")) {
                 "auth_result" -> {
                     if (inner.optBoolean("authenticated", false)) {
-                        Log.i(TAG, "Authenticated camera socket; sending stream_open(camera_in)")
+                        val (rot, mirror) = querySensorOrientation(facing)
+                        Log.i(TAG, "Authenticated camera socket; sending stream_open(camera_in, rot=$rot, mirror=$mirror)")
                         sendEncrypted(
                             ws,
                             ch,
@@ -220,6 +221,8 @@ class ContinuityCameraStreamer(
                                 .put("width", requestedWidth)
                                 .put("height", requestedHeight)
                                 .put("fps", fps)
+                                .put("rotation", rot)
+                                .put("mirror", mirror)
                                 .toString()
                         )
                     } else {
@@ -237,6 +240,27 @@ class ContinuityCameraStreamer(
         } catch (e: Exception) {
             Log.e(TAG, "Camera control error: ${e.message}", e)
             stop()
+        }
+    }
+
+    private fun querySensorOrientation(lensFacing: String): Pair<Int, Boolean> {
+        return try {
+            val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val targetFacing = if (lensFacing == "front") {
+                CameraCharacteristics.LENS_FACING_FRONT
+            } else {
+                CameraCharacteristics.LENS_FACING_BACK
+            }
+            for (id in manager.cameraIdList) {
+                val chars = manager.getCameraCharacteristics(id)
+                if (chars.get(CameraCharacteristics.LENS_FACING) == targetFacing) {
+                    val rot = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+                    return Pair(rot, lensFacing == "front")
+                }
+            }
+            Pair(90, lensFacing == "front")
+        } catch (_: Exception) {
+            Pair(90, lensFacing == "front")
         }
     }
 

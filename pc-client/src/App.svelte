@@ -522,12 +522,27 @@
     await refreshStatus();
   }
 
+  async function toggleMic() {
+    try {
+      if (status?.mic?.active) {
+        await invoke('stop_continuity_mic');
+        showToast('Continuity Mic stopped');
+      } else {
+        await invoke('start_continuity_mic');
+        showToast('Created "Ecosystem_Mic" virtual microphone — requesting Phone mic');
+      }
+      await refreshStatus();
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
   async function toggleSidecarDisplay() {
     if (status?.display_stream?.active) {
       await invoke('stop_display_stream');
       showToast('Sidecar display stream stopped');
     } else {
-      await invoke('start_display_stream', { fps: 10, quality: 72 });
+      await invoke('start_display_stream', { fps: 30, quality: 75 });
       showToast('Sidecar display streaming — open Sidecar Display on Phone');
     }
     await refreshStatus();
@@ -607,9 +622,28 @@
         }
       }
     }, 120);
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'u') {
+        e.preventDefault();
+        if (ucPointerLocked) {
+          releaseUniversalControl();
+        } else {
+          activeTab = 'studio';
+          setTimeout(() => {
+            const pad = document.querySelector('.uc-pad') as HTMLElement | null;
+            if (pad) {
+              pad.focus();
+              engageUniversalControl(pad);
+            }
+          }, 40);
+        }
+      }
+    };
+    window.addEventListener('keydown', onGlobalKey);
     return () => {
       clearInterval(timer);
       clearInterval(camTimer);
+      window.removeEventListener('keydown', onGlobalKey);
     };
   });
 </script>
@@ -703,7 +737,7 @@
             </svg>
           </div>
           <div class="device-title">This PC</div>
-          <div class="device-sub">Hub · v{status?.app_version ?? '0.7.0'} · FP {formatFp(status?.fingerprint)}</div>
+          <div class="device-sub">Hub · v{status?.app_version ?? '0.8.0'} · FP {formatFp(status?.fingerprint)}</div>
           <div class="device-badge badge-indigo">
             {status?.input_ready ? 'Hosting · libei' : 'Hosting'}
           </div>
@@ -1085,6 +1119,27 @@
           </div>
         </div>
 
+        <!-- Continuity Microphone (PipeWire Virtual Mic) -->
+        <div class="surface-card">
+          <div class="card-top">
+            <h3>Continuity Microphone</h3>
+            <span class="device-badge badge-indigo">
+              {status?.mic?.active ? `Live · ${status.mic.chunks_received} pkts` : 'Idle'}
+            </span>
+          </div>
+          <p class="muted-copy">
+            Creates an <strong>{status?.mic?.source_name ?? 'Ecosystem_Mic'}</strong> input in PipeWire and streams encrypted 48 kHz mono audio from your Phone mic to Zoom, Discord, or OBS.
+          </p>
+          <div class="pill-row" style="margin-top: 8px;">
+            <button
+              class={status?.mic?.active ? 'btn-coral-sm' : 'btn-primary-sm'}
+              onclick={toggleMic}
+            >
+              {status?.mic?.active ? 'Stop Virtual Mic' : 'Start Phone Mic'}
+            </button>
+          </div>
+        </div>
+
         <!-- Continuity Camera (v4l2loopback) -->
         <div class="surface-card">
           <div class="card-top">
@@ -1095,7 +1150,7 @@
           </div>
           <p class="muted-copy">
             {#if status?.camera?.v4l2_ready}
-              Virtual webcam <strong>{status.camera.v4l2_device}</strong> ready for OBS, Zoom, and browsers ({status.camera.frames_received} frames).
+              Virtual webcam <strong>{status.camera.v4l2_device}</strong> ready for OBS, Zoom, and browsers ({status.camera.frames_received} frames · {status.camera.rotation ?? 0}°).
             {:else}
               Run <code>bash tools/linux/setup_v4l2loopback.sh</code> once to expose <code>/dev/video10</code> to OBS/Zoom/Browser.
             {/if}
@@ -1112,7 +1167,14 @@
             </button>
           </div>
           {#if cameraPreview}
-            <img src={cameraPreview} alt="Continuity Camera Live" class="preview-img" style="margin-top: 10px;" />
+            <div style="margin-top: 10px; overflow: hidden; border-radius: 16px; display: flex; justify-content: center; background: #141320;">
+              <img
+                src={cameraPreview}
+                alt="Continuity Camera Live"
+                class="preview-img"
+                style={`transform: rotate(${status?.camera?.rotation ?? 0}deg)${status?.camera?.mirror ? ' scaleX(-1)' : ''}; max-height: 260px; object-fit: contain;`}
+              />
+            </div>
           {/if}
         </div>
 
@@ -1121,11 +1183,11 @@
           <div class="card-top">
             <h3>Universal Control</h3>
             <span class="device-badge badge-indigo">
-              {ucPointerLocked ? `Controlling ${ucTarget.toUpperCase()}` : 'Ready'}
+              {ucPointerLocked ? `Controlling ${ucTarget.toUpperCase()}` : 'Ctrl+Shift+U'}
             </span>
           </div>
           <p class="muted-copy">
-            Capture your PC mouse & keyboard to drive your Phone or Android TV seamlessly. Press <strong>Esc</strong> to return to PC.
+            Capture your PC mouse & keyboard to drive your Phone or Android TV seamlessly with a live floating cursor on Phone. Press <strong>Ctrl+Shift+U</strong> anywhere or <strong>Esc</strong> to return.
           </p>
           <div class="pill-row" style="margin-top: 6px; align-items: center;">
             <div class="mode-seg">
@@ -1166,11 +1228,13 @@
           <div class="card-top">
             <h3>Sidecar Display</h3>
             <span class="device-badge badge-indigo">
-              {status?.display_stream?.active ? `Live · ${status.display_stream.fps} fps` : 'Standby'}
+              {status?.display_stream?.active
+                ? `Live · ${status.display_stream.fps} fps · ${status.display_stream.backend ?? 'pipewire'}`
+                : 'Standby · 30–60 fps'}
             </span>
           </div>
           <p class="muted-copy">
-            Stream your KDE Plasma desktop over the encrypted LAN channel to your Phone and control it with direct touch gestures.
+            Stream your KDE Plasma desktop over the encrypted LAN channel via XDG Portal PipeWire ScreenCast (with Spectacle fallback) and control it with direct touch gestures.
           </p>
           <div class="pill-row" style="margin-top: 10px;">
             <button
@@ -1300,6 +1364,9 @@
         <div>
           <div class="eyebrow">ENCRYPTION & ACCESS</div>
           <h2>Security & alerts</h2>
+          <div class="file-meta" style="margin-top: 4px;">
+            Identity Keyring: <strong>{status?.keyring_backend ?? 'file-0600'}</strong> · FP {formatFp(status?.fingerprint)}
+          </div>
         </div>
         {#if status?.pairing_open}
           <button class="btn-coral-sm" onclick={disablePairingMode}>

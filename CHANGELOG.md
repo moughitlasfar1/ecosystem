@@ -2,6 +2,23 @@
 
 All notable changes to Ecosystem are documented in this file.
 
+## [0.8.0] - 2026-12-05
+
+### Wireless Continuity Microphone (`Ecosystem_Mic`) & Upright Webcam
+- Added `mic_bridge.rs` creating a PipeWire virtual microphone (`Ecosystem_Mic` via `module-null-sink` + `module-remap-source`) fed by `pacat`, and `ContinuityMicStreamer.kt` capturing 48 kHz mono `VOICE_COMMUNICATION` audio over AEAD-encrypted `mic_in` WebSockets.
+- Upgraded `ContinuityCameraStreamer.kt` to report Android `CameraCharacteristics.SENSOR_ORIENTATION` (`rotation` + `mirror`) in `stream_open`, applied automatically to `ffmpeg` (`/dev/video10`) and the PC Hub preview so the webcam is always upright.
+
+### Smooth 30–60 fps PipeWire Sidecar Display
+- Upgraded `screen_bridge.rs` to use the XDG Desktop Portal ScreenCast (`ashpd::desktop::screencast`) + GStreamer `pipewiresrc` pipeline for low-latency 30–60 fps desktop mirroring, with automatic KDE `spectacle` fallback.
+
+### Universal Control Floating Cursor & Global Hotkey
+- Added a live floating cursor indicator on the Phone screen driven by `universal_control_state` normalized coordinates.
+- Added a `Ctrl+Shift+U` shortcut in the PC Hub to jump straight into Universal Control from any tab.
+
+### Security & Polish Pack
+- Upgraded `pairing.rs` to store and retrieve the PC Hub Ed25519 identity key via KDE KWallet / FreeDesktop Secret Service (`secret-tool`), with graceful fallback to `0600` local key files and a live keyring badge in the Security tab.
+- Added AEAD-encrypted `cast_out` binary media streaming over `:8900` (`stream_open { stream_kind: "cast_out", token }`) alongside existing `/media/:token` playback.
+
 ## [0.7.0] - 2026-12-05
 
 ### PipeWire Virtual Audio Sink (AirPlay-Style Routing)

@@ -23,10 +23,12 @@ pub const DEFAULT_PC_CAPS: &[&str] = &[
     "clipboard",
     "clipboard_image",
     "display_stream",
+    "encrypted_cast",
     "files.v2",
     "handoff",
     "input",
     "media_control",
+    "mic_stream",
     "notifications",
     "tv_adb",
     "universal_control",
@@ -343,6 +345,17 @@ pub enum EcosystemEvent {
         target: Option<String>,
     },
 
+    #[serde(rename = "mic_stream_control")]
+    MicStreamControl {
+        action: String,
+        #[serde(default = "default_audio_sample_rate")]
+        sample_rate: u32,
+        #[serde(default = "default_mic_channels")]
+        channels: u16,
+        #[serde(default = "default_audio_encoding")]
+        encoding: String,
+    },
+
     #[serde(rename = "camera_stream_control")]
     CameraStreamControl {
         action: String,
@@ -380,6 +393,12 @@ pub enum EcosystemEvent {
         height: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         fps: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rotation: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mirror: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
     },
 
     #[serde(rename = "universal_control_state")]
@@ -432,6 +451,10 @@ fn default_audio_sample_rate() -> u32 {
 
 fn default_audio_channels() -> u16 {
     2
+}
+
+fn default_mic_channels() -> u16 {
+    1
 }
 
 fn default_audio_encoding() -> String {

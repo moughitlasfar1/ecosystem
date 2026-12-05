@@ -168,7 +168,7 @@ class _SidecarScreenState extends State<SidecarScreen> {
             EcosystemMessage.streamOpen(
               deviceId: widget.deviceId,
               streamKind: 'screen_out',
-              fps: 10,
+              fps: 30,
             ),
           );
           if (mounted) setState(() => _status = 'Receiving encrypted frames...');

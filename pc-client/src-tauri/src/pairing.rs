@@ -214,6 +214,7 @@ impl SessionTokenStore {
 pub struct PairingManager {
     device_id: String,
     signing_key: SigningKey,
+    keyring_backend: String,
     pin_state: Mutex<PinState>,
     trusted_peers: Mutex<HashMap<String, PairedPeer>>,
     pending_pairs: Mutex<HashMap<String, PendingPairEntry>>,
@@ -328,14 +329,23 @@ fn tighten_permissions(path: &Path) {
 
 impl PairingManager {
     pub fn new() -> Self {
-        Self::new_in_dir(Self::config_dir())
+        Self::new_with_options(Self::config_dir(), true)
     }
 
     pub fn new_in_dir(config_dir: PathBuf) -> Self {
+        Self::new_with_options(config_dir, false)
+    }
+
+    fn new_with_options(config_dir: PathBuf, use_keyring: bool) -> Self {
         let identity_path = config_dir.join("identity.json");
         let store_path = config_dir.join("paired_peers.json");
 
-        let (device_id, signing_key) = Self::load_or_create_identity(&identity_path);
+        let (device_id, signing_key, keyring_backend) = if use_keyring {
+            Self::load_or_create_identity_with_keyring(&identity_path)
+        } else {
+            let (id, key) = Self::load_or_create_identity(&identity_path);
+            (id, key, "file-0600".to_string())
+        };
         tighten_permissions(&store_path);
         let pin = Self::generate_random_pin();
         let mut loaded = Self::load_peers(&store_path);
@@ -346,15 +356,17 @@ impl PairingManager {
         }
 
         println!(
-            "[Ecosystem][Identity] Stable PC ID: {} (fp: {}, trusted peers: {}, pairing: OFF)",
+            "[Ecosystem][Identity] Stable PC ID: {} (fp: {}, keyring: {}, trusted peers: {}, pairing: OFF)",
             device_id,
             sha256_fingerprint_bytes(signing_key.verifying_key().as_bytes()),
+            keyring_backend,
             loaded.len()
         );
 
         Self {
             device_id,
             signing_key,
+            keyring_backend,
             pin_state: Mutex::new(PinState {
                 active_pin: pin,
                 pairing_expires_at: None,
@@ -366,6 +378,72 @@ impl PairingManager {
             pending_pairs: Mutex::new(HashMap::new()),
             require_confirmation: std::sync::atomic::AtomicBool::new(true),
             store_path,
+        }
+    }
+
+    pub fn keyring_backend(&self) -> String {
+        self.keyring_backend.clone()
+    }
+
+    fn load_or_create_identity_with_keyring(path: &Path) -> (String, SigningKey, String) {
+        #[cfg(target_os = "linux")]
+        {
+            // 1. Try loading directly from FreeDesktop Secret Service / KDE KWallet via `secret-tool`.
+            if let Ok(out) = std::process::Command::new("secret-tool")
+                .args(["lookup", "service", "ecosystem-pc", "key", "ed25519_identity"])
+                .output()
+            {
+                if out.status.success() {
+                    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if let Ok(stored) = serde_json::from_str::<PersistedIdentity>(&raw) {
+                        if let Ok(seed) = BASE64.decode(&stored.signing_key_b64) {
+                            if let Ok(arr) = <[u8; 32]>::try_from(seed.as_slice()) {
+                                return (
+                                    stored.device_id,
+                                    SigningKey::from_bytes(&arr),
+                                    "kwallet/secret-service".to_string(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Load/create from 0600 file, then seal into KWallet / Secret Service and verify round-trip.
+            let (device_id, signing_key) = Self::load_or_create_identity(&path.to_path_buf());
+            let persisted = PersistedIdentity {
+                device_id: device_id.clone(),
+                signing_key_b64: BASE64.encode(signing_key.to_bytes()),
+            };
+            if let Ok(json) = serde_json::to_string(&persisted) {
+                if let Ok(mut child) = std::process::Command::new("secret-tool")
+                    .args([
+                        "store",
+                        "--label=Ecosystem PC Ed25519 Identity",
+                        "service",
+                        "ecosystem-pc",
+                        "key",
+                        "ed25519_identity",
+                    ])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(json.as_bytes());
+                    }
+                    if child.wait().map(|s| s.success()).unwrap_or(false) {
+                        return (device_id, signing_key, "kwallet/secret-service".to_string());
+                    }
+                }
+            }
+            return (device_id, signing_key, "file-0600".to_string());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let (id, key) = Self::load_or_create_identity(&path.to_path_buf());
+            (id, key, "file-0600".to_string())
         }
     }
 

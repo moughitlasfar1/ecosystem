@@ -148,6 +148,7 @@ def check_sync(
         "notification_action",
         "media_control",
         "audio_stream_control",
+        "mic_stream_control",
         "camera_stream_control",
         "display_stream_control",
         "stream_open",

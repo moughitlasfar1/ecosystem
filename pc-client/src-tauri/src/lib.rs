@@ -4,6 +4,7 @@ pub mod clipboard_watcher;
 pub mod desktop_notify;
 pub mod discovery;
 pub mod media_server;
+pub mod mic_bridge;
 pub mod mpris_bridge;
 pub mod network_listener;
 pub mod pairing;
@@ -28,6 +29,7 @@ use crate::audio_bridge::AudioSinkStatus;
 use crate::camera_bridge::CameraStatus;
 use crate::discovery::DiscoveryAdvertiser;
 use crate::media_server::{MediaRegistry, SharedFileEntry};
+use crate::mic_bridge::MicStatus;
 use crate::mpris_bridge::MediaStateInfo;
 use crate::network_listener::{HandoffItem, MirroredNotification, ServiceState};
 use crate::pairing::{
@@ -68,6 +70,7 @@ pub struct HubStatus {
     pub display_backend: String,
     pub input_ready: bool,
     pub fingerprint: String,
+    pub keyring_backend: String,
     pub pairing_open: bool,
     pub pairing_remaining_secs: u64,
     pub pairing_pin: String,
@@ -78,6 +81,7 @@ pub struct HubStatus {
     pub recent_handoffs: Vec<HandoffItem>,
     pub current_media: Option<MediaStateInfo>,
     pub audio_sink: AudioSinkStatus,
+    pub mic: MicStatus,
     pub camera: CameraStatus,
     pub display_stream: DisplayStreamStatus,
     pub universal_control: UniversalControlInfo,
@@ -129,6 +133,7 @@ fn get_hub_status(ctx: State<'_, AppContext>) -> HubStatus {
         display_backend: ctx.service_state.display_backend.clone(),
         input_ready: ctx.service_state.is_input_ready(),
         fingerprint,
+        keyring_backend: ctx.pairing.keyring_backend(),
         pairing_open,
         pairing_remaining_secs: remaining,
         pairing_pin: pin,
@@ -139,6 +144,7 @@ fn get_hub_status(ctx: State<'_, AppContext>) -> HubStatus {
         recent_handoffs: ctx.service_state.list_handoffs(),
         current_media: ctx.service_state.current_media(),
         audio_sink: ctx.service_state.audio.status(),
+        mic: ctx.service_state.mic.status(),
         camera: ctx.service_state.camera.status(),
         display_stream: ctx.service_state.screen.status(),
         universal_control: ctx.service_state.universal_control.status(),
@@ -360,6 +366,41 @@ fn stop_audio_sink(ctx: State<'_, AppContext>) -> AudioSinkStatus {
         let _ = ctx.outbound_tx.send(json);
     }
     ctx.service_state.audio.status()
+}
+
+#[tauri::command]
+fn start_continuity_mic(ctx: State<'_, AppContext>) -> MicStatus {
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::MicStreamControl {
+            action: "start".to_string(),
+            sample_rate: mic_bridge::MIC_SAMPLE_RATE,
+            channels: mic_bridge::MIC_CHANNELS,
+            encoding: "pcm_s16le".to_string(),
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&env) {
+        let _ = ctx.outbound_tx.send(json);
+    }
+    ctx.service_state.mic.status()
+}
+
+#[tauri::command]
+fn stop_continuity_mic(ctx: State<'_, AppContext>) -> MicStatus {
+    ctx.service_state.mic.end_incoming_stream();
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::MicStreamControl {
+            action: "stop".to_string(),
+            sample_rate: mic_bridge::MIC_SAMPLE_RATE,
+            channels: mic_bridge::MIC_CHANNELS,
+            encoding: "pcm_s16le".to_string(),
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&env) {
+        let _ = ctx.outbound_tx.send(json);
+    }
+    ctx.service_state.mic.status()
 }
 
 #[tauri::command]
@@ -796,6 +837,8 @@ pub fn run() {
             control_pc_media,
             start_audio_sink,
             stop_audio_sink,
+            start_continuity_mic,
+            stop_continuity_mic,
             start_continuity_camera,
             stop_continuity_camera,
             switch_camera_lens,

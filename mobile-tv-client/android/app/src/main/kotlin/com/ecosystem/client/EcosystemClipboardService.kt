@@ -93,6 +93,14 @@ class EcosystemClipboardService : Service() {
             instance?.cameraStreamer?.switchLens()
         }
 
+        fun startMicStream(): Boolean {
+            return instance?.startContinuityMic(48000, 1) ?: false
+        }
+
+        fun stopMicStream() {
+            instance?.stopContinuityMic()
+        }
+
         fun currentDeviceId(context: Context): String {
             return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .getString(KEY_DEVICE_ID, "android-peer") ?: "android-peer"
@@ -216,6 +224,7 @@ class EcosystemClipboardService : Service() {
     private var localServer: LocalPeerServer? = null
     private var audioPlayer: AudioStreamPlayer? = null
     private var cameraStreamer: ContinuityCameraStreamer? = null
+    private var micStreamer: ContinuityMicStreamer? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -414,6 +423,7 @@ class EcosystemClipboardService : Service() {
         releaseNetworkLocks()
         stopAudioStream()
         stopContinuityCamera()
+        stopContinuityMic()
         localServer?.stop()
         localServer = null
         clipboardManager.removePrimaryClipChangedListener(clipListener)
@@ -582,10 +592,12 @@ class EcosystemClipboardService : Service() {
                     "clipboard",
                     "clipboard_image",
                     "display_stream",
+                    "encrypted_cast",
                     "files.v2",
                     "handoff",
                     "input",
                     "media_control",
+                    "mic_stream",
                     "notifications",
                     "universal_control"
                 )
@@ -605,7 +617,7 @@ class EcosystemClipboardService : Service() {
                     .put("client_nonce", CryptoPrimitives.encodeBase64(cliNonce))
                     .put("proto", JSONObject().put("major", 1).put("minor", 1))
                     .put("caps", JSONArray(myCaps))
-                    .put("app_version", "0.7.0")
+                    .put("app_version", "0.8.0")
                     .toString()
                 ws.send(kex)
 
@@ -752,6 +764,18 @@ class EcosystemClipboardService : Service() {
                     }
                 }
 
+                "mic_stream_control" -> {
+                    if (!state.authenticated || isRunningOnTv()) return
+                    when (obj.optString("action", "")) {
+                        "start" -> {
+                            val sr = obj.optInt("sample_rate", 48000)
+                            val chs = obj.optInt("channels", 1)
+                            startContinuityMic(sr, chs)
+                        }
+                        "stop" -> stopContinuityMic()
+                    }
+                }
+
                 "launch_app" -> {
                     if (!state.authenticated) return
                     val pkg = obj.optString("package_name", "")
@@ -824,6 +848,34 @@ class EcosystemClipboardService : Service() {
     private fun stopContinuityCamera() {
         cameraStreamer?.stop()
         cameraStreamer = null
+    }
+
+    @Synchronized
+    private fun startContinuityMic(sampleRate: Int, channels: Int): Boolean {
+        if (micStreamer?.isRunning() == true) return true
+        val pcUrl = peers["pc"]?.currentUrl
+            ?: getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString("pc_ws_url", null)
+            ?: return false
+        stopContinuityMic()
+        val streamer = ContinuityMicStreamer(
+            context = this,
+            wsUrl = pcUrl,
+            deviceId = currentDeviceId(this),
+            securityStore = securityStore,
+            sampleRate = sampleRate,
+            channels = channels
+        )
+        val ok = streamer.start()
+        if (ok) {
+            micStreamer = streamer
+        }
+        return ok
+    }
+
+    @Synchronized
+    private fun stopContinuityMic() {
+        micStreamer?.stop()
+        micStreamer = null
     }
 
     private fun ensureNotificationChannel() {

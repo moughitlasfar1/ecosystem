@@ -244,6 +244,15 @@ def main() -> int:
             "target": "phone",
         },
         {
+            "type": "mic_stream_control",
+            "device_id": "pc-1",
+            "timestamp": 1700000000010,
+            "action": "start",
+            "sample_rate": 48000,
+            "channels": 1,
+            "encoding": "pcm_s16le",
+        },
+        {
             "type": "camera_stream_control",
             "device_id": "pc-1",
             "timestamp": 1700000000010,

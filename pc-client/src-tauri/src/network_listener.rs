@@ -23,6 +23,7 @@ use crate::camera_bridge::CameraBridgeManager;
 use crate::clipboard_watcher;
 use crate::desktop_notify;
 use crate::media_server::MediaRegistry;
+use crate::mic_bridge::MicBridgeManager;
 use crate::mpris_bridge::{self, MediaStateInfo};
 use crate::pairing::{
     generate_challenge_nonce, FileConsentMode, PairingManager, SessionTokenStore,
@@ -109,6 +110,7 @@ pub struct ServiceState {
     pub handoffs: Mutex<VecDeque<HandoffItem>>,
     pub current_media: Arc<Mutex<Option<MediaStateInfo>>>,
     pub audio: Arc<AudioSinkManager>,
+    pub mic: Arc<MicBridgeManager>,
     pub camera: Arc<CameraBridgeManager>,
     pub screen: Arc<ScreenStreamManager>,
     pub universal_control: Arc<UniversalControlManager>,
@@ -363,6 +365,7 @@ impl ServiceState {
             handoffs: Mutex::new(VecDeque::with_capacity(MAX_RECENT_HANDOFFS)),
             current_media: Arc::new(Mutex::new(None)),
             audio: Arc::new(AudioSinkManager::new()),
+            mic: Arc::new(MicBridgeManager::new()),
             camera: Arc::new(CameraBridgeManager::new()),
             screen: Arc::new(ScreenStreamManager::new()),
             universal_control: Arc::new(UniversalControlManager::new()),
@@ -406,6 +409,7 @@ impl ServiceState {
             handoffs: Mutex::new(VecDeque::with_capacity(MAX_RECENT_HANDOFFS)),
             current_media: Arc::new(Mutex::new(None)),
             audio: Arc::new(AudioSinkManager::new()),
+            mic: Arc::new(MicBridgeManager::new()),
             camera: Arc::new(CameraBridgeManager::new()),
             screen: Arc::new(ScreenStreamManager::new()),
             universal_control: Arc::new(UniversalControlManager::new()),
@@ -450,6 +454,7 @@ impl ServiceState {
             handoffs: Mutex::new(VecDeque::with_capacity(MAX_RECENT_HANDOFFS)),
             current_media: Arc::new(Mutex::new(None)),
             audio: Arc::new(AudioSinkManager::new()),
+            mic: Arc::new(MicBridgeManager::new()),
             camera: Arc::new(CameraBridgeManager::new()),
             screen: Arc::new(ScreenStreamManager::new()),
             universal_control: Arc::new(UniversalControlManager::new()),
@@ -559,6 +564,7 @@ struct ConnectionAuth {
     pre_auth_permit: Option<OwnedSemaphorePermit>,
     bulk_upload: Option<ActiveBulkUpload>,
     camera_in_gen: Option<u64>,
+    mic_in_gen: Option<u64>,
 }
 
 impl ConnectionAuth {
@@ -588,6 +594,7 @@ impl ConnectionAuth {
                 pre_auth_permit,
                 bulk_upload: None,
                 camera_in_gen: None,
+                mic_in_gen: None,
             },
             eph_pub_bytes,
             eph_pub_b64,
@@ -735,6 +742,17 @@ async fn handle_connection(
                                     Ok(jpeg) => state.camera.push_jpeg_frame(&jpeg),
                                     Err(err) => {
                                         eprintln!("[Ecosystem][Camera] AEAD decrypt failed: {}", err);
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
+
+                            if auth.mic_in_gen.is_some() {
+                                match ch.open_bytes(frame_counter as u64, ct) {
+                                    Ok(pcm) => state.mic.push_pcm_chunk(&pcm),
+                                    Err(err) => {
+                                        eprintln!("[Ecosystem][Mic] AEAD decrypt failed: {}", err);
                                         break;
                                     }
                                 }
@@ -1096,13 +1114,17 @@ async fn handle_connection(
                                         }
                                     }
 
-                                    // Dedicated v0.7.0 encrypted real-time binary streams (`audio_out`, `camera_in`, `screen_out`)
+                                    // Dedicated v0.7/v0.8 encrypted real-time binary streams (`audio_out`, `mic_in`, `camera_in`, `screen_out`, `cast_out`)
                                     if let EcosystemEvent::StreamOpen {
                                         ref stream_kind,
+                                        sample_rate,
+                                        channels,
                                         width,
                                         height,
                                         fps,
-                                        ..
+                                        rotation,
+                                        mirror,
+                                        ref token,
                                     } = inner_env.event
                                     {
                                         let Some(authed_id) = auth.authenticated_device_id.clone() else {
@@ -1113,12 +1135,14 @@ async fn handle_connection(
                                         }
 
                                         if stream_kind == "camera_in" {
-                                            let gen = state.camera.begin_incoming_stream(
+                                            let gen_id = state.camera.begin_incoming_stream(
                                                 width.unwrap_or(1280),
                                                 height.unwrap_or(720),
                                                 fps.unwrap_or(30),
+                                                rotation.unwrap_or(90),
+                                                mirror.unwrap_or(false),
                                             );
-                                            auth.camera_in_gen = Some(gen);
+                                            auth.camera_in_gen = Some(gen_id);
                                             let ack = WireEnvelope::new(
                                                 state.device_id.clone(),
                                                 EcosystemEvent::Ack {
@@ -1135,6 +1159,61 @@ async fn handle_connection(
                                                 }
                                             }
                                             continue;
+                                        }
+
+                                        if stream_kind == "mic_in" {
+                                            let gen_id = state.mic.begin_incoming_stream(
+                                                sample_rate.unwrap_or(48_000),
+                                                channels.unwrap_or(1),
+                                            );
+                                            auth.mic_in_gen = Some(gen_id);
+                                            let ack = WireEnvelope::new(
+                                                state.device_id.clone(),
+                                                EcosystemEvent::Ack {
+                                                    ack_seq: inner_env.seq.unwrap_or(0),
+                                                    status: "ok".to_string(),
+                                                    error: None,
+                                                },
+                                            )
+                                            .with_ref(inner_env.id.clone());
+                                            if let Ok(aj) = serde_json::to_string(&ack) {
+                                                let ch = auth.channel.as_mut().unwrap();
+                                                if let Ok(w) = wrap_encrypted_envelope(&state.device_id, ch, &aj) {
+                                                    ws_write.send(Message::Text(w)).await?;
+                                                }
+                                            }
+                                            continue;
+                                        }
+
+                                        if stream_kind == "cast_out" {
+                                            let Some(tok) = token.as_deref() else {
+                                                break;
+                                            };
+                                            let Some(path) = state.media_registry.resolve_cast_path(tok) else {
+                                                break;
+                                            };
+                                            if let Ok(mut file) = std::fs::File::open(&path) {
+                                                let ch = auth.channel.as_mut().unwrap();
+                                                let mut buf = vec![0u8; 256 * 1024];
+                                                loop {
+                                                    let n = match file.read(&mut buf) {
+                                                        Ok(0) => break,
+                                                        Ok(n) => n,
+                                                        Err(_) => break,
+                                                    };
+                                                    let (c, ct) = match ch.seal_bytes(&buf[..n]) {
+                                                        Ok(v) => v,
+                                                        Err(_) => break,
+                                                    };
+                                                    let mut frame = Vec::with_capacity(4 + ct.len());
+                                                    frame.extend_from_slice(&(c as u32).to_be_bytes());
+                                                    frame.extend_from_slice(&ct);
+                                                    if ws_write.send(Message::Binary(frame)).await.is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            break;
                                         }
 
                                         if stream_kind == "audio_out" {
@@ -1308,7 +1387,7 @@ async fn handle_connection(
                         _ => {}
                     }
                 }
-                outbound = outbound_rx.recv(), if auth.bulk_upload.is_none() && auth.camera_in_gen.is_none() => {
+                outbound = outbound_rx.recv(), if auth.bulk_upload.is_none() && auth.camera_in_gen.is_none() && auth.mic_in_gen.is_none() => {
                     if let Some(authed_id) = auth.authenticated_device_id.as_deref() {
                         if !state.pairing.is_trusted(authed_id) {
                             break;
@@ -1343,8 +1422,11 @@ async fn handle_connection(
     }
     .await;
 
-    if let Some(gen) = auth.camera_in_gen.take() {
-        state.camera.end_incoming_stream_if_gen(gen);
+    if let Some(gen_id) = auth.camera_in_gen.take() {
+        state.camera.end_incoming_stream_if_gen(gen_id);
+    }
+    if let Some(gen_id) = auth.mic_in_gen.take() {
+        state.mic.end_incoming_stream_if_gen(gen_id);
     }
     if let Some(mut up) = auth.bulk_upload.take() {
         let _ = up.file.flush();
@@ -1820,6 +1902,7 @@ async fn process_envelope_async(
                 EcosystemEvent::NotificationAction { .. }
                 | EcosystemEvent::MediaState { .. }
                 | EcosystemEvent::AudioStreamControl { .. }
+                | EcosystemEvent::MicStreamControl { .. }
                 | EcosystemEvent::CameraStreamControl { .. }
                 | EcosystemEvent::UniversalControlState { .. } => {
                     let _ = state.outbound_tx.send(raw_json.to_string());

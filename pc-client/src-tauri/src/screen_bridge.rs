@@ -1,13 +1,13 @@
 use image::ImageFormat;
 use serde::Serialize;
-use std::io::Cursor;
-use std::process::Command;
+use std::io::{Cursor, Read};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::broadcast;
 
-/// Maximum Sidecar JPEG frame size (512 KiB) so binary AEAD frames stay comfortably under 1 MiB.
+/// Maximum Sidecar JPEG frame size (512 KiB) so binary AEAD frames stay well under 1 MiB.
 const MAX_SIDECAR_JPEG_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
@@ -15,14 +15,20 @@ pub struct DisplayStreamStatus {
     pub active: bool,
     pub fps: u32,
     pub quality: u32,
+    pub backend: String,
 }
 
-/// Sidecar / Second Screen capture loop for KDE Plasma Wayland (`spectacle`) with automatic
-/// downscaling and JPEG compression, feeding encrypted `screen_out` AEAD streams to Phone/Tablet.
+/// High-FPS Sidecar / Second Screen capture manager for Linux KDE Wayland.
+///
+/// Primary path: XDG Desktop Portal ScreenCast (`ashpd`) -> PipeWire node -> GStreamer
+/// `pipewiresrc ! videoconvert ! videoscale ! jpegenc ! fdsink` at 30-60 fps.
+/// Fallback path: KDE `spectacle` snapshot loop if portal is cancelled or GStreamer unavailable.
 pub struct ScreenStreamManager {
     active: Arc<AtomicBool>,
     fps: Arc<AtomicU32>,
     quality: Arc<AtomicU32>,
+    backend: Arc<Mutex<String>>,
+    gst_child: Arc<Mutex<Option<Child>>>,
     frame_tx: broadcast::Sender<Vec<u8>>,
 }
 
@@ -37,8 +43,10 @@ impl ScreenStreamManager {
         let (frame_tx, _) = broadcast::channel(4);
         Self {
             active: Arc::new(AtomicBool::new(false)),
-            fps: Arc::new(AtomicU32::new(8)),
-            quality: Arc::new(AtomicU32::new(72)),
+            fps: Arc::new(AtomicU32::new(30)),
+            quality: Arc::new(AtomicU32::new(74)),
+            backend: Arc::new(Mutex::new("idle".to_string())),
+            gst_child: Arc::new(Mutex::new(None)),
             frame_tx,
         }
     }
@@ -56,11 +64,16 @@ impl ScreenStreamManager {
             active: self.is_active(),
             fps: self.fps.load(Ordering::SeqCst),
             quality: self.quality.load(Ordering::SeqCst),
+            backend: self
+                .backend
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "idle".to_string()),
         }
     }
 
     pub fn start(&self, fps: u32, quality: u32) -> DisplayStreamStatus {
-        let clamped_fps = fps.clamp(1, 30);
+        let clamped_fps = fps.clamp(1, 60);
         let clamped_q = quality.clamp(30, 95);
         self.fps.store(clamped_fps, Ordering::SeqCst);
         self.quality.store(clamped_q, Ordering::SeqCst);
@@ -71,41 +84,233 @@ impl ScreenStreamManager {
 
         let active = Arc::clone(&self.active);
         let fps_ref = Arc::clone(&self.fps);
+        let q_ref = Arc::clone(&self.quality);
+        let backend_ref = Arc::clone(&self.backend);
+        let gst_child_ref = Arc::clone(&self.gst_child);
         let tx = self.frame_tx.clone();
 
         std::thread::Builder::new()
             .name("ecosystem-sidecar-capture".to_string())
             .spawn(move || {
+                #[cfg(target_os = "linux")]
+                {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build();
+                    if let Ok(rt) = rt {
+                        let portal_res = rt.block_on(open_screencast_pipewire_node());
+                        if let Ok((_session, node_id)) = portal_res {
+                            if let Ok(mut b) = backend_ref.lock() {
+                                *b = "pipewire-screencast".to_string();
+                            }
+                            let target_fps = fps_ref.load(Ordering::SeqCst).clamp(10, 60);
+                            let q = q_ref.load(Ordering::SeqCst).clamp(40, 90);
+                            println!(
+                                "[Ecosystem][Sidecar] PipeWire XDG ScreenCast active (node={}, {} fps)",
+                                node_id, target_fps
+                            );
+                            run_gstreamer_mjpeg_loop(
+                                node_id,
+                                target_fps,
+                                q,
+                                &active,
+                                &gst_child_ref,
+                                &tx,
+                            );
+                            if !active.load(Ordering::SeqCst) {
+                                if let Ok(mut b) = backend_ref.lock() {
+                                    *b = "idle".to_string();
+                                }
+                                return;
+                            }
+                        } else {
+                            eprintln!(
+                                "[Ecosystem][Sidecar] XDG ScreenCast unavailable/cancelled; falling back to spectacle"
+                            );
+                        }
+                    }
+                }
+
+                if let Ok(mut b) = backend_ref.lock() {
+                    *b = "spectacle".to_string();
+                }
                 let tmp_path = std::env::temp_dir()
                     .join(format!("ecosystem-sidecar-{}.jpg", std::process::id()));
                 while active.load(Ordering::SeqCst) {
                     let started = std::time::Instant::now();
-                    if let Some(jpeg) = capture_frame_jpeg(&tmp_path) {
+                    if let Some(jpeg) = capture_spectacle_jpeg(&tmp_path) {
                         let _ = tx.send(jpeg);
                     }
-                    let target_ms = 1000 / fps_ref.load(Ordering::SeqCst).max(1) as u64;
+                    let target_ms = 1000 / fps_ref.load(Ordering::SeqCst).clamp(1, 12) as u64;
                     let elapsed = started.elapsed();
                     if let Some(rem) = Duration::from_millis(target_ms).checked_sub(elapsed) {
                         std::thread::sleep(rem);
                     }
                 }
                 let _ = std::fs::remove_file(&tmp_path);
+                if let Ok(mut b) = backend_ref.lock() {
+                    *b = "idle".to_string();
+                }
             })
             .ok();
 
-        println!(
-            "[Ecosystem][Sidecar] Display mirror stream started ({} fps)",
-            clamped_fps
-        );
         self.status()
     }
 
     pub fn stop(&self) {
         self.active.store(false, Ordering::SeqCst);
+        if let Ok(mut g) = self.gst_child.lock() {
+            if let Some(mut child) = g.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        if let Ok(mut b) = self.backend.lock() {
+            *b = "idle".to_string();
+        }
     }
 }
 
-fn capture_frame_jpeg(tmp_path: &std::path::Path) -> Option<Vec<u8>> {
+#[cfg(target_os = "linux")]
+async fn open_screencast_pipewire_node() -> Result<
+    (
+        ashpd::desktop::Session<'static, ashpd::desktop::screencast::Screencast<'static>>,
+        u32,
+    ),
+    String,
+> {
+    use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
+    use ashpd::desktop::PersistMode;
+
+    let proxy = Screencast::new().await.map_err(|e| e.to_string())?;
+    let session = proxy.create_session().await.map_err(|e| e.to_string())?;
+    proxy
+        .select_sources(
+            &session,
+            CursorMode::Embedded,
+            SourceType::Monitor.into(),
+            false,
+            None,
+            PersistMode::Application,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let response = proxy
+        .start(&session, None)
+        .await
+        .map_err(|e| e.to_string())?
+        .response()
+        .map_err(|e| e.to_string())?;
+    let stream = response
+        .streams()
+        .first()
+        .ok_or_else(|| "No screencast stream returned".to_string())?;
+    Ok((session, stream.pipe_wire_node_id()))
+}
+
+#[cfg(target_os = "linux")]
+fn run_gstreamer_mjpeg_loop(
+    node_id: u32,
+    fps: u32,
+    quality: u32,
+    active: &AtomicBool,
+    gst_child: &Mutex<Option<Child>>,
+    tx: &broadcast::Sender<Vec<u8>>,
+) {
+    let caps = format!(
+        "video/x-raw,width=1280,height=720,framerate={}/1",
+        fps.clamp(5, 60)
+    );
+    let mut child = match Command::new("gst-launch-1.0")
+        .args([
+            "-q",
+            "pipewiresrc",
+            &format!("path={}", node_id),
+            "do-timestamp=true",
+            "!",
+            "videorate",
+            "!",
+            "videoconvert",
+            "!",
+            "videoscale",
+            "!",
+            &caps,
+            "!",
+            "jpegenc",
+            &format!("quality={}", quality),
+            "!",
+            "fdsink",
+            "fd=1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[Ecosystem][Sidecar] Failed to spawn gst-launch-1.0: {}", e);
+            return;
+        }
+    };
+
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        return;
+    };
+    if let Ok(mut g) = gst_child.lock() {
+        *g = Some(child);
+    }
+
+    let mut read_buf = [0u8; 32 * 1024];
+    let mut acc = Vec::with_capacity(256 * 1024);
+
+    while active.load(Ordering::SeqCst) {
+        let n = match stdout.read(&mut read_buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        acc.extend_from_slice(&read_buf[..n]);
+        for frame in extract_jpeg_frames(&mut acc) {
+            if frame.len() <= MAX_SIDECAR_JPEG_BYTES {
+                let _ = tx.send(frame);
+            }
+        }
+        if acc.len() > 2 * 1024 * 1024 {
+            acc.clear();
+        }
+    }
+
+    if let Ok(mut g) = gst_child.lock() {
+        if let Some(mut c) = g.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// Extracts complete JPEG frames delimited by SOI (`FF D8`) and EOI (`FF D9`) from a byte accumulator.
+pub fn extract_jpeg_frames(acc: &mut Vec<u8>) -> Vec<Vec<u8>> {
+    let mut frames = Vec::new();
+    loop {
+        let Some(soi) = acc.windows(2).position(|w| w == [0xFF, 0xD8]) else {
+            acc.clear();
+            break;
+        };
+        if soi > 0 {
+            acc.drain(..soi);
+        }
+        let Some(eoi_rel) = acc[2..].windows(2).position(|w| w == [0xFF, 0xD9]) else {
+            break;
+        };
+        let end = 2 + eoi_rel + 2;
+        frames.push(acc[..end].to_vec());
+        acc.drain(..end);
+    }
+    frames
+}
+
+fn capture_spectacle_jpeg(tmp_path: &std::path::Path) -> Option<Vec<u8>> {
     #[cfg(target_os = "linux")]
     {
         let status = Command::new("spectacle")
@@ -125,7 +330,6 @@ fn capture_frame_jpeg(tmp_path: &std::path::Path) -> Option<Vec<u8>> {
         if raw.len() <= MAX_SIDECAR_JPEG_BYTES {
             return Some(raw);
         }
-        // Downscale if screen capture exceeds 512 KiB
         let dyn_img = image::load_from_memory(&raw).ok()?;
         let thumb = dyn_img.thumbnail(1280, 720).to_rgb8();
         let mut out = Vec::new();
@@ -141,4 +345,24 @@ fn capture_frame_jpeg(tmp_path: &std::path::Path) -> Option<Vec<u8>> {
         let _ = tmp_path;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_multiple_jpegs_from_stream_buffer() {
+        let mut acc = vec![0x00, 0x11, 0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9, 0xFF, 0xD8, 0xCC];
+        let frames = extract_jpeg_frames(&mut acc);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0], vec![0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9]);
+        assert_eq!(acc, vec![0xFF, 0xD8, 0xCC]);
+
+        acc.extend_from_slice(&[0xDD, 0xFF, 0xD9]);
+        let frames2 = extract_jpeg_frames(&mut acc);
+        assert_eq!(frames2.len(), 1);
+        assert_eq!(frames2[0], vec![0xFF, 0xD8, 0xCC, 0xDD, 0xFF, 0xD9]);
+        assert!(acc.is_empty());
+    }
 }

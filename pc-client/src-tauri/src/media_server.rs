@@ -149,6 +149,14 @@ impl MediaRegistry {
         }
     }
 
+    /// Resolves a registered cast token to its local media path for encrypted `cast_out` streaming.
+    pub fn resolve_cast_path(&self, token: &str) -> Option<PathBuf> {
+        self.files
+            .lock()
+            .ok()
+            .and_then(|map| map.get(token).map(|e| e.path.clone()))
+    }
+
     pub fn revoke_all(&self) {
         if let Ok(mut map) = self.files.lock() {
             map.clear();

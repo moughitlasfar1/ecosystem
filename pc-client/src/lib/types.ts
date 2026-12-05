@@ -92,15 +92,26 @@ export interface AudioSinkStatus {
 export interface CameraStatus {
   active: boolean;
   facing: string;
+  rotation?: number;
+  mirror?: boolean;
   v4l2_device?: string | null;
   v4l2_ready: boolean;
   frames_received: number;
+}
+
+export interface MicStatus {
+  active: boolean;
+  source_name: string;
+  sample_rate: number;
+  channels: number;
+  chunks_received: number;
 }
 
 export interface DisplayStreamStatus {
   active: boolean;
   fps: number;
   quality: number;
+  backend?: string;
 }
 
 export interface UniversalControlInfo {
@@ -136,6 +147,7 @@ export interface HubStatus {
   display_backend: string;
   input_ready: boolean;
   fingerprint: string;
+  keyring_backend?: string;
   pairing_open: boolean;
   pairing_remaining_secs: number;
   pairing_pin: string;
@@ -147,6 +159,7 @@ export interface HubStatus {
   current_media?: MediaStateInfo | null;
   audio_sink?: AudioSinkStatus;
   camera?: CameraStatus;
+  mic?: MicStatus;
   display_stream?: DisplayStreamStatus;
   universal_control?: UniversalControlInfo;
   active_transfers?: TransferSummary[];

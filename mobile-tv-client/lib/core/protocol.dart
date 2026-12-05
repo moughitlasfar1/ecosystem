@@ -3,7 +3,7 @@ import 'package:uuid/uuid.dart';
 
 const int kProtocolMajor = 1;
 const int kProtocolMinor = 1;
-const String kAppVersion = '0.7.0';
+const String kAppVersion = '0.8.0';
 const String kSupportedProtocolRange = '1.0..1.1';
 
 const List<String> kBaselineV10Caps = ['cast', 'clipboard', 'input'];
@@ -14,10 +14,12 @@ const List<String> kDefaultClientCaps = [
   'clipboard',
   'clipboard_image',
   'display_stream',
+  'encrypted_cast',
   'files.v2',
   'handoff',
   'input',
   'media_control',
+  'mic_stream',
   'notifications',
   'universal_control',
 ];
@@ -244,6 +246,25 @@ class EcosystemMessage {
           'channels': channels,
           'encoding': 'pcm_s16le',
           if (target != null) 'target': target,
+        },
+      );
+
+  factory EcosystemMessage.micStreamControl({
+    required String deviceId,
+    required String action,
+    int sampleRate = 48000,
+    int channels = 1,
+  }) =>
+      EcosystemMessage(
+        type: 'mic_stream_control',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'action': action,
+          'sample_rate': sampleRate,
+          'channels': channels,
+          'encoding': 'pcm_s16le',
         },
       );
 

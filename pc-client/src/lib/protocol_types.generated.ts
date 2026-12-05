@@ -32,6 +32,7 @@ export type EcosystemEventType =
   | "media_state" |
   | "media_control" |
   | "audio_stream_control" |
+  | "mic_stream_control" |
   | "camera_stream_control" |
   | "display_stream_control" |
   | "stream_open" |
@@ -70,6 +71,7 @@ export const ECOSYSTEM_EVENT_TYPES: readonly EcosystemEventType[] = [
   "media_state",
   "media_control",
   "audio_stream_control",
+  "mic_stream_control",
   "camera_stream_control",
   "display_stream_control",
   "stream_open",
@@ -126,6 +128,7 @@ export const ECOSYSTEM_REQUIRED_FIELDS: Record<EcosystemEventType, readonly stri
   "media_state": ["player", "status", "title"],
   "media_control": ["action"],
   "audio_stream_control": ["action"],
+  "mic_stream_control": ["action"],
   "camera_stream_control": ["action"],
   "display_stream_control": ["action"],
   "stream_open": ["stream_kind"],

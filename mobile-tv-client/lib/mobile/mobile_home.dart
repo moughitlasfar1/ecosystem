@@ -64,7 +64,11 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   String? _pendingTvPin;
   bool _notifAccessEnabled = false;
   bool _cameraStreaming = false;
+  bool _micStreaming = false;
   bool _audioReceiving = false;
+  bool _ucCursorActive = false;
+  double _ucCursorX = 0.5;
+  double _ucCursorY = 0.5;
   Map<String, dynamic>? _pcMedia;
 
   StreamSubscription? _peersSub;
@@ -614,6 +618,36 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
       } else if (action == 'switch_lens') {
         await widget.platformBridge.switchCameraLens();
       }
+    } else if (msg.type == 'mic_stream_control' && !isTv) {
+      final action = (msg.fields['action'] as String?) ?? '';
+      if (action == 'start') {
+        final ok = await widget.platformBridge.startContinuityMic();
+        if (mounted) {
+          setState(() => _micStreaming = ok);
+          _showToast(
+            ok
+                ? 'Streaming Continuity Mic to PC'
+                : 'Grant Microphone permission on Phone',
+          );
+        }
+      } else if (action == 'stop') {
+        await widget.platformBridge.stopContinuityMic();
+        if (mounted) setState(() => _micStreaming = false);
+      }
+    } else if (msg.type == 'universal_control_state' && !isTv) {
+      final active = msg.fields['active'] == true;
+      final target = (msg.fields['target'] as String?) ?? 'phone';
+      if (target == 'phone' || !active) {
+        if (mounted) {
+          setState(() {
+            _ucCursorActive = active;
+            final cx = msg.fields['cursor_x'];
+            final cy = msg.fields['cursor_y'];
+            if (cx is num) _ucCursorX = cx.toDouble().clamp(0.0, 1.0);
+            if (cy is num) _ucCursorY = cy.toDouble().clamp(0.0, 1.0);
+          });
+        }
+      }
     } else if (msg.type == 'error') {
       final code = (msg.fields['code'] as String?) ?? 'ERROR';
       final errMsg = (msg.fields['message'] as String?) ?? 'Protocol error';
@@ -1062,6 +1096,39 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                       },
                     ),
                   ActionChip(
+                    backgroundColor: const Color(0xFFFFD6DC),
+                    side: BorderSide.none,
+                    avatar: Icon(
+                      _micStreaming ? Icons.mic_rounded : Icons.mic_none_rounded,
+                      size: 18,
+                      color: const Color(0xFF4E111B),
+                    ),
+                    label: Text(
+                      _micStreaming ? 'Stop Mic' : 'Continuity Mic',
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFF4E111B),
+                      ),
+                    ),
+                    onPressed: () async {
+                      Navigator.pop(ctx);
+                      if (_micStreaming) {
+                        await widget.platformBridge.stopContinuityMic();
+                        setState(() => _micStreaming = false);
+                        _showToast('Continuity Mic stopped');
+                      } else {
+                        final ok =
+                            await widget.platformBridge.startContinuityMic();
+                        if (ok) {
+                          setState(() => _micStreaming = true);
+                          _showToast('Streaming mic to PC (Ecosystem_Mic)');
+                        } else {
+                          _showToast('Grant Microphone permission & tap again');
+                        }
+                      }
+                    },
+                  ),
+                  ActionChip(
                     backgroundColor: const Color(0xFFD6F5E3),
                     side: BorderSide.none,
                     avatar: Icon(
@@ -1265,9 +1332,13 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     final tvRemoteSocket = _tvAuthenticated ? _tvWs : _pcWs;
     final shieldActive = _isShieldActive();
 
+    final screenSize = MediaQuery.of(context).size;
+
     return Scaffold(
-      body: Container(
-        decoration: const BoxDecoration(
+      body: Stack(
+        children: [
+          Container(
+            decoration: const BoxDecoration(
           gradient: LinearGradient(
             begin: Alignment.topCenter,
             end: Alignment.bottomCenter,
@@ -1513,6 +1584,32 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
             ),
           ),
         ),
+      ),
+          if (_ucCursorActive)
+            Positioned(
+              left: (_ucCursorX * screenSize.width - 14)
+                  .clamp(0.0, screenSize.width - 28),
+              top: (_ucCursorY * screenSize.height - 14)
+                  .clamp(0.0, screenSize.height - 28),
+              child: IgnorePointer(
+                child: Container(
+                  width: 28,
+                  height: 28,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: const Color(0xFFA63B1F).withValues(alpha: 0.85),
+                    border: Border.all(color: Colors.white, width: 3),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: 0.3),
+                        blurRadius: 10,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+        ],
       ),
     );
   }

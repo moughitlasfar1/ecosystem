@@ -14,6 +14,7 @@
       "type": "string",
       "enum": [
         "audio_stream_control",
+        "mic_stream_control",
         "camera_stream_control",
         "display_stream_control",
         "stream_open",
@@ -30,6 +31,16 @@
         "channels": { "type": "integer", "minimum": 1, "maximum": 2, "default": 2 },
         "encoding": { "type": "string", "enum": ["pcm_s16le"], "default": "pcm_s16le" },
         "target": { "type": "string", "enum": ["phone", "tv"] }
+      },
+      "required": ["action"]
+    },
+    {
+      "properties": {
+        "type": { "const": "mic_stream_control" },
+        "action": { "type": "string", "enum": ["start", "stop"] },
+        "sample_rate": { "type": "integer", "minimum": 8000, "maximum": 96000, "default": 48000 },
+        "channels": { "type": "integer", "minimum": 1, "maximum": 2, "default": 1 },
+        "encoding": { "type": "string", "enum": ["pcm_s16le"], "default": "pcm_s16le" }
       },
       "required": ["action"]
     },
@@ -57,12 +68,15 @@
     {
       "properties": {
         "type": { "const": "stream_open" },
-        "stream_kind": { "type": "string", "enum": ["audio_out", "camera_in", "screen_out"] },
+        "stream_kind": { "type": "string", "enum": ["audio_out", "mic_in", "camera_in", "screen_out", "cast_out"] },
         "sample_rate": { "type": "integer", "minimum": 8000, "maximum": 96000 },
         "channels": { "type": "integer", "minimum": 1, "maximum": 2 },
         "width": { "type": "integer", "minimum": 160, "maximum": 3840 },
         "height": { "type": "integer", "minimum": 120, "maximum": 2160 },
-        "fps": { "type": "integer", "minimum": 1, "maximum": 60 }
+        "fps": { "type": "integer", "minimum": 1, "maximum": 60 },
+        "rotation": { "type": "integer", "enum": [0, 90, 180, 270] },
+        "mirror": { "type": "boolean" },
+        "token": { "type": "string" }
       },
       "required": ["stream_kind"]
     },
