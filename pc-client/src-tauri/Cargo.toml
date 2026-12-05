@@ -26,7 +26,7 @@ mdns-sd = "0.11"
 # Ed25519 mutual auth, X25519 ephemeral ECDH, HKDF-SHA256, ChaCha20-Poly1305 AEAD, constant-time PIN
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
-chacha20poly1305 = "0.10"
+chacha20poly1305 = "0.11"
 hkdf = "0.12"
 sha2 = "0.10"
 subtle = "2.6"
