@@ -796,7 +796,9 @@ class EcosystemClipboardService : Service() {
         audioPlayer = null
     }
 
+    @Synchronized
     private fun startContinuityCamera(width: Int, height: Int, fps: Int, facing: String): Boolean {
+        if (cameraStreamer?.isRunning() == true) return true
         val pcUrl = peers["pc"]?.currentUrl
             ?: getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString("pc_ws_url", null)
             ?: return false
@@ -806,8 +808,8 @@ class EcosystemClipboardService : Service() {
             wsUrl = pcUrl,
             deviceId = currentDeviceId(this),
             securityStore = securityStore,
-            width = width,
-            height = height,
+            requestedWidth = width,
+            requestedHeight = height,
             fps = fps,
             initialFacing = facing
         )
@@ -818,6 +820,7 @@ class EcosystemClipboardService : Service() {
         return ok
     }
 
+    @Synchronized
     private fun stopContinuityCamera() {
         cameraStreamer?.stop()
         cameraStreamer = null

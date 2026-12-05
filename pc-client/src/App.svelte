@@ -597,7 +597,20 @@
   onMount(() => {
     refreshStatus();
     const timer = setInterval(refreshStatus, 1500);
-    return () => clearInterval(timer);
+    const camTimer = setInterval(async () => {
+      if (activeTab === 'studio' && status?.camera?.active) {
+        try {
+          const snap = await invoke<string | null>('get_camera_preview');
+          if (snap) cameraPreview = snap;
+        } catch {
+          // ignore
+        }
+      }
+    }, 120);
+    return () => {
+      clearInterval(timer);
+      clearInterval(camTimer);
+    };
   });
 </script>
 

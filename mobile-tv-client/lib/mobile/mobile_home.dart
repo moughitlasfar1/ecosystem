@@ -594,6 +594,26 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           _pcMedia = Map<String, dynamic>.from(msg.fields);
         });
       }
+    } else if (msg.type == 'camera_stream_control' && !isTv) {
+      final action = (msg.fields['action'] as String?) ?? '';
+      final facing = (msg.fields['facing'] as String?) ?? 'back';
+      if (action == 'start') {
+        final ok =
+            await widget.platformBridge.startContinuityCamera(facing: facing);
+        if (mounted) {
+          setState(() => _cameraStreaming = ok);
+          _showToast(
+            ok
+                ? 'Streaming Continuity Camera to PC'
+                : 'Grant Camera permission on Phone to stream webcam',
+          );
+        }
+      } else if (action == 'stop') {
+        await widget.platformBridge.stopContinuityCamera();
+        if (mounted) setState(() => _cameraStreaming = false);
+      } else if (action == 'switch_lens') {
+        await widget.platformBridge.switchCameraLens();
+      }
     } else if (msg.type == 'error') {
       final code = (msg.fields['code'] as String?) ?? 'ERROR';
       final errMsg = (msg.fields['message'] as String?) ?? 'Protocol error';

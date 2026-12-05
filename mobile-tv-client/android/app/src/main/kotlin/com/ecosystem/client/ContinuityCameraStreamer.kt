@@ -16,6 +16,8 @@ import android.media.Image
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
+import android.util.Log
+import android.util.Size
 import androidx.core.content.ContextCompat
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -29,6 +31,7 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 
 /**
  * Continuity Camera wireless webcam streamer (Android Camera2 -> encrypted MJPEG -> Linux v4l2loopback).
@@ -41,11 +44,15 @@ class ContinuityCameraStreamer(
     private val wsUrl: String,
     private val deviceId: String,
     private val securityStore: DeviceSecurityStore,
-    private val width: Int = 1280,
-    private val height: Int = 720,
+    private val requestedWidth: Int = 1280,
+    private val requestedHeight: Int = 720,
     private val fps: Int = 25,
     initialFacing: String = "back"
 ) {
+    companion object {
+        private const val TAG = "EcosystemCamera"
+    }
+
     private val running = AtomicBoolean(false)
     private val streamReady = AtomicBoolean(false)
     private val client = OkHttpClient.Builder()
@@ -53,6 +60,8 @@ class ContinuityCameraStreamer(
         .build()
 
     @Volatile private var facing: String = initialFacing
+    @Volatile private var chosenWidth: Int = requestedWidth
+    @Volatile private var chosenHeight: Int = requestedHeight
     @Volatile private var socket: WebSocket? = null
     @Volatile private var channel: SecureChannelKt? = null
     @Volatile private var cameraDevice: CameraDevice? = null
@@ -61,6 +70,7 @@ class ContinuityCameraStreamer(
     private var bgThread: HandlerThread? = null
     private var bgHandler: Handler? = null
     private var lastFrameMs: Long = 0L
+    private var sentFrames: Long = 0L
 
     fun isRunning(): Boolean = running.get()
 
@@ -68,14 +78,17 @@ class ContinuityCameraStreamer(
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA)
             != PackageManager.PERMISSION_GRANTED
         ) {
+            Log.w(TAG, "Cannot start Continuity Camera: CAMERA permission not granted")
             return false
         }
         if (!running.compareAndSet(false, true)) return true
 
+        sentFrames = 0L
         val thread = HandlerThread("ecosystem-continuity-camera").apply { start() }
         bgThread = thread
         bgHandler = Handler(thread.looper)
 
+        Log.i(TAG, "Connecting encrypted camera stream to $wsUrl (facing=$facing)")
         val req = Request.Builder().url(wsUrl).build()
         socket = client.newWebSocket(req, object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -83,10 +96,12 @@ class ContinuityCameraStreamer(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                Log.e(TAG, "Camera WebSocket failure: ${t.message}", t)
                 stop()
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                Log.i(TAG, "Camera WebSocket closed ($code): $reason")
                 stop()
             }
         })
@@ -95,6 +110,7 @@ class ContinuityCameraStreamer(
 
     fun switchLens() {
         facing = if (facing == "front") "back" else "front"
+        Log.i(TAG, "Switching Continuity Camera lens to $facing")
         if (running.get() && streamReady.get()) {
             bgHandler?.post {
                 closeCameraOnly()
@@ -117,6 +133,7 @@ class ContinuityCameraStreamer(
 
                 val pinned = securityStore.getPinnedServerKey(serverId)
                 if (pinned == null || !CryptoPrimitives.constantTimeEquals(pinned, srvPubB64)) {
+                    Log.e(TAG, "Unpinned server identity for $serverId")
                     ws.close(4003, "Unpinned server")
                     return
                 }
@@ -133,6 +150,7 @@ class ContinuityCameraStreamer(
 
                 val transcript = CryptoPrimitives.serverHandshakeTranscript(serverId, srvNonce, srvEph, srvHelloHash)
                 if (!CryptoPrimitives.ed25519Verify(srvPubB64, transcript, srvSig)) {
+                    Log.e(TAG, "Bad server handshake signature")
                     ws.close(4003, "Bad signature")
                     return
                 }
@@ -190,6 +208,7 @@ class ContinuityCameraStreamer(
             when (inner.optString("type")) {
                 "auth_result" -> {
                     if (inner.optBoolean("authenticated", false)) {
+                        Log.i(TAG, "Authenticated camera socket; sending stream_open(camera_in)")
                         sendEncrypted(
                             ws,
                             ch,
@@ -198,23 +217,40 @@ class ContinuityCameraStreamer(
                                 .put("device_id", deviceId)
                                 .put("timestamp", System.currentTimeMillis())
                                 .put("stream_kind", "camera_in")
-                                .put("width", width)
-                                .put("height", height)
+                                .put("width", requestedWidth)
+                                .put("height", requestedHeight)
                                 .put("fps", fps)
                                 .toString()
                         )
                     } else {
+                        Log.e(TAG, "Camera auth rejected: ${inner.optString("reason")}")
                         stop()
                     }
                 }
                 "ack" -> {
                     if (inner.optString("status") == "ok" && streamReady.compareAndSet(false, true)) {
+                        Log.i(TAG, "PC accepted camera_in stream; opening Camera2 device")
                         bgHandler?.post { openCamera() }
                     }
                 }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(TAG, "Camera control error: ${e.message}", e)
             stop()
+        }
+    }
+
+    private fun pickBestSize(manager: CameraManager, camId: String): Size {
+        return try {
+            val chars = manager.getCameraCharacteristics(camId)
+            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val sizes = map?.getOutputSizes(ImageFormat.YUV_420_888) ?: emptyArray()
+            if (sizes.isEmpty()) return Size(640, 480)
+            sizes.minByOrNull { s ->
+                abs(s.width - requestedWidth) + abs(s.height - requestedHeight)
+            } ?: Size(640, 480)
+        } catch (_: Exception) {
+            Size(640, 480)
         }
     }
 
@@ -236,9 +272,17 @@ class ContinuityCameraStreamer(
                     break
                 }
             }
-            val camId = chosenId ?: manager.cameraIdList.firstOrNull() ?: return
+            val camId = chosenId ?: manager.cameraIdList.firstOrNull() ?: run {
+                Log.e(TAG, "No camera found on device")
+                return
+            }
 
-            val reader = ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, 2)
+            val best = pickBestSize(manager, camId)
+            chosenWidth = best.width
+            chosenHeight = best.height
+            Log.i(TAG, "Opening camera id=$camId facing=$facing size=${chosenWidth}x${chosenHeight}")
+
+            val reader = ImageReader.newInstance(chosenWidth, chosenHeight, ImageFormat.YUV_420_888, 2)
             reader.setOnImageAvailableListener({ r ->
                 val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
                 try {
@@ -255,6 +299,7 @@ class ContinuityCameraStreamer(
                         camera.close()
                         return
                     }
+                    Log.i(TAG, "Camera2 device opened; configuring capture session")
                     cameraDevice = camera
                     try {
                         @Suppress("DEPRECATION")
@@ -272,32 +317,39 @@ class ContinuityCameraStreamer(
                                             CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
                                         )
                                         session.setRepeatingRequest(reqBuilder.build(), null, bgHandler)
-                                    } catch (_: Exception) {
+                                        Log.i(TAG, "Continuity Camera capture session ACTIVE")
+                                    } catch (e: Exception) {
+                                        Log.e(TAG, "setRepeatingRequest failed: ${e.message}", e)
                                     }
                                 }
 
                                 override fun onConfigureFailed(session: CameraCaptureSession) {
+                                    Log.e(TAG, "Camera capture session configure failed")
                                     stop()
                                 }
                             },
                             bgHandler
                         )
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
+                        Log.e(TAG, "createCaptureSession failed: ${e.message}", e)
                         stop()
                     }
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
+                    Log.w(TAG, "Camera2 disconnected")
                     camera.close()
                     stop()
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
+                    Log.e(TAG, "Camera2 error code=$error")
                     camera.close()
                     stop()
                 }
             }, bgHandler)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(TAG, "openCamera failed: ${e.message}", e)
             stop()
         }
     }
@@ -307,14 +359,13 @@ class ContinuityCameraStreamer(
         val ws = socket ?: return
         val ch = channel ?: return
 
-        // Throttle to configured FPS and drop if socket queue backs up
         val now = System.currentTimeMillis()
         val minIntervalMs = (1000L / fps.coerceIn(5, 30))
         if (now - lastFrameMs < minIntervalMs) return
         if (ws.queueSize() > 512 * 1024L) return
         lastFrameMs = now
 
-        val jpeg = yuv420ToJpeg(image, 76) ?: return
+        val jpeg = yuv420ToJpeg(image, 74) ?: return
         if (jpeg.size > 512 * 1024) return
 
         try {
@@ -323,46 +374,73 @@ class ContinuityCameraStreamer(
             buf.putInt(counter.toInt())
             buf.put(ct)
             ws.send(ByteString.of(*buf.array()))
-        } catch (_: Exception) {
+            sentFrames += 1
+            if (sentFrames == 1L) {
+                Log.i(TAG, "First encrypted Continuity Camera frame sent (${jpeg.size} bytes)")
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Frame send failed: ${e.message}", e)
             stop()
         }
     }
 
     private fun yuv420ToJpeg(image: Image, quality: Int): ByteArray? {
-        val w = image.width
-        val h = image.height
-        val yPlane = image.planes[0]
-        val uPlane = image.planes[1]
-        val vPlane = image.planes[2]
+        return try {
+            val w = image.width
+            val h = image.height
+            val yPlane = image.planes[0]
+            val uPlane = image.planes[1]
+            val vPlane = image.planes[2]
 
-        val nv21 = ByteArray(w * h * 3 / 2)
-        val yBuf = yPlane.buffer
-        val yRowStride = yPlane.rowStride
-        var pos = 0
-        for (row in 0 until h) {
-            yBuf.position(row * yRowStride)
-            yBuf.get(nv21, pos, w)
-            pos += w
-        }
-
-        val uBuf = uPlane.buffer
-        val vBuf = vPlane.buffer
-        val chromaRowStride = vPlane.rowStride
-        val chromaPixelStride = vPlane.pixelStride
-        val halfH = h / 2
-        val halfW = w / 2
-        for (row in 0 until halfH) {
-            for (col in 0 until halfW) {
-                val offset = row * chromaRowStride + col * chromaPixelStride
-                nv21[pos++] = vBuf.get(offset)
-                nv21[pos++] = uBuf.get(offset)
+            val nv21 = ByteArray(w * h * 3 / 2)
+            val yBuf = yPlane.buffer
+            val yRowStride = yPlane.rowStride
+            val yPixelStride = yPlane.pixelStride
+            val yLimit = yBuf.limit()
+            var pos = 0
+            for (row in 0 until h) {
+                val rowStart = row * yRowStride
+                if (yPixelStride == 1 && rowStart + w <= yLimit) {
+                    yBuf.position(rowStart)
+                    yBuf.get(nv21, pos, w)
+                    pos += w
+                } else {
+                    for (col in 0 until w) {
+                        val idx = (rowStart + col * yPixelStride).coerceAtMost(yLimit - 1)
+                        nv21[pos++] = yBuf.get(idx)
+                    }
+                }
             }
-        }
 
-        val yuv = YuvImage(nv21, ImageFormat.NV21, w, h, null)
-        val out = ByteArrayOutputStream()
-        if (!yuv.compressToJpeg(Rect(0, 0, w, h), quality, out)) return null
-        return out.toByteArray()
+            val uBuf = uPlane.buffer
+            val vBuf = vPlane.buffer
+            val uRowStride = uPlane.rowStride
+            val vRowStride = vPlane.rowStride
+            val uPixelStride = uPlane.pixelStride
+            val vPixelStride = vPlane.pixelStride
+            val uLimit = uBuf.limit()
+            val vLimit = vBuf.limit()
+            val halfH = h / 2
+            val halfW = w / 2
+            for (row in 0 until halfH) {
+                val uRow = row * uRowStride
+                val vRow = row * vRowStride
+                for (col in 0 until halfW) {
+                    val vIdx = (vRow + col * vPixelStride).coerceAtMost(vLimit - 1)
+                    val uIdx = (uRow + col * uPixelStride).coerceAtMost(uLimit - 1)
+                    nv21[pos++] = vBuf.get(vIdx)
+                    nv21[pos++] = uBuf.get(uIdx)
+                }
+            }
+
+            val yuv = YuvImage(nv21, ImageFormat.NV21, w, h, null)
+            val out = ByteArrayOutputStream()
+            if (!yuv.compressToJpeg(Rect(0, 0, w, h), quality, out)) return null
+            out.toByteArray()
+        } catch (e: Exception) {
+            Log.e(TAG, "yuv420ToJpeg failed: ${e.message}", e)
+            null
+        }
     }
 
     private fun sendEncrypted(ws: WebSocket, ch: SecureChannelKt, plaintext: String) {
@@ -397,5 +475,6 @@ class ContinuityCameraStreamer(
         try { bgThread?.quitSafely() } catch (_: Exception) {}
         bgThread = null
         bgHandler = null
+        Log.i(TAG, "Continuity Camera stopped (total frames sent=$sentFrames)")
     }
 }

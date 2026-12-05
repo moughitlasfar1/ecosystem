@@ -558,7 +558,7 @@ struct ConnectionAuth {
     session_token: Option<String>,
     pre_auth_permit: Option<OwnedSemaphorePermit>,
     bulk_upload: Option<ActiveBulkUpload>,
-    camera_in_active: bool,
+    camera_in_gen: Option<u64>,
 }
 
 impl ConnectionAuth {
@@ -587,7 +587,7 @@ impl ConnectionAuth {
                 session_token: None,
                 pre_auth_permit,
                 bulk_upload: None,
-                camera_in_active: false,
+                camera_in_gen: None,
             },
             eph_pub_bytes,
             eph_pub_b64,
@@ -730,7 +730,7 @@ async fn handle_connection(
                             let frame_counter = u32::from_be_bytes([bin[0], bin[1], bin[2], bin[3]]);
                             let ct = &bin[4..];
 
-                            if auth.camera_in_active {
+                            if auth.camera_in_gen.is_some() {
                                 match ch.open_bytes(frame_counter as u64, ct) {
                                     Ok(jpeg) => state.camera.push_jpeg_frame(&jpeg),
                                     Err(err) => {
@@ -1113,12 +1113,12 @@ async fn handle_connection(
                                         }
 
                                         if stream_kind == "camera_in" {
-                                            auth.camera_in_active = true;
-                                            state.camera.begin_incoming_stream(
+                                            let gen = state.camera.begin_incoming_stream(
                                                 width.unwrap_or(1280),
                                                 height.unwrap_or(720),
                                                 fps.unwrap_or(30),
                                             );
+                                            auth.camera_in_gen = Some(gen);
                                             let ack = WireEnvelope::new(
                                                 state.device_id.clone(),
                                                 EcosystemEvent::Ack {
@@ -1308,7 +1308,7 @@ async fn handle_connection(
                         _ => {}
                     }
                 }
-                outbound = outbound_rx.recv(), if auth.bulk_upload.is_none() && !auth.camera_in_active => {
+                outbound = outbound_rx.recv(), if auth.bulk_upload.is_none() && auth.camera_in_gen.is_none() => {
                     if let Some(authed_id) = auth.authenticated_device_id.as_deref() {
                         if !state.pairing.is_trusted(authed_id) {
                             break;
@@ -1343,8 +1343,8 @@ async fn handle_connection(
     }
     .await;
 
-    if auth.camera_in_active {
-        state.camera.end_incoming_stream();
+    if let Some(gen) = auth.camera_in_gen.take() {
+        state.camera.end_incoming_stream_if_gen(gen);
     }
     if let Some(mut up) = auth.bulk_upload.take() {
         let _ = up.file.flush();

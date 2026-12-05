@@ -43,6 +43,7 @@ pub fn detect_v4l2loopback_device() -> Option<String> {
 /// for live preview in the PC Hub UI.
 pub struct CameraBridgeManager {
     active: AtomicBool,
+    stream_gen: AtomicU64,
     facing: Mutex<String>,
     v4l2_device: Mutex<Option<String>>,
     frames_received: AtomicU64,
@@ -61,6 +62,7 @@ impl CameraBridgeManager {
     pub fn new() -> Self {
         Self {
             active: AtomicBool::new(false),
+            stream_gen: AtomicU64::new(0),
             facing: Mutex::new("back".to_string()),
             v4l2_device: Mutex::new(detect_v4l2loopback_device()),
             frames_received: AtomicU64::new(0),
@@ -99,8 +101,9 @@ impl CameraBridgeManager {
         }
     }
 
-    pub fn begin_incoming_stream(&self, width: u32, height: u32, fps: u32) {
+    pub fn begin_incoming_stream(&self, width: u32, height: u32, fps: u32) -> u64 {
         self.end_incoming_stream();
+        let gen = self.stream_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.frames_received.store(0, Ordering::SeqCst);
         self.active.store(true, Ordering::SeqCst);
 
@@ -162,6 +165,13 @@ impl CameraBridgeManager {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (width, height, fps);
+        }
+        gen
+    }
+
+    pub fn end_incoming_stream_if_gen(&self, gen: u64) {
+        if self.stream_gen.load(Ordering::SeqCst) == gen {
+            self.end_incoming_stream();
         }
     }
 

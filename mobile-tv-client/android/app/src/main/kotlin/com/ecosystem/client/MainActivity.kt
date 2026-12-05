@@ -34,6 +34,8 @@ class MainActivity : FlutterActivity() {
     }
 
     private var pendingPickResult: MethodChannel.Result? = null
+    private var pendingCameraResult: MethodChannel.Result? = null
+    private var pendingCameraFacing: String = "back"
     private val pendingSharedPaths = mutableListOf<String>()
     private val pendingSharedTexts = mutableListOf<Map<String, String>>()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -225,12 +227,14 @@ class MainActivity : FlutterActivity() {
                         Manifest.permission.CAMERA
                     ) == PackageManager.PERMISSION_GRANTED
                     if (!granted) {
+                        pendingCameraResult?.success(false)
+                        pendingCameraResult = result
+                        pendingCameraFacing = facing
                         ActivityCompat.requestPermissions(
                             this,
                             arrayOf(Manifest.permission.CAMERA),
                             8902
                         )
-                        result.success(false)
                     } else {
                         result.success(EcosystemClipboardService.startCameraStream(facing))
                     }
@@ -265,6 +269,26 @@ class MainActivity : FlutterActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleShareIntent(intent)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 8902) {
+            val cb = pendingCameraResult
+            pendingCameraResult = null
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                val ok = EcosystemClipboardService.startCameraStream(pendingCameraFacing)
+                cb?.success(ok)
+            } else {
+                cb?.success(false)
+            }
+        }
     }
 
     private fun copyUriToCache(uri: Uri): Triple<String, String, Long> {
