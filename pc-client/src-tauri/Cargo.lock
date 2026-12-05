@@ -2955,7 +2955,7 @@ dependencies = [
  "hostname",
  "local-ip-address",
  "mdns-sd",
- "rand 0.8.8",
+ "rand 0.9.5",
  "reis",
  "serde",
  "serde_json",
