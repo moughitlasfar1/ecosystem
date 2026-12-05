@@ -16,7 +16,18 @@ from typing import Any
 
 from ed25519_pure import Ed25519Keypair, verify_ed25519
 from schema_validator import load_schemas, validate_against_schema
-from secure_channel_py import SecureChannelPy, server_handshake_transcript, x25519_keygen
+from secure_channel_py import (
+    BASELINE_V10_CAPS,
+    DEFAULT_PC_CAPS,
+    PROTOCOL_MAJOR,
+    PROTOCOL_MINOR,
+    SUPPORTED_RANGE,
+    SecureChannelPy,
+    hello_caps_hash,
+    intersect_caps,
+    server_handshake_transcript,
+    x25519_keygen,
+)
 from ws_proto import WebSocketConnection, start_ws_server
 
 MAX_PIN_ATTEMPTS = 5
@@ -32,7 +43,9 @@ class _ConnState:
     server_nonce: bytes
     eph_priv: bytes | None
     eph_pub: bytes
+    server_hello_hash: bytes
     channel: SecureChannelPy | None = None
+    negotiated_caps: list[str] | None = None
     authenticated_device_id: str | None = None
     session_token: str | None = None
 
@@ -90,7 +103,15 @@ class MockEcosystemServer:
     async def handle_client(self, conn: WebSocketConnection) -> None:
         eph_priv, eph_pub = x25519_keygen()
         srv_nonce = os.urandom(32)
-        cstate = _ConnState(server_nonce=srv_nonce, eph_priv=eph_priv, eph_pub=eph_pub)
+        srv_caps = list(DEFAULT_PC_CAPS)
+        srv_hh = hello_caps_hash(PROTOCOL_MAJOR, PROTOCOL_MINOR, srv_caps)
+        cstate = _ConnState(
+            server_nonce=srv_nonce,
+            eph_priv=eph_priv,
+            eph_pub=eph_pub,
+            server_hello_hash=srv_hh,
+            negotiated_caps=list(BASELINE_V10_CAPS),
+        )
         self.clients[conn] = cstate
         self._log(f"Peer connected: {conn.peername}")
 
@@ -103,10 +124,11 @@ class MockEcosystemServer:
             "ip": "127.0.0.1",
             "port": 8900,
             "fingerprint": self.keypair.fingerprint,
+            "app_version": "0.5.0",
         }
         await conn.send_text(json.dumps(beacon))
 
-        transcript = server_handshake_transcript(self.device_id, srv_nonce, eph_pub)
+        transcript = server_handshake_transcript(self.device_id, srv_nonce, eph_pub, srv_hh)
         challenge = {
             "type": "auth_challenge",
             "device_id": self.device_id,
@@ -115,6 +137,9 @@ class MockEcosystemServer:
             "ephemeral_pubkey": base64.b64encode(eph_pub).decode("ascii"),
             "server_pubkey": self.public_key,
             "server_signature": self.keypair.sign_b64(transcript),
+            "proto": {"major": PROTOCOL_MAJOR, "minor": PROTOCOL_MINOR},
+            "caps": srv_caps,
+            "app_version": "0.5.0",
         }
         await conn.send_text(json.dumps(challenge))
 
@@ -139,6 +164,32 @@ class MockEcosystemServer:
 
         if cstate.channel is None:
             if outer.get("type") == "key_exchange":
+                proto = outer.get("proto")
+                if proto is None:
+                    cstate.negotiated_caps = intersect_caps(DEFAULT_PC_CAPS, BASELINE_V10_CAPS)
+                    srv_hh_bind = None
+                    cli_hh_bind = None
+                else:
+                    if int(proto.get("major", 0)) != PROTOCOL_MAJOR:
+                        err_msg = {
+                            "type": "error",
+                            "device_id": self.device_id,
+                            "timestamp": now_ms(),
+                            "code": "E_PROTOCOL_VERSION",
+                            "message": f"Unsupported protocol major version {proto.get('major')}.{proto.get('minor')} (supported: {SUPPORTED_RANGE})",
+                            "supported_range": SUPPORTED_RANGE,
+                            "retryable": False,
+                        }
+                        if "id" in outer:
+                            err_msg["ref"] = outer["id"]
+                        await conn.send_text(json.dumps(err_msg))
+                        await conn.close()
+                        return
+                    cli_caps = outer.get("caps") or list(BASELINE_V10_CAPS)
+                    cstate.negotiated_caps = intersect_caps(DEFAULT_PC_CAPS, cli_caps)
+                    srv_hh_bind = cstate.server_hello_hash
+                    cli_hh_bind = hello_caps_hash(proto["major"], proto["minor"], cli_caps)
+
                 cli_pub = base64.b64decode(outer["ephemeral_pubkey"])
                 cli_nonce = base64.b64decode(outer["client_nonce"])
                 assert cstate.eph_priv is not None
@@ -151,6 +202,8 @@ class MockEcosystemServer:
                     server_ed25519_pub=self.keypair.public_bytes,
                     server_nonce=cstate.server_nonce,
                     client_nonce=cli_nonce,
+                    server_hello_hash=srv_hh_bind,
+                    client_hello_hash=cli_hh_bind,
                 )
                 cstate.eph_priv = None
                 return
@@ -215,6 +268,7 @@ class MockEcosystemServer:
                     "timestamp": now_ms(),
                     "authenticated": True,
                     "session_token": token,
+                    "negotiated_caps": cstate.negotiated_caps or list(BASELINE_V10_CAPS),
                 }
             else:
                 reply = {
@@ -316,6 +370,7 @@ class MockEcosystemServer:
                     "accepted": True,
                     "public_key": self.public_key,
                     "session_token": token,
+                    "negotiated_caps": cstate.negotiated_caps or list(BASELINE_V10_CAPS),
                 },
             )
             return

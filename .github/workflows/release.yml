@@ -56,8 +56,21 @@ jobs:
         with:
           workspaces: pc-client/src-tauri
 
-      - name: Run Rust security, AEAD & unit tests
+      - name: Run Rust security, AEAD, property/fuzz & unit tests
         run: cargo test --manifest-path pc-client/src-tauri/Cargo.toml
+
+      - name: Set up Node.js & verify PC frontend build
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: pc-client/package-lock.json
+
+      - name: Install PC frontend dependencies & build
+        working-directory: pc-client
+        run: |
+          npm ci
+          npm run build
 
       - name: Build real Rust PC Hub headless server & run live Python E2E against it
         run: |
@@ -83,6 +96,32 @@ jobs:
           flutter build apk --config-only
           cd android
           ./gradlew :app:testDebugUnitTest
+
+  audit:
+    name: Dependency Security Audit (cargo-audit & npm audit)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Run cargo audit on PC Hub lockfile
+        run: cargo audit --file pc-client/src-tauri/Cargo.lock
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: pc-client/package-lock.json
+
+      - name: Run npm audit on PC frontend production dependencies
+        working-directory: pc-client
+        run: npm audit --omit=dev --audit-level=high
 
   build-android:
     name: Build Android Phone & TV APKs

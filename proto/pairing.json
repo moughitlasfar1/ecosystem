@@ -2,12 +2,14 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ecosystem.local/proto/pairing.json",
   "title": "MutualAuthAndEncryptedPairingHandshake",
-  "description": "Mutual Ed25519 authentication, ephemeral X25519 key exchange, ChaCha20-Poly1305 AEAD framing, channel-bound proof-of-possession pairing, and session token issuance.",
+  "description": "Mutual Ed25519 authentication, protocol/capability negotiation bound into transcript signatures, ephemeral X25519 key exchange, ChaCha20-Poly1305 AEAD framing, and channel-bound proof-of-possession pairing.",
   "type": "object",
   "required": ["type", "device_id", "timestamp"],
   "properties": {
     "device_id": { "type": "string", "minLength": 1 },
     "timestamp": { "type": "integer", "minimum": 0 },
+    "id": { "type": "string", "minLength": 1 },
+    "ref": { "type": "string", "minLength": 1 },
     "type": {
       "type": "string",
       "enum": [
@@ -28,7 +30,21 @@
         "nonce": { "type": "string", "minLength": 32 },
         "ephemeral_pubkey": { "type": "string", "minLength": 32 },
         "server_pubkey": { "type": "string", "minLength": 32 },
-        "server_signature": { "type": "string", "minLength": 64 }
+        "server_signature": { "type": "string", "minLength": 64 },
+        "proto": {
+          "type": "object",
+          "required": ["major", "minor"],
+          "properties": {
+            "major": { "type": "integer", "minimum": 1 },
+            "minor": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        "caps": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "app_version": { "type": "string" }
       },
       "required": ["nonce", "ephemeral_pubkey", "server_pubkey", "server_signature"]
     },
@@ -36,7 +52,21 @@
       "properties": {
         "type": { "const": "key_exchange" },
         "ephemeral_pubkey": { "type": "string", "minLength": 32 },
-        "client_nonce": { "type": "string", "minLength": 32 }
+        "client_nonce": { "type": "string", "minLength": 32 },
+        "proto": {
+          "type": "object",
+          "required": ["major", "minor"],
+          "properties": {
+            "major": { "type": "integer", "minimum": 1 },
+            "minor": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        "caps": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "app_version": { "type": "string" }
       },
       "required": ["ephemeral_pubkey", "client_nonce"]
     },
@@ -60,6 +90,10 @@
         "type": { "const": "auth_result" },
         "authenticated": { "type": "boolean" },
         "session_token": { "type": "string", "minLength": 32 },
+        "negotiated_caps": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
         "reason": { "type": "string" }
       },
       "required": ["authenticated"]
@@ -81,6 +115,10 @@
         "accepted": { "type": "boolean" },
         "public_key": { "type": "string" },
         "session_token": { "type": "string", "minLength": 32 },
+        "negotiated_caps": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
         "reason": { "type": "string" }
       },
       "required": ["accepted"]

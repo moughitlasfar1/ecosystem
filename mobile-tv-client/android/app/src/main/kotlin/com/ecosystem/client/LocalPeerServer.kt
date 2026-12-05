@@ -105,12 +105,32 @@ class LocalPeerServer(
 
     private class ConnectionSession(
         val serverNonce: ByteArray,
-        var ephemeral: EphemeralKeypairKt?
+        var ephemeral: EphemeralKeypairKt?,
+        val serverCaps: List<String>,
+        val serverHelloHash: ByteArray
     ) {
         var channel: SecureChannelKt? = null
+        var negotiatedCaps: List<String> = listOf("cast", "clipboard", "input")
         var authenticatedDeviceId: String? = null
         var sessionToken: String? = null
+        var activeBulkTransferId: String? = null
+        var activeBulkFile: java.io.RandomAccessFile? = null
+        var activeBulkDeclaredSize: Long = 0L
+        var activeBulkWritten: Long = 0L
+        var activeBulkExpectedCounter: Long = 0L
     }
+
+    private data class PendingTransfer(
+        val transferId: String,
+        val peerDeviceId: String,
+        val safeName: String,
+        val size: Long,
+        val partFile: File,
+        val metaFile: File
+    )
+
+    private val transfers = java.util.concurrent.ConcurrentHashMap<String, PendingTransfer>()
+    private val defaultTvCaps = listOf("cast", "clipboard", "files.v2", "input", "notifications")
 
     private val executor = Executors.newCachedThreadPool()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -119,7 +139,6 @@ class LocalPeerServer(
     @Volatile
     private var running = false
     private var wsServerSocket: ServerSocket? = null
-    private var httpServerSocket: ServerSocket? = null
 
     private var nsdManager: NsdManager? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
@@ -133,7 +152,6 @@ class LocalPeerServer(
         running = true
         persistFastInputTokenFile()
         executor.execute { runWsServer() }
-        executor.execute { runHttpFileServer() }
         registerMdns()
     }
 
@@ -141,7 +159,6 @@ class LocalPeerServer(
         running = false
         unregisterMdns()
         try { wsServerSocket?.close() } catch (_: Exception) {}
-        try { httpServerSocket?.close() } catch (_: Exception) {}
         synchronized(fastLock) {
             try { fastSocket?.close() } catch (_: Exception) {}
             fastSocket = null
@@ -177,6 +194,7 @@ class LocalPeerServer(
                 setAttribute("device_id", deviceId)
                 setAttribute("device_type", deviceType)
                 setAttribute("fingerprint", security.fingerprint())
+                setAttribute("proto", "1.1")
                 setAttribute("protocol", "2")
             }
             val listener = object : NsdManager.RegistrationListener {
@@ -214,7 +232,8 @@ class LocalPeerServer(
 
     private fun handleWsClient(socket: Socket) {
         val eph = EphemeralKeypairKt.generate()
-        val session = ConnectionSession(CryptoPrimitives.generateNonce(), eph)
+        val srvHelloHash = CryptoPrimitives.helloCapsHash(1, 1, defaultTvCaps)
+        val session = ConnectionSession(CryptoPrimitives.generateNonce(), eph, defaultTvCaps, srvHelloHash)
         try {
             val input = BufferedInputStream(socket.getInputStream())
             val output = BufferedOutputStream(socket.getOutputStream())
@@ -256,11 +275,14 @@ class LocalPeerServer(
                 .put("ip", getLocalIpv4())
                 .put("port", WS_PORT)
                 .put("fingerprint", security.fingerprint())
+                .put("app_version", "0.5.0")
                 .toString()
             writeWsText(output, beacon)
 
-            // 2) Mutual-auth challenge with ephemeral X25519 pubkey & server Ed25519 signature
-            val srvSig = security.signServerHandshake(deviceId, session.serverNonce, eph.publicBytes)
+            // 2) Mutual-auth challenge binding serverHelloHash (proto 1.1 + caps)
+            val srvSig = security.signServerHandshake(
+                deviceId, session.serverNonce, eph.publicBytes, srvHelloHash
+            )
             val challenge = JSONObject()
                 .put("type", "auth_challenge")
                 .put("device_id", deviceId)
@@ -269,12 +291,34 @@ class LocalPeerServer(
                 .put("ephemeral_pubkey", eph.publicBase64())
                 .put("server_pubkey", security.publicKeyBase64())
                 .put("server_signature", srvSig)
+                .put("proto", JSONObject().put("major", 1).put("minor", 1))
+                .put("caps", JSONArray(defaultTvCaps))
+                .put("app_version", "0.5.0")
                 .toString()
             writeWsText(output, challenge)
 
             while (running && !socket.isClosed) {
                 val frame = readWsFrame(input) ?: break
                 when (frame.first) {
+                    0x2 -> {
+                        // Bulk encrypted upload binary frame: [u32 counter (BE)][AEAD ciphertext]
+                        val activeCh = session.channel ?: break
+                        val raf = session.activeBulkFile ?: break
+                        val bin = frame.second
+                        if (bin.size < 20) break
+                        val counter = java.nio.ByteBuffer.wrap(bin, 0, 4)
+                            .order(java.nio.ByteOrder.BIG_ENDIAN).int.toLong() and 0xFFFFFFFFL
+                        if (counter != session.activeBulkExpectedCounter) break
+                        val pt = try {
+                            activeCh.openBytes(counter, bin.copyOfRange(4, bin.size))
+                        } catch (_: Exception) {
+                            break
+                        }
+                        if (session.activeBulkWritten + pt.size > session.activeBulkDeclaredSize) break
+                        raf.write(pt)
+                        session.activeBulkWritten += pt.size
+                        session.activeBulkExpectedCounter += 1L
+                    }
                     0x1 -> {
                         val text = String(frame.second, Charsets.UTF_8)
                         val outer = try {
@@ -294,13 +338,52 @@ class LocalPeerServer(
                                 if (peerEph == null || peerEph.size != 32 || cliNonce == null || cliNonce.size != 32 || myEph == null) {
                                     break
                                 }
+
+                                val protoObj = outer.optJSONObject("proto")
+                                val srvHashForBind: ByteArray?
+                                val cliHashForBind: ByteArray?
+                                if (protoObj == null) {
+                                    session.negotiatedCaps = CryptoPrimitives.intersectCaps(
+                                        session.serverCaps, listOf("cast", "clipboard", "input")
+                                    )
+                                    srvHashForBind = null
+                                    cliHashForBind = null
+                                } else {
+                                    val major = protoObj.optInt("major", 0)
+                                    val minor = protoObj.optInt("minor", 0)
+                                    if (major != 1) {
+                                        val verErr = JSONObject()
+                                            .put("type", "error")
+                                            .put("device_id", deviceId)
+                                            .put("timestamp", System.currentTimeMillis())
+                                            .put("code", "E_PROTOCOL_VERSION")
+                                            .put("message", "Unsupported protocol major version $major.$minor (supported: 1.0..1.1)")
+                                            .put("supported_range", "1.0..1.1")
+                                            .put("retryable", false)
+                                            .toString()
+                                        writeWsText(output, verErr)
+                                        break
+                                    }
+                                    val capsArr = outer.optJSONArray("caps")
+                                    val cliCaps = if (capsArr != null) {
+                                        (0 until capsArr.length()).map { capsArr.getString(it) }
+                                    } else {
+                                        listOf("cast", "clipboard", "input")
+                                    }
+                                    session.negotiatedCaps = CryptoPrimitives.intersectCaps(session.serverCaps, cliCaps)
+                                    srvHashForBind = session.serverHelloHash
+                                    cliHashForBind = CryptoPrimitives.helloCapsHash(major, minor, cliCaps)
+                                }
+
                                 session.channel = myEph.deriveChannel(
                                     isServer = true,
                                     serverDeviceId = deviceId,
                                     serverEd25519Pub = security.publicKeyBytes(),
                                     serverNonce = session.serverNonce,
                                     clientNonce = cliNonce,
-                                    peerEphemeralPub = peerEph
+                                    peerEphemeralPub = peerEph,
+                                    serverHelloHash = srvHashForBind,
+                                    clientHelloHash = cliHashForBind
                                 )
                             } else if (outer.has("seq")) {
                                 val errAck = JSONObject()
@@ -328,7 +411,7 @@ class LocalPeerServer(
                             break
                         }
 
-                        val reply = handleIncomingMessage(decrypted, session, activeCh.channelBinding)
+                        val reply = handleIncomingMessage(decrypted, session, activeCh.channelBinding, counter)
                         if (reply != null) {
                             val (encCounter, encCt) = activeCh.encryptText(reply)
                             val wrapped = JSONObject()
@@ -347,6 +430,7 @@ class LocalPeerServer(
             }
         } catch (_: Exception) {
         } finally {
+            try { session.activeBulkFile?.close() } catch (_: Exception) {}
             security.policy.revokeSessionToken(session.sessionToken)
             clients.remove(socket)
             try { socket.close() } catch (_: Exception) {}
@@ -356,16 +440,36 @@ class LocalPeerServer(
     private fun handleIncomingMessage(
         raw: String,
         session: ConnectionSession,
-        channelBinding: ByteArray
+        channelBinding: ByteArray,
+        frameCounter: Long
     ): String? {
         val obj = try {
             JSONObject(raw)
         } catch (_: Exception) {
-            return null
+            return JSONObject()
+                .put("type", "error")
+                .put("device_id", deviceId)
+                .put("timestamp", System.currentTimeMillis())
+                .put("code", "E_BAD_REQUEST")
+                .put("message", "Malformed JSON")
+                .toString()
         }
 
         val type = obj.optString("type")
         val sourceDeviceId = obj.optString("device_id", "")
+        val msgId = obj.optString("id", "").ifBlank { null }
+
+        fun errorReply(code: String, message: String, retryable: Boolean = false): String {
+            val o = JSONObject()
+                .put("type", "error")
+                .put("device_id", deviceId)
+                .put("timestamp", System.currentTimeMillis())
+                .put("code", code)
+                .put("message", message)
+                .put("retryable", retryable)
+            if (msgId != null) o.put("ref", msgId)
+            return o.toString()
+        }
 
         when (type) {
             "auth_response" -> {
@@ -383,6 +487,7 @@ class LocalPeerServer(
                         .put("timestamp", System.currentTimeMillis())
                         .put("authenticated", true)
                         .put("session_token", token)
+                        .put("negotiated_caps", JSONArray(session.negotiatedCaps))
                         .toString()
                 } else {
                     JSONObject()
@@ -417,6 +522,7 @@ class LocalPeerServer(
                         .put("accepted", true)
                         .put("public_key", security.publicKeyBase64())
                         .put("session_token", token)
+                        .put("negotiated_caps", JSONArray(session.negotiatedCaps))
                         .toString()
                 } else {
                     JSONObject()
@@ -430,7 +536,7 @@ class LocalPeerServer(
             }
 
             "discovery_beacon", "auth_challenge", "key_exchange", "encrypted_frame",
-            "auth_result", "pair_response", "ack" -> return null
+            "auth_result", "pair_response", "error", "ack" -> return null
         }
 
         // Strict authentication + live trust check
@@ -446,10 +552,108 @@ class LocalPeerServer(
                     .put("error", "unauthenticated")
                     .toString()
             }
-            return null
+            return errorReply("E_FORBIDDEN", "unauthenticated")
         }
 
         when (type) {
+            "transfer_offer" -> {
+                val tid = obj.optString("transfer_id", "")
+                val name = sanitizeFilename(obj.optString("name", "file.bin"))
+                val size = obj.optLong("size", -1L)
+                if (tid.isBlank() || size < 0 || size > 4L * 1024L * 1024L * 1024L) {
+                    return errorReply("E_TOO_LARGE", "Invalid or oversized file offer")
+                }
+                val dir = ecosystemDownloadDir()
+                val safeTid = sanitizeFilename(tid)
+                val partFile = File(dir, "$name.$safeTid.part")
+                val metaFile = File(dir, "$name.$safeTid.part.meta.json")
+                val offset = if (partFile.exists() && partFile.length() <= size) partFile.length() else 0L
+                transfers[tid] = PendingTransfer(tid, authedId, name, size, partFile, metaFile)
+                mainHandler.post {
+                    Toast.makeText(context, "Receiving $name...", Toast.LENGTH_SHORT).show()
+                }
+                return JSONObject()
+                    .put("type", "transfer_accept")
+                    .put("device_id", deviceId)
+                    .put("timestamp", System.currentTimeMillis())
+                    .put("transfer_id", tid)
+                    .put("offset", offset)
+                    .toString()
+            }
+
+            "transfer_open" -> {
+                val tid = obj.optString("transfer_id", "")
+                val offset = obj.optLong("offset", 0L)
+                val pending = transfers[tid]
+                if (pending == null || pending.peerDeviceId != authedId || offset < 0 || offset > pending.size) {
+                    return errorReply("E_FORBIDDEN", "Invalid transfer_open")
+                }
+                val raf = java.io.RandomAccessFile(pending.partFile, "rw")
+                raf.setLength(offset)
+                raf.seek(offset)
+                session.activeBulkTransferId = tid
+                session.activeBulkFile = raf
+                session.activeBulkDeclaredSize = pending.size
+                session.activeBulkWritten = offset
+                session.activeBulkExpectedCounter = frameCounter + 1L
+                return JSONObject()
+                    .put("type", "transfer_accept")
+                    .put("device_id", deviceId)
+                    .put("timestamp", System.currentTimeMillis())
+                    .put("transfer_id", tid)
+                    .put("offset", offset)
+                    .toString()
+            }
+
+            "transfer_done" -> {
+                val tid = obj.optString("transfer_id", "")
+                val expectedSha = obj.optString("sha256", "")
+                val pending = transfers[tid] ?: return errorReply("E_BAD_REQUEST", "Unknown transfer_id")
+                try { session.activeBulkFile?.close() } catch (_: Exception) {}
+                session.activeBulkFile = null
+                val md = MessageDigest.getInstance("SHA-256")
+                pending.partFile.inputStream().use { ins ->
+                    val buf = ByteArray(65536)
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n <= 0) break
+                        md.update(buf, 0, n)
+                    }
+                }
+                val actualSha = md.digest().joinToString("") { "%02x".format(it) }
+                if (!actualSha.equals(expectedSha, ignoreCase = true)) {
+                    return errorReply("E_BAD_REQUEST", "SHA-256 verification failed", retryable = true)
+                }
+                val dest = createUniqueFile(ecosystemDownloadDir(), pending.safeName)
+                if (!pending.partFile.renameTo(dest)) {
+                    pending.partFile.copyTo(dest, overwrite = true)
+                    pending.partFile.delete()
+                }
+                pending.metaFile.delete()
+                transfers.remove(tid)
+                MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), null, null)
+                mainHandler.post {
+                    Toast.makeText(context, "Saved ${dest.name}", Toast.LENGTH_SHORT).show()
+                }
+                return JSONObject()
+                    .put("type", "transfer_done")
+                    .put("device_id", deviceId)
+                    .put("timestamp", System.currentTimeMillis())
+                    .put("transfer_id", tid)
+                    .put("total_bytes", dest.length())
+                    .put("sha256", actualSha)
+                    .toString()
+            }
+
+            "transfer_cancel" -> {
+                val tid = obj.optString("transfer_id", "")
+                transfers.remove(tid)?.let {
+                    it.partFile.delete()
+                    it.metaFile.delete()
+                }
+                return null
+            }
+
             "key_action" -> {
                 val key = obj.optString("key", "")
                 if (key.isNotEmpty()) {
@@ -502,6 +706,10 @@ class LocalPeerServer(
 
             "cast_intent" -> {
                 forwardToFlutter(raw)
+            }
+
+            else -> {
+                return errorReply("E_UNSUPPORTED_TYPE", "Unsupported message type '$type'")
             }
         }
 
@@ -626,19 +834,7 @@ class LocalPeerServer(
         return false
     }
 
-    // --- Authenticated LAN HTTP File Upload / List Server on Port 8901 ---
-
-    private fun runHttpFileServer() {
-        try {
-            val server = ServerSocket(HTTP_PORT)
-            httpServerSocket = server
-            while (running) {
-                val client = server.accept()
-                executor.execute { handleHttpClient(client) }
-            }
-        } catch (_: Exception) {
-        }
-    }
+    // --- Encrypted File Storage Helpers (legacy :8901 HTTP file routes removed in v0.5.0) ---
 
     private fun ecosystemDownloadDir(): File {
         val base = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
@@ -659,152 +855,6 @@ class LocalPeerServer(
             }
         }
         throw IllegalStateException("Too many colliding filenames")
-    }
-
-    private fun handleHttpClient(socket: Socket) {
-        try {
-            val input = BufferedInputStream(socket.getInputStream())
-            val output = BufferedOutputStream(socket.getOutputStream())
-            val reqLine = readAsciiLine(input) ?: return
-            val parts = reqLine.split(" ")
-            if (parts.size < 2) return
-            val method = parts[0]
-            val targetPath = parts[1]
-
-            val headers = HashMap<String, String>()
-            while (true) {
-                val line = readAsciiLine(input) ?: break
-                if (line.isEmpty()) break
-                val idx = line.indexOf(':')
-                if (idx > 0) {
-                    headers[line.substring(0, idx).trim().lowercase()] =
-                        line.substring(idx + 1).trim()
-                }
-            }
-
-            // Reject any browser-originated request
-            if (headers.containsKey("origin")) {
-                sendHttpResponse(output, 403, "text/plain", "Browser Origin not permitted")
-                return
-            }
-
-            // Require valid Bearer session token issued after Ed25519 authentication
-            val authHeader = headers["authorization"] ?: ""
-            val bearer = if (authHeader.startsWith("Bearer ")) authHeader.substring(7).trim() else null
-            if (security.policy.validateSessionToken(bearer) == null) {
-                sendHttpResponse(output, 401, "text/plain", "Unauthorized")
-                return
-            }
-
-            if (method == "GET" && targetPath.startsWith("/files")) {
-                val dir = ecosystemDownloadDir()
-                val arr = JSONArray()
-                dir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() }
-                    ?.take(30)?.forEach { f ->
-                        arr.put(
-                            JSONObject()
-                                .put("name", f.name)
-                                .put("size_bytes", f.length())
-                                .put("modified_ms", f.lastModified())
-                                .put("path", f.absolutePath)
-                        )
-                    }
-                sendHttpResponse(output, 200, "application/json", arr.toString())
-                return
-            }
-
-            if (method == "POST" && targetPath.startsWith("/upload")) {
-                val contentLength = headers["content-length"]?.toLongOrNull() ?: -1L
-                if (contentLength > MAX_UPLOAD_BYTES) {
-                    sendHttpResponse(output, 413, "text/plain", "Payload Too Large")
-                    return
-                }
-
-                val rawName = parseQueryParam(targetPath, "name") ?: "shared_file.bin"
-                val safeName = sanitizeFilename(rawName)
-                val dest = createUniqueFile(ecosystemDownloadDir(), safeName)
-
-                var written = 0L
-                var overflow = false
-                try {
-                    FileOutputStream(dest).use { fos ->
-                        val buf = ByteArray(65536)
-                        if (contentLength >= 0) {
-                            var remaining = contentLength
-                            while (remaining > 0) {
-                                val toRead = minOf(buf.size.toLong(), remaining).toInt()
-                                val n = input.read(buf, 0, toRead)
-                                if (n <= 0) break
-                                written += n
-                                if (written > MAX_UPLOAD_BYTES) {
-                                    overflow = true
-                                    break
-                                }
-                                fos.write(buf, 0, n)
-                                remaining -= n
-                            }
-                        } else {
-                            while (true) {
-                                val n = input.read(buf)
-                                if (n <= 0) break
-                                written += n
-                                if (written > MAX_UPLOAD_BYTES) {
-                                    overflow = true
-                                    break
-                                }
-                                fos.write(buf, 0, n)
-                            }
-                        }
-                    }
-                } catch (e: Exception) {
-                    dest.delete()
-                    sendHttpResponse(output, 500, "text/plain", "Upload failed")
-                    return
-                }
-
-                if (overflow) {
-                    dest.delete()
-                    sendHttpResponse(output, 413, "text/plain", "Payload Too Large")
-                    return
-                }
-
-                MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), null, null)
-                mainHandler.post {
-                    Toast.makeText(context, "Received file: ${dest.name}", Toast.LENGTH_LONG).show()
-                }
-
-                val resp = JSONObject()
-                    .put("status", "ok")
-                    .put("filename", dest.name)
-                    .put("size_bytes", written)
-                    .put("saved_path", dest.absolutePath)
-                    .toString()
-                sendHttpResponse(output, 200, "application/json", resp)
-                return
-            }
-
-            sendHttpResponse(output, 404, "text/plain", "Not Found")
-        } catch (_: Exception) {
-        } finally {
-            try { socket.close() } catch (_: Exception) {}
-        }
-    }
-
-    private fun parseQueryParam(path: String, key: String): String? {
-        val qIdx = path.indexOf('?')
-        if (qIdx < 0) return null
-        val query = path.substring(qIdx + 1)
-        for (pair in query.split('&')) {
-            val eq = pair.indexOf('=')
-            if (eq > 0 && pair.substring(0, eq) == key) {
-                return try {
-                    URLDecoder.decode(pair.substring(eq + 1), "UTF-8")
-                } catch (_: Exception) {
-                    pair.substring(eq + 1)
-                }
-            }
-        }
-        return null
     }
 
     private fun sanitizeFilename(name: String): String {
@@ -898,7 +948,7 @@ class LocalPeerServer(
                 length = (length shl 8) or (ext[i].toLong() and 0xFFL)
             }
         }
-        if (length < 0 || length > 16L * 1024L * 1024L) return null
+        if (length < 0 || length > 1024L * 1024L) return null
         val mask = if (masked) (readExact(input, 4) ?: return null) else ByteArray(0)
         val payload = if (length > 0) (readExact(input, length.toInt()) ?: return null) else ByteArray(0)
         if (masked) {

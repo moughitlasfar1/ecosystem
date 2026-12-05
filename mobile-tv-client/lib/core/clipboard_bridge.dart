@@ -3,15 +3,18 @@ import 'dart:convert';
 import 'package:flutter/services.dart';
 import 'protocol.dart';
 
-/// Bridges Flutter with Android's authenticated `EcosystemClipboardService` & `LocalPeerServer`
-/// (multi-peer background links + direct TV peer server on :8900/:8901).
+/// Bridges Flutter with Android's authenticated `EcosystemClipboardService`, `LocalPeerServer`,
+/// Share Sheet staging cache, and per-app notification privacy filter.
 class PlatformBridge {
   static const MethodChannel _channel = MethodChannel('com.ecosystem.client/platform');
 
   final StreamController<EcosystemMessage> _localPeerMsgController =
       StreamController<EcosystemMessage>.broadcast();
+  final StreamController<List<String>> _sharedFilesController =
+      StreamController<List<String>>.broadcast();
 
   Stream<EcosystemMessage> get localPeerMessages => _localPeerMsgController.stream;
+  Stream<List<String>> get sharedFilesStream => _sharedFilesController.stream;
 
   PlatformBridge() {
     _channel.setMethodCallHandler((call) async {
@@ -24,6 +27,11 @@ class PlatformBridge {
               _localPeerMsgController.add(EcosystemMessage.fromJson(decoded));
             }
           } catch (_) {}
+        }
+      } else if (call.method == 'onSharedFiles') {
+        final list = (call.arguments as List?)?.cast<String>() ?? const [];
+        if (list.isNotEmpty && !_sharedFilesController.isClosed) {
+          _sharedFilesController.add(list);
         }
       }
     });
@@ -155,28 +163,46 @@ class PlatformBridge {
     } catch (_) {}
   }
 
+  Future<void> setNotificationPackageAllowed(String packageName, bool allow) async {
+    try {
+      await _channel.invokeMethod('setNotificationPackageAllowed', {
+        'packageName': packageName,
+        'allow': allow,
+      });
+    } catch (_) {}
+  }
+
   Future<void> requestIgnoreBatteryOptimizations() async {
     try {
       await _channel.invokeMethod('requestIgnoreBatteryOptimizations');
     } catch (_) {}
   }
 
-  Future<Map<String, dynamic>?> pickAndUploadFile({
-    required String host,
-    required String target,
-    required String authToken,
-    int mediaPort = 8901,
-  }) async {
-    final raw = await _channel.invokeMethod<Map>('pickAndUploadFile', {
-      'baseUrl': 'http://$host:$mediaPort',
-      'target': target,
-      'authToken': authToken,
-    });
+  /// Opens the system document picker and stages the selected file in `cacheDir/shared_inbox/`
+  /// so Dart's AEAD-encrypted `TransferService` (`files.v2`) can stream it directly over `:8900`.
+  Future<Map<String, dynamic>?> pickFileToCache() async {
+    final raw = await _channel.invokeMethod<Map>('pickFileToCache');
     if (raw == null) return null;
     return Map<String, dynamic>.from(raw);
   }
 
+  Future<List<String>> consumePendingSharedFiles() async {
+    try {
+      final raw = await _channel.invokeMethod<List>('consumePendingSharedFiles');
+      return raw?.cast<String>() ?? const [];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<void> deleteCachedShareFile(String path) async {
+    try {
+      await _channel.invokeMethod('deleteCachedShareFile', {'path': path});
+    } catch (_) {}
+  }
+
   Future<void> dispose() async {
     await _localPeerMsgController.close();
+    await _sharedFilesController.close();
   }
 }

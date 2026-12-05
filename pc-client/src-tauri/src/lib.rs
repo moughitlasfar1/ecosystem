@@ -5,6 +5,7 @@ pub mod network_listener;
 pub mod pairing;
 pub mod protocol;
 pub mod secure_channel;
+pub mod transfer;
 pub mod tray;
 pub mod tv_adb_bridge;
 #[cfg(target_os = "linux")]
@@ -21,10 +22,13 @@ use crate::discovery::DiscoveryAdvertiser;
 use crate::media_server::{MediaRegistry, SharedFileEntry};
 use crate::network_listener::{MirroredNotification, ServiceState};
 use crate::pairing::{
-    PairedPeer, PairingManager, PeerPermissions, PendingPairInfo, SessionTokenStore,
-    DEFAULT_PAIRING_WINDOW_SECS,
+    FileConsentMode, PairedPeer, PairingManager, PeerPermissions, PendingPairInfo,
+    SessionTokenStore, DEFAULT_PAIRING_WINDOW_SECS,
 };
 use crate::protocol::{EcosystemEvent, WireEnvelope};
+use crate::transfer::{
+    PendingTransferPrompt, TransferManager, TransferSummary, DEFAULT_MAX_TRANSFER_BYTES,
+};
 use crate::tv_adb_bridge::{AdbDeviceInfo, DeviceCommand, DeviceTarget};
 
 pub const WS_PORT: u16 = 8900;
@@ -35,6 +39,7 @@ pub struct AppContext {
     pub device_name: String,
     pub pairing: Arc<PairingManager>,
     pub sessions: Arc<SessionTokenStore>,
+    pub transfers: Arc<TransferManager>,
     pub service_state: Arc<ServiceState>,
     pub media_registry: MediaRegistry,
     pub outbound_tx: broadcast::Sender<String>,
@@ -45,6 +50,7 @@ pub struct AppContext {
 pub struct HubStatus {
     pub device_id: String,
     pub device_name: String,
+    pub app_version: String,
     pub ip: String,
     pub ws_port: u16,
     pub media_port: u16,
@@ -58,6 +64,8 @@ pub struct HubStatus {
     pub pending_pairs: Vec<PendingPairInfo>,
     pub paired_peers: Vec<PairedPeer>,
     pub recent_notifications: Vec<MirroredNotification>,
+    pub active_transfers: Vec<TransferSummary>,
+    pub pending_transfers: Vec<PendingTransferPrompt>,
 }
 
 fn build_pairing_uri(
@@ -97,6 +105,7 @@ fn get_hub_status(ctx: State<'_, AppContext>) -> HubStatus {
     HubStatus {
         device_id: ctx.device_id.clone(),
         device_name: ctx.device_name.clone(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
         ip,
         ws_port: WS_PORT,
         media_port: MEDIA_PORT,
@@ -110,6 +119,8 @@ fn get_hub_status(ctx: State<'_, AppContext>) -> HubStatus {
         pending_pairs: ctx.pairing.list_pending_pairs(),
         paired_peers: ctx.pairing.list_peers(),
         recent_notifications: ctx.service_state.list_notifications(),
+        active_transfers: ctx.transfers.list_transfers(),
+        pending_transfers: ctx.transfers.list_pending_prompts(),
     }
 }
 
@@ -136,12 +147,20 @@ fn approve_pending_pair(
     input: Option<bool>,
     clipboard: Option<bool>,
     files: Option<bool>,
+    notifications: Option<bool>,
+    files_mode: Option<FileConsentMode>,
 ) -> bool {
     let perms = match (input, clipboard, files) {
         (Some(i), Some(c), Some(f)) => Some(PeerPermissions {
             input: i,
             clipboard: c,
             files: f,
+            files_mode: files_mode.or(Some(if f {
+                FileConsentMode::Allow
+            } else {
+                FileConsentMode::Deny
+            })),
+            notifications: notifications.unwrap_or(true),
         }),
         _ => None,
     };
@@ -149,9 +168,24 @@ fn approve_pending_pair(
 }
 
 #[tauri::command]
+fn resolve_transfer_prompt(
+    ctx: State<'_, AppContext>,
+    transfer_id: String,
+    approved: bool,
+) -> bool {
+    ctx.transfers.resolve_consent(&transfer_id, approved)
+}
+
+#[tauri::command]
+fn cancel_transfer(ctx: State<'_, AppContext>, transfer_id: String) -> bool {
+    ctx.transfers.cancel_transfer(&transfer_id, true)
+}
+
+#[tauri::command]
 fn revoke_peer(ctx: State<'_, AppContext>, device_id: String) -> bool {
     let removed = ctx.pairing.revoke_peer(&device_id);
     ctx.sessions.revoke_device(&device_id);
+    ctx.media_registry.revoke_for_device(&device_id);
     removed
 }
 
@@ -162,13 +196,22 @@ fn update_peer_permissions(
     input: bool,
     clipboard: bool,
     files: bool,
+    notifications: Option<bool>,
+    files_mode: Option<FileConsentMode>,
 ) -> Option<PairedPeer> {
+    let mode = files_mode.unwrap_or(if files {
+        FileConsentMode::Allow
+    } else {
+        FileConsentMode::Deny
+    });
     ctx.pairing.update_peer_permissions(
         &device_id,
         PeerPermissions {
             input,
             clipboard,
-            files,
+            files: mode != FileConsentMode::Deny,
+            files_mode: Some(mode),
+            notifications: notifications.unwrap_or(true),
         },
     )
 }
@@ -323,12 +366,14 @@ fn cast_local_file(
     file_path: String,
     media_type: String,
     title: Option<String>,
+    target_ip: Option<String>,
 ) -> Result<String, String> {
     let path = PathBuf::from(&file_path);
     if !path.exists() {
         return Err(format!("File does not exist: {}", file_path));
     }
-    let token = ctx.media_registry.register_file(path);
+    let allowed_ip = target_ip.and_then(|s| s.parse().ok());
+    let token = ctx.media_registry.register_cast(path, allowed_ip, None);
     let ip = local_ip_address::local_ip()
         .map(|addr| addr.to_string())
         .unwrap_or_else(|_| "127.0.0.1".to_string());
@@ -364,6 +409,10 @@ pub fn run() {
     let (outbound_tx, _) = broadcast::channel::<String>(64);
     let media_registry = MediaRegistry::default();
     let sessions = Arc::new(SessionTokenStore::new());
+    let transfers = Arc::new(TransferManager::new(
+        media_server::received_dir(),
+        DEFAULT_MAX_TRANSFER_BYTES,
+    ));
 
     let advertiser = DiscoveryAdvertiser::start(
         &device_id,
@@ -380,6 +429,8 @@ pub fn run() {
         WS_PORT,
         Arc::clone(&pairing),
         Arc::clone(&sessions),
+        Arc::clone(&transfers),
+        media_registry.clone(),
         outbound_tx.clone(),
     ));
 
@@ -388,6 +439,7 @@ pub fn run() {
         device_name,
         pairing: Arc::clone(&pairing),
         sessions: Arc::clone(&sessions),
+        transfers: Arc::clone(&transfers),
         service_state: Arc::clone(&service_state),
         media_registry: media_registry.clone(),
         outbound_tx: outbound_tx.clone(),
@@ -397,7 +449,6 @@ pub fn run() {
     tauri::Builder::default()
         .manage(app_ctx)
         .on_window_event(|window, event| {
-            // Keep the ecosystem alive in the system tray when closing the window
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let _ = window.hide();
@@ -409,6 +460,8 @@ pub fn run() {
             disable_pairing_mode,
             rotate_pairing_pin,
             approve_pending_pair,
+            resolve_transfer_prompt,
+            cancel_transfer,
             revoke_peer,
             update_peer_permissions,
             clear_notifications,
@@ -429,7 +482,6 @@ pub fn run() {
         .setup(move |app| {
             let _ = tray::setup_tray(app);
 
-            // Spawn WebSocket listener on port 8900
             let ws_state = Arc::clone(&service_state);
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = network_listener::start_ecosystem_listener(WS_PORT, ws_state).await
@@ -438,7 +490,6 @@ pub fn run() {
                 }
             });
 
-            // Spawn bidirectional clipboard watcher
             let cb_device = device_id.clone();
             let cb_handle = Arc::clone(&service_state.clipboard);
             let cb_echo = Arc::clone(&service_state.last_remote_clipboard);
@@ -448,19 +499,9 @@ pub fn run() {
                     .await;
             });
 
-            // Spawn authenticated local HTTP server on port 8901 for casting & file transfer
             let media_reg = media_registry.clone();
-            let media_pairing = Arc::clone(&pairing);
-            let media_sessions = Arc::clone(&sessions);
             tauri::async_runtime::spawn(async move {
-                if let Err(e) = media_server::start_media_server(
-                    MEDIA_PORT,
-                    media_reg,
-                    media_pairing,
-                    media_sessions,
-                )
-                .await
-                {
+                if let Err(e) = media_server::start_media_server(MEDIA_PORT, media_reg).await {
                     eprintln!("[Ecosystem][Media] Fatal server error: {}", e);
                 }
             });

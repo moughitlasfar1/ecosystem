@@ -18,14 +18,8 @@ import android.provider.Settings
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody
-import okio.BufferedSink
-import okio.source
-import java.net.URLEncoder
-import java.util.concurrent.TimeUnit
+import java.io.File
+import java.io.FileOutputStream
 
 class MainActivity : FlutterActivity() {
     companion object {
@@ -36,16 +30,9 @@ class MainActivity : FlutterActivity() {
         var platformChannel: MethodChannel? = null
     }
 
-    private var pendingUploadResult: MethodChannel.Result? = null
-    private var pendingUploadBaseUrl: String = ""
-    private var pendingUploadTarget: String = "pc"
-    private var pendingUploadAuthToken: String = ""
+    private var pendingPickResult: MethodChannel.Result? = null
+    private val pendingSharedPaths = mutableListOf<String>()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val uploadClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .writeTimeout(0, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
-        .build()
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -134,24 +121,9 @@ class MainActivity : FlutterActivity() {
                     result.success(EcosystemClipboardService.getSavedPeer(this, role))
                 }
 
-                "pickAndUploadFile" -> {
-                    val baseUrl = call.argument<String>("baseUrl") ?: ""
-                    val target = call.argument<String>("target") ?: "pc"
-                    val authToken = call.argument<String>("authToken") ?: ""
-                    if (baseUrl.isBlank()) {
-                        result.error("NO_HOST", "Not connected to peer", null)
-                        return@setMethodCallHandler
-                    }
-                    if (authToken.isBlank()) {
-                        result.error("UNAUTHENTICATED", "Pair and authenticate with peer before transferring files", null)
-                        return@setMethodCallHandler
-                    }
-                    pendingUploadResult?.error("CANCELLED", "Replaced by new picker", null)
-                    pendingUploadResult = result
-                    pendingUploadBaseUrl = baseUrl.trimEnd('/')
-                    pendingUploadTarget = target
-                    pendingUploadAuthToken = authToken
-
+                "pickFileToCache" -> {
+                    pendingPickResult?.error("CANCELLED", "Replaced by new picker", null)
+                    pendingPickResult = result
                     val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
                         type = "*/*"
@@ -182,6 +154,15 @@ class MainActivity : FlutterActivity() {
                     result.success(enabled.contains(packageName))
                 }
 
+                "setNotificationPackageAllowed" -> {
+                    val pkg = call.argument<String>("packageName") ?: ""
+                    val allow = call.argument<Boolean>("allow") ?: false
+                    if (pkg.isNotBlank()) {
+                        EcosystemNotificationListener.setPackageAllowed(this, pkg, allow)
+                    }
+                    result.success(true)
+                }
+
                 "requestIgnoreBatteryOptimizations" -> {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -194,9 +175,83 @@ class MainActivity : FlutterActivity() {
                     result.success(true)
                 }
 
+                "consumePendingSharedFiles" -> {
+                    val out = ArrayList(pendingSharedPaths)
+                    pendingSharedPaths.clear()
+                    result.success(out)
+                }
+
+                "deleteCachedShareFile" -> {
+                    val path = call.argument<String>("path") ?: ""
+                    val cacheRoot = File(cacheDir, "shared_inbox").canonicalPath
+                    val target = File(path)
+                    val deleted = try {
+                        target.canonicalPath.startsWith(cacheRoot) && target.delete()
+                    } catch (_: Exception) {
+                        false
+                    }
+                    result.success(deleted)
+                }
+
                 else -> result.notImplemented()
             }
         }
+
+        handleShareIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleShareIntent(intent)
+    }
+
+    private fun copyUriToCache(uri: Uri): Triple<String, String, Long> {
+        val (rawName, _) = queryFileMeta(uri)
+        val safeName = rawName.replace(Regex("[^A-Za-z0-9._ -]"), "_")
+        val dir = File(cacheDir, "shared_inbox").apply { mkdirs() }
+        val dest = File(dir, "${System.currentTimeMillis()}_$safeName")
+        contentResolver.openInputStream(uri)?.use { input ->
+            FileOutputStream(dest).use { output ->
+                input.copyTo(output)
+            }
+        } ?: throw IllegalStateException("Cannot open selected URI")
+        return Triple(dest.absolutePath, safeName, dest.length())
+    }
+
+    private fun handleShareIntent(intent: Intent?) {
+        if (intent == null) return
+        val uris = mutableListOf<Uri>()
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                @Suppress("DEPRECATION")
+                val u = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+                if (u != null) uris.add(u)
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                @Suppress("DEPRECATION")
+                val list = intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+                if (list != null) uris.addAll(list)
+            }
+            else -> return
+        }
+        if (uris.isEmpty()) return
+
+        Thread {
+            val copied = mutableListOf<String>()
+            for (uri in uris) {
+                try {
+                    val (path, _, _) = copyUriToCache(uri)
+                    copied.add(path)
+                } catch (_: Exception) {
+                }
+            }
+            if (copied.isNotEmpty()) {
+                mainHandler.post {
+                    pendingSharedPaths.addAll(copied)
+                    platformChannel?.invokeMethod("onSharedFiles", copied)
+                }
+            }
+        }.start()
     }
 
     @Deprecated("Deprecated in Java")
@@ -204,8 +259,8 @@ class MainActivity : FlutterActivity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != REQ_PICK_FILE) return
 
-        val callback = pendingUploadResult
-        pendingUploadResult = null
+        val callback = pendingPickResult
+        pendingPickResult = null
         if (callback == null) return
 
         val uri = if (resultCode == Activity.RESULT_OK) data?.data else null
@@ -214,54 +269,22 @@ class MainActivity : FlutterActivity() {
             return
         }
 
-        val baseUrl = pendingUploadBaseUrl
-        val target = pendingUploadTarget
-        val authToken = pendingUploadAuthToken
-
         Thread {
             try {
-                val (fileName, fileSize) = queryFileMeta(uri)
-                val encodedName = URLEncoder.encode(fileName, "UTF-8")
-                val url = "$baseUrl/upload?name=$encodedName&target=$target"
-
-                val body = object : RequestBody() {
-                    override fun contentType() = "application/octet-stream".toMediaType()
-                    override fun contentLength(): Long = fileSize
-                    override fun writeTo(sink: BufferedSink) {
-                        val input = contentResolver.openInputStream(uri)
-                            ?: throw IllegalStateException("Cannot open selected file")
-                        input.use { stream ->
-                            sink.writeAll(stream.source())
-                        }
-                    }
-                }
-
-                val request = Request.Builder()
-                    .url(url)
-                    .header("Authorization", "Bearer $authToken")
-                    .post(body)
-                    .build()
-                uploadClient.newCall(request).execute().use { resp ->
-                    val respText = resp.body?.string() ?: ""
-                    mainHandler.post {
-                        if (resp.isSuccessful) {
-                            callback.success(
-                                mapOf(
-                                    "cancelled" to false,
-                                    "filename" to fileName,
-                                    "size_bytes" to fileSize,
-                                    "target" to target,
-                                    "response" to respText
-                                )
-                            )
-                        } else {
-                            callback.error("UPLOAD_HTTP_${resp.code}", respText, null)
-                        }
-                    }
+                val (path, fileName, sizeBytes) = copyUriToCache(uri)
+                mainHandler.post {
+                    callback.success(
+                        mapOf(
+                            "cancelled" to false,
+                            "path" to path,
+                            "filename" to fileName,
+                            "size_bytes" to sizeBytes
+                        )
+                    )
                 }
             } catch (e: Exception) {
                 mainHandler.post {
-                    callback.error("UPLOAD_FAILED", e.message ?: e.toString(), null)
+                    callback.error("PICK_FAILED", e.message ?: e.toString(), null)
                 }
             }
         }.start()

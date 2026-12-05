@@ -1,7 +1,8 @@
 """Zero-dependency pure-Python RFC 7748 X25519 + RFC 5869 HKDF-SHA256 + RFC 8439 ChaCha20-Poly1305.
 
 Matches `pc-client/src-tauri/src/secure_channel.rs`, `Ed25519Auth.kt`, and `secure_channel.dart`
-byte-for-byte so our QA harness can test directly against the real compiled Rust PC binary.
+byte-for-byte, including v0.5.0 protocol/capability transcript binding, raw `seal_bytes`/`open_bytes`,
+and the 6-digit Short Authentication Code (SAC).
 """
 
 from __future__ import annotations
@@ -9,13 +10,61 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import os
 import struct
+from typing import Iterable
 
 from ed25519_pure import verify_ed25519
 
+PROTOCOL_MAJOR = 1
+PROTOCOL_MINOR = 1
+SUPPORTED_RANGE = "1.0..1.1"
+BASELINE_V10_CAPS: tuple[str, ...] = ("cast", "clipboard", "input")
+DEFAULT_PC_CAPS: tuple[str, ...] = (
+    "cast",
+    "clipboard",
+    "files.v2",
+    "input",
+    "notifications",
+    "tv_adb",
+)
+DEFAULT_CLIENT_CAPS: tuple[str, ...] = (
+    "cast",
+    "clipboard",
+    "files.v2",
+    "input",
+    "notifications",
+)
+
 _P25519 = (1 << 255) - 19
 _A24 = 121665
+
+
+# --- Protocol Version & Capability Negotiation ---
+
+def canonical_hello_json(major: int, minor: int, caps: Iterable[str]) -> str:
+    sorted_caps = sorted(set(caps))
+    return json.dumps(
+        {"caps": sorted_caps, "proto": {"major": int(major), "minor": int(minor)}},
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+
+
+def hello_caps_hash(major: int, minor: int, caps: Iterable[str]) -> bytes:
+    return hashlib.sha256(canonical_hello_json(major, minor, caps).encode("utf-8")).digest()
+
+
+def intersect_caps(local_caps: Iterable[str], remote_caps: Iterable[str]) -> list[str]:
+    return sorted(set(local_caps) & set(remote_caps))
+
+
+def short_auth_code(channel_binding: bytes) -> str:
+    if len(channel_binding) < 4:
+        raise ValueError("channel_binding must be at least 4 bytes")
+    val = int.from_bytes(channel_binding[:4], "big") % 1_000_000
+    return f"{val:06d}"
 
 
 # --- RFC 7748 X25519 ---
@@ -71,11 +120,14 @@ def x25519(scalar: bytes, u_bytes: bytes) -> bytes:
     return res.to_bytes(32, "little")
 
 
+def x25519_public_from_private(priv: bytes) -> bytes:
+    base = (9).to_bytes(32, "little")
+    return x25519(priv, base)
+
+
 def x25519_keygen() -> tuple[bytes, bytes]:
     priv = os.urandom(32)
-    base = (9).to_bytes(32, "little")
-    pub = x25519(priv, base)
-    return priv, pub
+    return priv, x25519_public_from_private(priv)
 
 
 # --- RFC 5869 HKDF-SHA256 ---
@@ -173,10 +225,18 @@ def chacha20_poly1305_decrypt(key: bytes, nonce: bytes, ct_and_tag: bytes, aad: 
     return _chacha20_xor(key, 1, nonce, ct)
 
 
-# --- Ecosystem v2 Protocol Binding ---
+# --- Ecosystem v2 / v1.1 Protocol Binding ---
 
-def server_handshake_transcript(server_id: str, server_nonce: bytes, server_eph_pub: bytes) -> bytes:
-    return b"ecosystem-v2-srv|" + server_id.encode("utf-8") + b"|" + server_nonce + server_eph_pub
+def server_handshake_transcript(
+    server_id: str,
+    server_nonce: bytes,
+    server_eph_pub: bytes,
+    server_hello_hash: bytes | None = None,
+) -> bytes:
+    base = b"ecosystem-v2-srv|" + server_id.encode("utf-8") + b"|" + server_nonce + server_eph_pub
+    if server_hello_hash is not None:
+        return base + server_hello_hash
+    return base
 
 
 def compute_channel_binding(
@@ -186,6 +246,8 @@ def compute_channel_binding(
     client_nonce: bytes,
     server_x25519_pub: bytes,
     client_x25519_pub: bytes,
+    server_hello_hash: bytes | None = None,
+    client_hello_hash: bytes | None = None,
 ) -> bytes:
     h = hashlib.sha256()
     h.update(b"ecosystem-v2-bind|")
@@ -196,6 +258,9 @@ def compute_channel_binding(
     h.update(client_nonce)
     h.update(server_x25519_pub)
     h.update(client_x25519_pub)
+    if server_hello_hash is not None and client_hello_hash is not None:
+        h.update(server_hello_hash)
+        h.update(client_hello_hash)
     return h.digest()
 
 
@@ -205,8 +270,11 @@ def verify_server_handshake(
     server_nonce: bytes,
     server_eph_pub: bytes,
     server_sig_b64: str,
+    server_hello_hash: bytes | None = None,
 ) -> bool:
-    transcript = server_handshake_transcript(server_id, server_nonce, server_eph_pub)
+    transcript = server_handshake_transcript(
+        server_id, server_nonce, server_eph_pub, server_hello_hash
+    )
     return verify_ed25519(server_pub_b64, transcript, server_sig_b64)
 
 
@@ -217,6 +285,10 @@ class SecureChannelPy:
         self.channel_binding = channel_binding
         self._send_counter = 0
         self._recv_counter = 0
+
+    @property
+    def auth_code(self) -> str:
+        return short_auth_code(self.channel_binding)
 
     @classmethod
     def derive(
@@ -230,6 +302,8 @@ class SecureChannelPy:
         server_ed25519_pub: bytes,
         server_nonce: bytes,
         client_nonce: bytes,
+        server_hello_hash: bytes | None = None,
+        client_hello_hash: bytes | None = None,
     ) -> "SecureChannelPy":
         shared = x25519(my_x25519_priv, peer_x25519_pub)
         if all(b == 0 for b in shared):
@@ -241,7 +315,14 @@ class SecureChannelPy:
         s2c_key = hkdf_sha256(shared, salt, b"ecosystem-v2-s2c|" + srv_pub + cli_pub, 32)
         send_key, recv_key = (s2c_key, c2s_key) if is_server else (c2s_key, s2c_key)
         binding = compute_channel_binding(
-            server_id, server_ed25519_pub, server_nonce, client_nonce, srv_pub, cli_pub
+            server_id,
+            server_ed25519_pub,
+            server_nonce,
+            client_nonce,
+            srv_pub,
+            cli_pub,
+            server_hello_hash,
+            client_hello_hash,
         )
         return cls(send_key, recv_key, binding)
 
@@ -253,18 +334,23 @@ class SecureChannelPy:
     def _aad(counter: int) -> bytes:
         return b"ecosystem-v2-frame|" + struct.pack("<Q", counter)
 
-    def encrypt_text(self, plaintext: str) -> tuple[int, str]:
+    def seal_bytes(self, plaintext: bytes) -> tuple[int, bytes]:
         c = self._send_counter
         self._send_counter += 1
-        ct = chacha20_poly1305_encrypt(
-            self._send_key, self._nonce(c), plaintext.encode("utf-8"), self._aad(c)
-        )
+        ct = chacha20_poly1305_encrypt(self._send_key, self._nonce(c), plaintext, self._aad(c))
+        return c, ct
+
+    def open_bytes(self, counter: int, ciphertext: bytes) -> bytes:
+        if counter != self._recv_counter:
+            raise ValueError(f"AEAD counter mismatch (expected {self._recv_counter}, got {counter})")
+        pt = chacha20_poly1305_decrypt(self._recv_key, self._nonce(counter), ciphertext, self._aad(counter))
+        self._recv_counter += 1
+        return pt
+
+    def encrypt_text(self, plaintext: str) -> tuple[int, str]:
+        c, ct = self.seal_bytes(plaintext.encode("utf-8"))
         return c, base64.b64encode(ct).decode("ascii")
 
     def decrypt_text(self, counter: int, ciphertext_b64: str) -> str:
-        if counter != self._recv_counter:
-            raise ValueError(f"AEAD counter mismatch (expected {self._recv_counter}, got {counter})")
         raw = base64.b64decode(ciphertext_b64)
-        pt = chacha20_poly1305_decrypt(self._recv_key, self._nonce(counter), raw, self._aad(counter))
-        self._recv_counter += 1
-        return pt.decode("utf-8")
+        return self.open_bytes(counter, raw).decode("utf-8")

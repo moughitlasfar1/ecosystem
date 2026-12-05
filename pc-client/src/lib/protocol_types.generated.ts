@@ -1,4 +1,4 @@
-// AUTO-GENERATED from /proto/events.json via `python3 tools/proto_gen.py --write`.
+// AUTO-GENERATED from /proto/events.json & /proto/error.json via `python3 tools/proto_gen.py --write`.
 // Do not edit by hand.
 
 export type EcosystemEventType =
@@ -20,6 +20,14 @@ export type EcosystemEventType =
   | "notification_mirror" |
   | "launch_app" |
   | "file_transfer" |
+  | "transfer_offer" |
+  | "transfer_accept" |
+  | "transfer_reject" |
+  | "transfer_open" |
+  | "transfer_progress" |
+  | "transfer_cancel" |
+  | "transfer_done" |
+  | "error" |
   | "ack";
 
 export const ECOSYSTEM_EVENT_TYPES: readonly EcosystemEventType[] = [
@@ -41,7 +49,32 @@ export const ECOSYSTEM_EVENT_TYPES: readonly EcosystemEventType[] = [
   "notification_mirror",
   "launch_app",
   "file_transfer",
+  "transfer_offer",
+  "transfer_accept",
+  "transfer_reject",
+  "transfer_open",
+  "transfer_progress",
+  "transfer_cancel",
+  "transfer_done",
+  "error",
   "ack",
+] as const;
+
+export type EcosystemErrorCode =
+  | "E_PROTOCOL_VERSION" |
+  | "E_UNSUPPORTED_TYPE" |
+  | "E_BAD_REQUEST" |
+  | "E_FORBIDDEN" |
+  | "E_BUSY" |
+  | "E_TOO_LARGE";
+
+export const ECOSYSTEM_ERROR_CODES: readonly EcosystemErrorCode[] = [
+  "E_PROTOCOL_VERSION",
+  "E_UNSUPPORTED_TYPE",
+  "E_BAD_REQUEST",
+  "E_FORBIDDEN",
+  "E_BUSY",
+  "E_TOO_LARGE",
 ] as const;
 
 export const ECOSYSTEM_REQUIRED_FIELDS: Record<EcosystemEventType, readonly string[]> = {
@@ -63,5 +96,13 @@ export const ECOSYSTEM_REQUIRED_FIELDS: Record<EcosystemEventType, readonly stri
   "notification_mirror": ["notification_id", "package_name", "app_name", "title", "body"],
   "launch_app": ["package_name"],
   "file_transfer": ["filename", "size_bytes"],
+  "transfer_offer": ["transfer_id", "name", "size", "chunk_size"],
+  "transfer_accept": ["transfer_id", "offset"],
+  "transfer_reject": ["transfer_id", "reason"],
+  "transfer_open": ["transfer_id", "direction", "offset"],
+  "transfer_progress": ["transfer_id", "bytes_transferred", "total_bytes"],
+  "transfer_cancel": ["transfer_id"],
+  "transfer_done": ["transfer_id", "total_bytes", "sha256"],
+  "error": ["code", "message"],
   "ack": ["ack_seq", "status"],
 } as const;

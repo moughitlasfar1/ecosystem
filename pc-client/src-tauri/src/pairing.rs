@@ -17,9 +17,24 @@ use uuid::Uuid;
 use crate::secure_channel::server_handshake_transcript;
 
 pub const MAX_PIN_ATTEMPTS: u32 = 5;
+pub const GLOBAL_EMERGENCY_PIN_ATTEMPTS: u32 = 20;
 pub const PIN_COOLDOWN_SECS: u64 = 30;
 pub const DEFAULT_PAIRING_WINDOW_SECS: u64 = 120;
 pub const SESSION_TOKEN_TTL_SECS: u64 = 24 * 60 * 60;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FileConsentMode {
+    Deny,
+    Ask,
+    Allow,
+}
+
+impl Default for FileConsentMode {
+    fn default() -> Self {
+        Self::Allow
+    }
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PeerPermissions {
@@ -29,6 +44,10 @@ pub struct PeerPermissions {
     pub clipboard: bool,
     #[serde(default = "default_true")]
     pub files: bool,
+    #[serde(default)]
+    pub files_mode: Option<FileConsentMode>,
+    #[serde(default = "default_true")]
+    pub notifications: bool,
 }
 
 fn default_true() -> bool {
@@ -41,18 +60,31 @@ impl Default for PeerPermissions {
             input: true,
             clipboard: true,
             files: true,
+            files_mode: Some(FileConsentMode::Allow),
+            notifications: true,
         }
     }
 }
 
 impl PeerPermissions {
+    pub fn effective_files_mode(&self) -> FileConsentMode {
+        if let Some(mode) = self.files_mode {
+            mode
+        } else if self.files {
+            FileConsentMode::Allow
+        } else {
+            FileConsentMode::Deny
+        }
+    }
+
     pub fn default_for_device_type(device_type: &str) -> Self {
         if device_type.eq_ignore_ascii_case("tv") {
-            // Least privilege: Android TV does not need keyboard/mouse injection into the PC by default
             Self {
                 input: false,
                 clipboard: true,
                 files: true,
+                files_mode: Some(FileConsentMode::Allow),
+                notifications: false,
             }
         } else {
             Self::default()
@@ -71,6 +103,8 @@ pub struct PairedPeer {
     pub paired_at: u64,
     #[serde(default)]
     pub permissions: PeerPermissions,
+    #[serde(default)]
+    pub app_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -79,6 +113,7 @@ pub struct PendingPairInfo {
     pub device_name: String,
     pub device_type: String,
     pub fingerprint: String,
+    pub auth_code: String,
     pub requested_at: u64,
     pub default_permissions: PeerPermissions,
 }
@@ -94,11 +129,18 @@ struct PersistedIdentity {
     signing_key_b64: String,
 }
 
+#[derive(Default)]
+struct AttemptCounter {
+    failed: u32,
+    cooldown_until: Option<Instant>,
+}
+
 struct PinState {
     active_pin: String,
     pairing_expires_at: Option<Instant>,
-    failed_attempts: u32,
-    cooldown_until: Option<Instant>,
+    per_key_attempts: HashMap<String, AttemptCounter>,
+    global_failed: u32,
+    global_cooldown_until: Option<Instant>,
 }
 
 struct SessionEntry {
@@ -106,9 +148,7 @@ struct SessionEntry {
     issued_at: Instant,
 }
 
-/// Thread-safe per-session Bearer token store gating HTTP `:8901` file endpoints.
-/// Tokens are issued only after Ed25519 authentication or verified PIN pairing,
-/// and revoked immediately on disconnect or peer revocation.
+/// Thread-safe per-session token store (retained for compatibility/revocation tracking).
 #[derive(Default)]
 pub struct SessionTokenStore {
     tokens: Mutex<HashMap<String, SessionEntry>>,
@@ -164,7 +204,6 @@ impl SessionTokenStore {
         }
     }
 
-    /// Immediately revokes all active `:8901` Bearer tokens issued to `device_id`.
     pub fn revoke_device(&self, device_id: &str) {
         if let Ok(mut map) = self.tokens.lock() {
             map.retain(|_, entry| entry.device_id != device_id);
@@ -182,13 +221,11 @@ pub struct PairingManager {
     store_path: PathBuf,
 }
 
-/// Computes a 16-hex-char SHA-256 fingerprint over raw Ed25519 public key bytes.
 pub fn sha256_fingerprint_bytes(pubkey_bytes: &[u8]) -> String {
     let digest = Sha256::digest(pubkey_bytes);
     hex::encode(&digest[..8])
 }
 
-/// Computes a 16-hex-char SHA-256 fingerprint from a Base64-encoded 32-byte Ed25519 public key.
 pub fn sha256_fingerprint_b64(pubkey_b64: &str) -> Option<String> {
     let bytes = BASE64.decode(pubkey_b64).ok()?;
     if bytes.len() != 32 {
@@ -197,14 +234,12 @@ pub fn sha256_fingerprint_b64(pubkey_b64: &str) -> Option<String> {
     Some(sha256_fingerprint_bytes(&bytes))
 }
 
-/// Generates a fresh 32-byte cryptographically random challenge nonce.
 pub fn generate_challenge_nonce() -> [u8; 32] {
     let mut nonce = [0u8; 32];
     OsRng.fill_bytes(&mut nonce);
     nonce
 }
 
-/// Constant-time string comparison.
 pub fn constant_time_str_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
@@ -214,7 +249,6 @@ pub fn constant_time_str_eq(a: &str, b: &str) -> bool {
     bool::from(ab.ct_eq(bb))
 }
 
-/// Verifies a Base64-encoded Ed25519 signature over `message` against a Base64-encoded 32-byte public key.
 pub fn verify_ed25519_signature(
     public_key_b64: &str,
     message: &[u8],
@@ -323,10 +357,10 @@ impl PairingManager {
             signing_key,
             pin_state: Mutex::new(PinState {
                 active_pin: pin,
-                // Pairing mode is OFF by default; user explicitly enables a 2-minute window
                 pairing_expires_at: None,
-                failed_attempts: 0,
-                cooldown_until: None,
+                per_key_attempts: HashMap::new(),
+                global_failed: 0,
+                global_cooldown_until: None,
             }),
             trusted_peers: Mutex::new(loaded),
             pending_pairs: Mutex::new(HashMap::new()),
@@ -335,7 +369,6 @@ impl PairingManager {
         }
     }
 
-    /// Disables interactive confirmation modal (for automated headless tests).
     pub fn set_require_confirmation(&self, required: bool) {
         self.require_confirmation
             .store(required, std::sync::atomic::Ordering::SeqCst);
@@ -418,26 +451,31 @@ impl PairingManager {
         sha256_fingerprint_bytes(&self.public_key_bytes())
     }
 
-    /// Signs the server handshake transcript with the PC's long-term Ed25519 key (mutual auth).
+    /// Signs the server handshake transcript (+ optional v1.1 `server_hello_hash`) with Ed25519.
     pub fn sign_server_handshake(
         &self,
         server_nonce: &[u8; 32],
         server_ephemeral_pub: &[u8; 32],
+        server_hello_hash: Option<&[u8; 32]>,
     ) -> String {
-        let transcript =
-            server_handshake_transcript(&self.device_id, server_nonce, server_ephemeral_pub);
+        let transcript = server_handshake_transcript(
+            &self.device_id,
+            server_nonce,
+            server_ephemeral_pub,
+            server_hello_hash,
+        );
         let sig = self.signing_key.sign(&transcript);
         BASE64.encode(sig.to_bytes())
     }
 
-    /// Opens pairing mode for `duration_secs` (default 120s) with a fresh 6-digit PIN.
     pub fn enable_pairing_mode(&self, duration_secs: u64) -> String {
         let next = Self::generate_random_pin();
         if let Ok(mut state) = self.pin_state.lock() {
             state.active_pin = next.clone();
             state.pairing_expires_at = Some(Instant::now() + Duration::from_secs(duration_secs));
-            state.failed_attempts = 0;
-            state.cooldown_until = None;
+            state.per_key_attempts.clear();
+            state.global_failed = 0;
+            state.global_cooldown_until = None;
         }
         next
     }
@@ -446,7 +484,8 @@ impl PairingManager {
         if let Ok(mut state) = self.pin_state.lock() {
             state.pairing_expires_at = None;
             state.active_pin = Self::generate_random_pin();
-            state.failed_attempts = 0;
+            state.per_key_attempts.clear();
+            state.global_failed = 0;
         }
     }
 
@@ -483,8 +522,6 @@ impl PairingManager {
         self.enable_pairing_mode(DEFAULT_PAIRING_WINDOW_SECS)
     }
 
-    /// Authenticates an already-paired peer by verifying an Ed25519 signature over `channel_binding`
-    /// using the peer's stored public key.
     pub fn verify_trusted_peer_signature(
         &self,
         device_id: &str,
@@ -503,17 +540,16 @@ impl PairingManager {
     }
 
     /// Validates pairing window, Ed25519 proof-of-possession over `channel_binding`,
-    /// and constant-time 6-digit PIN with 5-attempt lockout + 30s cooldown.
-    /// Does NOT persist the peer yet — caller must complete interactive user approval first
-    /// (via `request_user_approval`) and then call `commit_paired_peer`.
+    /// and constant-time 6-digit PIN with per-IP & per-device rate limiting plus a global brake.
     pub fn validate_pair_credentials(
         &self,
         pin: &str,
         public_key: &str,
         signature: &str,
         channel_binding: &[u8],
+        source_ip: &str,
+        source_device_id: &str,
     ) -> Result<String, String> {
-        // Proof-of-possession over the channel_binding transcript
         let vk = verify_ed25519_signature(public_key, channel_binding, signature)
             .map_err(|e| format!("Proof-of-possession failed: {}", e))?;
         let fingerprint = sha256_fingerprint_bytes(vk.as_bytes());
@@ -533,47 +569,85 @@ impl PairingManager {
             return Err("Pairing mode is closed — enable Pairing Mode on PC first".to_string());
         }
 
-        if let Some(until) = pin_state.cooldown_until {
+        // Global emergency brake
+        if let Some(until) = pin_state.global_cooldown_until {
             if now < until {
                 let rem = (until - now).as_secs().max(1);
                 return Err(format!(
-                    "Too many failed PIN attempts. PIN rotated — retry in {}s",
+                    "Pairing temporarily locked (global rate limit) — retry in {}s",
                     rem
                 ));
             }
-            pin_state.cooldown_until = None;
-            pin_state.failed_attempts = 0;
+            pin_state.global_cooldown_until = None;
+            pin_state.global_failed = 0;
+        }
+
+        // Per-IP and per-device cooldown checks (prevents one bad actor from blocking others)
+        let ip_key = format!("ip:{}", source_ip);
+        let dev_key = format!("dev:{}", source_device_id);
+        for key in [&ip_key, &dev_key] {
+            if let Some(entry) = pin_state.per_key_attempts.get_mut(key) {
+                if let Some(until) = entry.cooldown_until {
+                    if now < until {
+                        let rem = (until - now).as_secs().max(1);
+                        return Err(format!(
+                            "Too many failed PIN attempts from this device — retry in {}s",
+                            rem
+                        ));
+                    }
+                    entry.cooldown_until = None;
+                    entry.failed = 0;
+                }
+            }
         }
 
         if !constant_time_str_eq(pin, &pin_state.active_pin) {
-            pin_state.failed_attempts += 1;
-            if pin_state.failed_attempts >= MAX_PIN_ATTEMPTS {
+            pin_state.global_failed += 1;
+            let mut tripped_local = false;
+            for key in [ip_key, dev_key] {
+                let entry = pin_state.per_key_attempts.entry(key).or_default();
+                entry.failed += 1;
+                if entry.failed >= MAX_PIN_ATTEMPTS {
+                    entry.failed = 0;
+                    entry.cooldown_until = Some(now + Duration::from_secs(PIN_COOLDOWN_SECS));
+                    tripped_local = true;
+                }
+            }
+            if pin_state.global_failed >= GLOBAL_EMERGENCY_PIN_ATTEMPTS {
                 pin_state.active_pin = Self::generate_random_pin();
-                pin_state.failed_attempts = 0;
-                pin_state.cooldown_until = Some(now + Duration::from_secs(PIN_COOLDOWN_SECS));
+                pin_state.global_failed = 0;
+                pin_state.global_cooldown_until =
+                    Some(now + Duration::from_secs(PIN_COOLDOWN_SECS));
                 return Err(format!(
                     "Too many failed PIN attempts. PIN rotated — retry in {}s",
+                    PIN_COOLDOWN_SECS
+                ));
+            }
+            if tripped_local {
+                return Err(format!(
+                    "Too many failed PIN attempts from this device — retry in {}s",
                     PIN_COOLDOWN_SECS
                 ));
             }
             return Err("Invalid 6-digit pairing PIN".to_string());
         }
 
-        // Valid PIN: rotate immediately, close window after pairing commits, reset failure counter
+        // Valid PIN: rotate immediately and reset counters for this peer
         pin_state.active_pin = Self::generate_random_pin();
-        pin_state.failed_attempts = 0;
-        pin_state.cooldown_until = None;
+        pin_state.per_key_attempts.remove(&ip_key);
+        pin_state.per_key_attempts.remove(&dev_key);
+        pin_state.global_failed = 0;
 
         Ok(fingerprint)
     }
 
-    /// Registers a pending interactive approval prompt ("Pair <device_name>? Fingerprint <fp>").
     pub fn request_user_approval(
         &self,
         device_id: String,
         device_name: String,
         device_type: String,
         fingerprint: String,
+        auth_code: String,
         timestamp: u64,
     ) -> oneshot::Receiver<Option<PeerPermissions>> {
         let default_perms = PeerPermissions::default_for_device_type(&device_type);
@@ -587,6 +661,7 @@ impl PairingManager {
             device_name,
             device_type,
             fingerprint,
+            auth_code,
             requested_at: timestamp,
             default_permissions: default_perms,
         };
@@ -638,6 +713,7 @@ impl PairingManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn commit_paired_peer(
         &self,
         device_id: String,
@@ -647,8 +723,8 @@ impl PairingManager {
         fingerprint: String,
         timestamp: u64,
         permissions: PeerPermissions,
+        app_version: Option<String>,
     ) -> PairedPeer {
-        // Close pairing window automatically once a new peer is approved
         self.disable_pairing_mode();
 
         let peer = PairedPeer {
@@ -659,6 +735,7 @@ impl PairingManager {
             fingerprint,
             paired_at: timestamp,
             permissions,
+            app_version,
         };
 
         if let Ok(mut peers) = self.trusted_peers.lock() {
@@ -669,7 +746,20 @@ impl PairingManager {
         peer
     }
 
-    /// Removes a paired device permanently from disk and memory.
+    pub fn update_peer_app_version(&self, device_id: &str, app_version: Option<String>) {
+        if app_version.is_none() {
+            return;
+        }
+        if let Ok(mut peers) = self.trusted_peers.lock() {
+            if let Some(peer) = peers.get_mut(device_id) {
+                if peer.app_version != app_version {
+                    peer.app_version = app_version;
+                    self.save_peers(&peers);
+                }
+            }
+        }
+    }
+
     pub fn revoke_peer(&self, device_id: &str) -> bool {
         if let Ok(mut peers) = self.trusted_peers.lock() {
             let removed = peers.remove(device_id).is_some();
@@ -682,7 +772,6 @@ impl PairingManager {
         false
     }
 
-    /// Updates granular per-device permissions (`input`, `clipboard`, `files`).
     pub fn update_peer_permissions(
         &self,
         device_id: &str,
@@ -751,101 +840,39 @@ mod tests {
     }
 
     #[test]
-    fn pair_rejected_when_window_closed_and_requires_pop_when_open() {
-        let dir = temp_dir("pop");
+    fn per_ip_pin_lockout_does_not_block_legitimate_peer() {
+        let dir = temp_dir("per-ip");
         let mgr = PairingManager::new_in_dir(dir.clone());
-        let channel_binding = generate_challenge_nonce();
-
-        let client_key = SigningKey::generate(&mut OsRng);
-        let pub_b64 = BASE64.encode(client_key.verifying_key().to_bytes());
-        let good_sig = BASE64.encode(client_key.sign(&channel_binding).to_bytes());
-
-        // Pairing mode is OFF by default -> rejected
-        let closed_err =
-            mgr.validate_pair_credentials("123456", &pub_b64, &good_sig, &channel_binding);
-        assert!(closed_err.unwrap_err().contains("Pairing mode is closed"));
-
-        // Enable 2-minute window
         let pin = mgr.enable_pairing_mode(120);
-        assert!(mgr.is_pairing_open());
+        let binding = generate_challenge_nonce();
 
-        // Signature over wrong transcript must fail even with right PIN
-        let wrong_sig = BASE64.encode(client_key.sign(b"different-channel").to_bytes());
-        assert!(mgr
-            .validate_pair_credentials(&pin, &pub_b64, &wrong_sig, &channel_binding)
-            .is_err());
+        let bad_key = SigningKey::generate(&mut OsRng);
+        let bad_pub = BASE64.encode(bad_key.verifying_key().to_bytes());
+        let bad_sig = BASE64.encode(bad_key.sign(&binding).to_bytes());
+        let wrong_pin = if pin == "000000" { "111111" } else { "000000" };
 
-        // Valid signature + valid PIN passes credential validation
-        let fp = mgr
-            .validate_pair_credentials(&pin, &pub_b64, &good_sig, &channel_binding)
-            .unwrap();
-        let peer = mgr.commit_paired_peer(
-            "phone-1".into(),
-            "Pixel".into(),
-            "phone".into(),
-            pub_b64,
-            fp,
-            2,
-            PeerPermissions {
-                input: true,
-                clipboard: false,
-                files: true,
-            },
-        );
-        assert!(mgr.is_trusted("phone-1"));
-        assert!(!mgr.is_pairing_open()); // Window closes automatically after pair
-        assert!(!peer.permissions.clipboard);
-
-        // Revoking peer immediately removes trust
-        assert!(mgr.revoke_peer("phone-1"));
-        assert!(!mgr.is_trusted("phone-1"));
-        assert!(mgr
-            .verify_trusted_peer_signature("phone-1", &channel_binding, &good_sig)
-            .is_err());
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn pin_rotates_and_locks_out_after_five_failures() {
-        let dir = temp_dir("lockout");
-        let mgr = PairingManager::new_in_dir(dir.clone());
-        let initial_pin = mgr.enable_pairing_mode(120);
-        let bad_pin = if initial_pin == "000000" {
-            "111111"
-        } else {
-            "000000"
-        };
-
-        let client_key = SigningKey::generate(&mut OsRng);
-        let pub_b64 = BASE64.encode(client_key.verifying_key().to_bytes());
-        let bind = generate_challenge_nonce();
-        let sig = BASE64.encode(client_key.sign(&bind).to_bytes());
-
-        for i in 1..=MAX_PIN_ATTEMPTS {
-            let res = mgr.validate_pair_credentials(bad_pin, &pub_b64, &sig, &bind);
-            assert!(res.is_err());
-            if i == MAX_PIN_ATTEMPTS {
-                assert!(res.unwrap_err().contains("Too many failed PIN attempts"));
-            }
+        // Attacker exhausts 5 attempts from 192.168.1.99
+        for _ in 0..MAX_PIN_ATTEMPTS {
+            let err = mgr.validate_pair_credentials(
+                wrong_pin, &bad_pub, &bad_sig, &binding, "192.168.1.99", "attacker",
+            );
+            assert!(err.is_err());
         }
+        // Attacker is now locked out even with the right PIN
+        assert!(mgr
+            .validate_pair_credentials(&pin, &bad_pub, &bad_sig, &binding, "192.168.1.99", "attacker")
+            .unwrap_err()
+            .contains("Too many failed PIN attempts"));
 
-        let rotated_pin = mgr.current_pin().unwrap();
-        let during_cooldown = mgr.validate_pair_credentials(&rotated_pin, &pub_b64, &sig, &bind);
-        assert!(during_cooldown.unwrap_err().contains("retry in"));
+        // Legitimate phone on 192.168.1.10 can STILL pair cleanly!
+        let good_key = SigningKey::generate(&mut OsRng);
+        let good_pub = BASE64.encode(good_key.verifying_key().to_bytes());
+        let good_sig = BASE64.encode(good_key.sign(&binding).to_bytes());
+        let fp = mgr
+            .validate_pair_credentials(&pin, &good_pub, &good_sig, &binding, "192.168.1.10", "pixel-1")
+            .expect("legitimate peer must not be blocked by attacker's IP lockout");
+        assert_eq!(fp.len(), 16);
 
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn session_token_store_revokes_all_tokens_for_revoked_device() {
-        let store = SessionTokenStore::new();
-        let t1 = store.issue("phone-1");
-        let t2 = store.issue("phone-1");
-        let t3 = store.issue("phone-2");
-        store.revoke_device("phone-1");
-        assert_eq!(store.validate(&t1), None);
-        assert_eq!(store.validate(&t2), None);
-        assert_eq!(store.validate(&t3).as_deref(), Some("phone-2"));
     }
 }

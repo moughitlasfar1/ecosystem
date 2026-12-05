@@ -4,10 +4,13 @@
   import QRCode from 'qrcode';
   import type {
     AdbDeviceInfo,
+    FileConsentMode,
     HubStatus,
     PairedPeer,
     PendingPairInfo,
+    PendingTransferPrompt,
     SharedFileEntry,
+    TransferSummary,
   } from './lib/types';
 
   type TabId = 'hub' | 'control' | 'files' | 'security';
@@ -304,13 +307,38 @@
     showToast('New 6-digit PIN generated');
   }
 
+  function formatAuthCode(code?: string): string {
+    if (!code) return '';
+    const clean = code.replace(/\D/g, '');
+    if (clean.length === 6) return `${clean.slice(0, 3)} ${clean.slice(3)}`;
+    return code;
+  }
+
+  function effectiveFilesMode(peer: PairedPeer): FileConsentMode {
+    return peer.permissions.files_mode ?? (peer.permissions.files ? 'allow' : 'deny');
+  }
+
+  function transferProgress(t: TransferSummary): number {
+    if (t.size <= 0) return t.state === 'completed' ? 100 : 0;
+    return Math.min(100, Math.round((t.bytes_transferred / t.size) * 100));
+  }
+
+  function isTransferInFlight(state: string): boolean {
+    const s = state.toLowerCase();
+    return s === 'pendingconsent' || s === 'accepted' || s === 'active';
+  }
+
   async function resolvePendingPair(req: PendingPairInfo, approved: boolean) {
+    const filesMode =
+      req.default_permissions.files_mode ?? (req.default_permissions.files ? 'allow' : 'deny');
     await invoke<boolean>('approve_pending_pair', {
       deviceId: req.device_id,
       approved,
       input: req.default_permissions.input,
       clipboard: req.default_permissions.clipboard,
-      files: req.default_permissions.files,
+      files: filesMode !== 'deny',
+      notifications: req.default_permissions.notifications ?? true,
+      filesMode,
     });
     await refreshStatus();
     showToast(approved ? `Approved ${req.device_name}` : `Denied ${req.device_name}`);
@@ -322,15 +350,65 @@
     showToast(`Revoked ${peer.device_name}`);
   }
 
-  async function togglePeerPerm(peer: PairedPeer, perm: 'input' | 'clipboard' | 'files') {
-    const next = { ...peer.permissions, [perm]: !peer.permissions[perm] };
+  async function togglePeerPerm(
+    peer: PairedPeer,
+    perm: 'input' | 'clipboard' | 'files' | 'notifications'
+  ) {
+    const currentFilesMode = effectiveFilesMode(peer);
+    const currentNotif = peer.permissions.notifications ?? true;
+    let nextInput = peer.permissions.input;
+    let nextClipboard = peer.permissions.clipboard;
+    let nextNotif = currentNotif;
+    let nextFilesMode: FileConsentMode = currentFilesMode;
+
+    if (perm === 'input') nextInput = !nextInput;
+    else if (perm === 'clipboard') nextClipboard = !nextClipboard;
+    else if (perm === 'notifications') nextNotif = !nextNotif;
+    else if (perm === 'files') {
+      nextFilesMode =
+        currentFilesMode === 'deny'
+          ? 'ask'
+          : currentFilesMode === 'ask'
+            ? 'allow'
+            : 'deny';
+    }
+
     await invoke('update_peer_permissions', {
       deviceId: peer.device_id,
-      input: next.input,
-      clipboard: next.clipboard,
-      files: next.files,
+      input: nextInput,
+      clipboard: nextClipboard,
+      files: nextFilesMode !== 'deny',
+      notifications: nextNotif,
+      filesMode: nextFilesMode,
     });
     await refreshStatus();
+  }
+
+  async function setPeerFilesMode(peer: PairedPeer, mode: FileConsentMode) {
+    await invoke('update_peer_permissions', {
+      deviceId: peer.device_id,
+      input: peer.permissions.input,
+      clipboard: peer.permissions.clipboard,
+      files: mode !== 'deny',
+      notifications: peer.permissions.notifications ?? true,
+      filesMode: mode,
+    });
+    await refreshStatus();
+  }
+
+  async function resolveTransferPrompt(prompt: PendingTransferPrompt, approved: boolean) {
+    await invoke<boolean>('resolve_transfer_prompt', {
+      transferId: prompt.transfer_id,
+      approved,
+    });
+    await refreshStatus();
+    showToast(approved ? `Accepted ${prompt.name}` : `Declined ${prompt.name}`);
+  }
+
+  async function cancelTransfer(transferId: string) {
+    await invoke<boolean>('cancel_transfer', { transferId });
+    await refreshStatus();
+    showToast('Transfer cancelled');
   }
 
   async function copyPairingUri() {
@@ -384,6 +462,9 @@
         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
         </svg>
+        {#if (status?.pending_transfers?.length ?? 0) > 0}
+          <span class="rail-badge">{status?.pending_transfers?.length}</span>
+        {/if}
       </span>
       <span>Files</span>
     </button>
@@ -433,7 +514,7 @@
             </svg>
           </div>
           <div class="device-title">This PC</div>
-          <div class="device-sub">Hub · fingerprint {formatFp(status?.fingerprint)}</div>
+          <div class="device-sub">Hub · v{status?.app_version ?? '0.5.0'} · FP {formatFp(status?.fingerprint)}</div>
           <div class="device-badge badge-indigo">
             {status?.input_ready ? 'Hosting · libei' : 'Hosting'}
           </div>
@@ -452,7 +533,11 @@
           </div>
           <div class="device-title">{pairedPhone()?.device_name ?? phoneDevice()?.model ?? 'Phone'}</div>
           <div class="device-sub coral-muted">
-            {pairedPhone() ? 'Encrypted · AEAD' : phoneDevice() ? 'ADB ready · Pair to link' : 'Waiting on LAN'}
+            {pairedPhone()
+              ? `Encrypted · AEAD${pairedPhone()?.app_version ? ` · v${pairedPhone()?.app_version}` : ''}`
+              : phoneDevice()
+                ? 'ADB ready · Pair to link'
+                : 'Waiting on LAN'}
           </div>
           <div class="device-badge badge-white-coral">
             {pairedPhone() || phoneDevice() ? 'Connected' : 'Standby'}
@@ -472,7 +557,11 @@
           </div>
           <div class="device-title">{pairedTv()?.device_name ?? tvDevice()?.model ?? 'Android TV'}</div>
           <div class="device-sub teal-muted">
-            {pairedTv() ? 'Encrypted · Direct P2P' : tvDevice() ? 'ADB ~2 ms ready' : 'Waiting on LAN'}
+            {pairedTv()
+              ? `Encrypted · Direct P2P${pairedTv()?.app_version ? ` · v${pairedTv()?.app_version}` : ''}`
+              : tvDevice()
+                ? 'ADB ~2 ms ready'
+                : 'Waiting on LAN'}
           </div>
           <div class="device-badge badge-white-teal">
             {pairedTv() || tvDevice() ? 'Connected' : 'Standby'}
@@ -513,17 +602,31 @@
               </button>
             </div>
             <div class="perm-row">
-              <span>Access files</span>
+              <span>Mirror phone notifications</span>
               <button
                 role="switch"
-                aria-checked={peer.permissions.files}
-                aria-label="Allow files"
+                aria-checked={peer.permissions.notifications ?? true}
+                aria-label="Allow notifications"
                 class="m3-switch"
-                class:on={peer.permissions.files}
-                onclick={() => togglePeerPerm(peer, 'files')}
+                class:on={peer.permissions.notifications ?? true}
+                onclick={() => togglePeerPerm(peer, 'notifications')}
               >
                 <span class="m3-thumb"></span>
               </button>
+            </div>
+            <div class="perm-row">
+              <span>File transfers</span>
+              <div class="mode-seg" role="group" aria-label="File transfer policy">
+                {#each ['deny', 'ask', 'allow'] as mode}
+                  <button
+                    class="mode-btn"
+                    class:active={effectiveFilesMode(peer) === mode}
+                    onclick={() => setPeerFilesMode(peer, mode as FileConsentMode)}
+                  >
+                    {mode === 'deny' ? 'Deny' : mode === 'ask' ? 'Ask' : 'Allow'}
+                  </button>
+                {/each}
+              </div>
             </div>
           {:else}
             <h2>Device permissions</h2>
@@ -550,7 +653,12 @@
             <h2 class="coral-heading">
               {req.device_name} wants to pair.<br />Does it show this code?
             </h2>
-            <div class="code-giant">{formatFp(req.fingerprint)}</div>
+            {#if req.auth_code}
+              <div class="code-giant">{formatAuthCode(req.auth_code)}</div>
+              <div class="coral-meta">Short Auth Code · FP {formatFp(req.fingerprint)}</div>
+            {:else}
+              <div class="code-giant">{formatFp(req.fingerprint)}</div>
+            {/if}
             <div class="coral-actions">
               <button class="btn-coral-solid" onclick={() => resolvePendingPair(req, true)}>Approve</button>
               <button class="btn-coral-white" onclick={() => resolvePendingPair(req, false)}>Deny</button>
@@ -738,6 +846,66 @@
         </div>
       </div>
 
+      {#if status?.pending_transfers && status.pending_transfers.length > 0}
+        <div class="coral-panel transfer-prompt-panel">
+          <div class="coral-eyebrow">INCOMING ENCRYPTED TRANSFER</div>
+          {#each status.pending_transfers as prompt}
+            <div class="prompt-row">
+              <div>
+                <h3 style="margin: 0;">{prompt.name}</h3>
+                <div class="coral-meta">
+                  {formatBytes(prompt.size)} · from {prompt.peer_device_id}
+                </div>
+              </div>
+              <div class="pill-row">
+                <button class="btn-coral-sm" onclick={() => resolveTransferPrompt(prompt, true)}>
+                  Accept
+                </button>
+                <button class="btn-soft" onclick={() => resolveTransferPrompt(prompt, false)}>
+                  Decline
+                </button>
+              </div>
+            </div>
+          {/each}
+        </div>
+      {/if}
+
+      {#if status?.active_transfers && status.active_transfers.length > 0}
+        <div class="surface-card">
+          <h3>Encrypted Transfers ({status.active_transfers.length})</h3>
+          <div class="files-list">
+            {#each status.active_transfers as t}
+              <div class="transfer-item">
+                <div class="transfer-head">
+                  <div>
+                    <strong>{t.name}</strong>
+                    <div class="file-meta">
+                      {formatBytes(t.bytes_transferred)} / {formatBytes(t.size)} · {t.state.toUpperCase()}
+                    </div>
+                  </div>
+                  <div class="pill-row">
+                    {#if isTransferInFlight(t.state)}
+                      <button class="btn-revoke-pill" onclick={() => cancelTransfer(t.transfer_id)}>
+                        Cancel
+                      </button>
+                    {:else if t.state.toLowerCase() === 'completed'}
+                      <button class="btn-soft" onclick={openFolder}>Open</button>
+                    {/if}
+                  </div>
+                </div>
+                <div class="progress-track">
+                  <div
+                    class="progress-fill"
+                    class:done={t.state.toLowerCase() === 'completed'}
+                    style={`width: ${transferProgress(t)}%`}
+                  ></div>
+                </div>
+              </div>
+            {/each}
+          </div>
+        </div>
+      {/if}
+
       <div class="surface-card">
         <h3>Shared & Received Files ({receivedFiles.length})</h3>
         {#if receivedFiles.length === 0}
@@ -784,12 +952,17 @@
                 <div class="peer-card">
                   <div>
                     <strong>{peer.device_name}</strong>
-                    <div class="file-meta">{peer.device_type} · SHA-256 {formatFp(peer.fingerprint)}</div>
+                    <div class="file-meta">
+                      {peer.device_type}{peer.app_version ? ` · v${peer.app_version}` : ''} · SHA-256 {formatFp(peer.fingerprint)}
+                    </div>
                   </div>
                   <div class="pill-row">
                     <button class="perm-pill" class:on={peer.permissions.input} onclick={() => togglePeerPerm(peer, 'input')}>Input</button>
                     <button class="perm-pill" class:on={peer.permissions.clipboard} onclick={() => togglePeerPerm(peer, 'clipboard')}>Clip</button>
-                    <button class="perm-pill" class:on={peer.permissions.files} onclick={() => togglePeerPerm(peer, 'files')}>Files</button>
+                    <button class="perm-pill" class:on={peer.permissions.notifications ?? true} onclick={() => togglePeerPerm(peer, 'notifications')}>Notif</button>
+                    <button class="perm-pill" class:on={effectiveFilesMode(peer) !== 'deny'} onclick={() => togglePeerPerm(peer, 'files')}>
+                      Files: {effectiveFilesMode(peer)}
+                    </button>
                     <button class="btn-revoke-pill" onclick={() => revokePeer(peer)}>Revoke</button>
                   </div>
                 </div>
@@ -870,6 +1043,7 @@
   }
 
   .rail-pill {
+    position: relative;
     width: 64px;
     height: 40px;
     border-radius: 20px;
@@ -877,6 +1051,22 @@
     place-items: center;
     color: var(--m3-ink-muted);
     transition: background-color 200ms var(--m3-ease), color 200ms var(--m3-ease), transform 220ms var(--m3-spring);
+  }
+
+  .rail-badge {
+    position: absolute;
+    top: -4px;
+    right: 6px;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 9px;
+    background: var(--m3-coral);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 800;
+    display: grid;
+    place-items: center;
   }
 
   .rail-item:hover .rail-pill {
@@ -1480,6 +1670,82 @@
     font-size: 13px;
     font-weight: 800;
     cursor: pointer;
+  }
+
+  .mode-seg {
+    display: inline-flex;
+    gap: 3px;
+    background: var(--m3-surface-soft);
+    padding: 4px;
+    border-radius: 18px;
+  }
+
+  .mode-btn {
+    height: 30px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 14px;
+    background: transparent;
+    color: var(--m3-ink-muted);
+    font-size: 13px;
+    font-weight: 800;
+    cursor: pointer;
+  }
+
+  .mode-btn.active {
+    background: var(--m3-primary);
+    color: #fff;
+  }
+
+  .transfer-prompt-panel {
+    gap: 14px;
+  }
+
+  .prompt-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    background: rgba(255, 255, 255, 0.72);
+    border-radius: 22px;
+    padding: 14px 18px;
+  }
+
+  .transfer-item {
+    background: var(--m3-surface-soft);
+    border-radius: 24px;
+    padding: 14px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .transfer-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .progress-track {
+    width: 100%;
+    height: 8px;
+    border-radius: 4px;
+    background: rgba(63, 67, 176, 0.14);
+    overflow: hidden;
+  }
+
+  .progress-fill {
+    height: 100%;
+    border-radius: 4px;
+    background: var(--m3-primary);
+    transition: width 180ms ease-out;
+  }
+
+  .progress-fill.done {
+    background: var(--m3-teal);
   }
 
   .snackbar {

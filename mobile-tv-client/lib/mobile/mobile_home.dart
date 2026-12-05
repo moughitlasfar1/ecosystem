@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../core/clipboard_bridge.dart';
@@ -7,6 +8,7 @@ import '../core/discovery_service.dart';
 import '../core/pairing_service.dart';
 import '../core/protocol.dart';
 import '../core/secure_channel.dart';
+import '../core/transfer_service.dart';
 import '../core/ws_client.dart';
 import 'files_screen.dart';
 import 'remote_screen.dart';
@@ -54,8 +56,9 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   bool _tvConnected = false;
   bool _pcAuthenticated = false;
   bool _tvAuthenticated = false;
-  String? _pcSessionToken;
-  String? _tvSessionToken;
+  List<String> _pcCaps = List.of(kDefaultClientCaps);
+  List<String> _tvCaps = List.of(kDefaultClientCaps);
+  TransferService? _transferService;
   String? _pendingPcPin;
   String? _pendingTvPin;
   bool _notifAccessEnabled = false;
@@ -65,6 +68,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   StreamSubscription? _tvConnSub;
   StreamSubscription? _pcInSub;
   StreamSubscription? _tvInSub;
+  StreamSubscription? _sharedFilesSub;
 
   @override
   void initState() {
@@ -113,6 +117,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     _deviceId = await _pairing.getOrCreateDeviceId('phone');
     _publicKey = await _pairing.getOrCreatePublicKeyBase64();
     _privateSeed = await _pairing.getOrCreatePrivateSeedBase64();
+    _transferService = TransferService(deviceId: _deviceId, pairing: _pairing);
     await _reloadTrustCache();
     await widget.platformBridge.startClipboardService(
       deviceId: _deviceId,
@@ -122,6 +127,11 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
         await widget.platformBridge.isNotificationAccessEnabled();
 
     _peersSub = _discovery.peersStream.listen(_onPeersDiscovered);
+    _sharedFilesSub = widget.platformBridge.sharedFilesStream.listen(_onSharedFilesReceived);
+    final pendingShared = await widget.platformBridge.consumePendingSharedFiles();
+    if (pendingShared.isNotEmpty) {
+      unawaited(_onSharedFilesReceived(pendingShared));
+    }
 
     _pcConnSub = _pcWs.connectionState.listen((ok) {
       if (mounted) {
@@ -129,7 +139,6 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           _pcConnected = ok;
           if (!ok) {
             _pcAuthenticated = false;
-            _pcSessionToken = null;
           }
         });
       }
@@ -140,7 +149,6 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           _tvConnected = ok;
           if (!ok) {
             _tvAuthenticated = false;
-            _tvSessionToken = null;
           }
         });
       }
@@ -184,6 +192,117 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
         if (!_pcConnected || ipChanged) {
           await _connectPeer(peer);
         }
+      }
+    }
+  }
+
+  Future<void> _onSharedFilesReceived(List<String> paths) async {
+    if (paths.isEmpty || _transferService == null) return;
+
+    // On cold start from Android Share Sheet, give saved peers a short moment to authenticate.
+    for (var i = 0; i < 10; i++) {
+      final pcReady =
+          _pcAuthenticated && _pcPeer != null && _pcCaps.contains('files.v2');
+      final tvReady =
+          _tvAuthenticated && _tvPeer != null && _tvCaps.contains('files.v2');
+      if (pcReady || tvReady) break;
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      if (!mounted) return;
+    }
+
+    final pcOk =
+        _pcAuthenticated && _pcPeer != null && _pcCaps.contains('files.v2');
+    final tvOk =
+        _tvAuthenticated && _tvPeer != null && _tvCaps.contains('files.v2');
+
+    String? choice;
+    if (pcOk && tvOk) {
+      if (!mounted) return;
+      final label = paths.length == 1
+          ? 'Send file to…'
+          : 'Send ${paths.length} files to…';
+      choice = await showModalBottomSheet<String>(
+        context: context,
+        showDragHandle: true,
+        builder: (ctx) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  label,
+                  style: const TextStyle(
+                    fontSize: 22,
+                    fontWeight: FontWeight.w900,
+                    color: Color(0xFF3A0B00),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                _peerTile(
+                  icon: Icons.computer_rounded,
+                  title: _pcPeer!.name,
+                  subtitle: 'Encrypted transfer (${_pcPeer!.host})',
+                  active: true,
+                  accentBg: const Color(0xFFE9E8FF),
+                  accentFg: const Color(0xFF3F43B0),
+                  onTap: () => Navigator.pop(ctx, 'pc'),
+                ),
+                const SizedBox(height: 10),
+                _peerTile(
+                  icon: Icons.tv_rounded,
+                  title: _tvPeer!.name,
+                  subtitle: 'Direct encrypted P2P (${_tvPeer!.host})',
+                  active: true,
+                  accentBg: const Color(0xFFBDF0F1),
+                  accentFg: const Color(0xFF00696B),
+                  onTap: () => Navigator.pop(ctx, 'tv'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      if (choice == null) {
+        for (final path in paths) {
+          await widget.platformBridge.deleteCachedShareFile(path);
+        }
+        return;
+      }
+    } else if (pcOk) {
+      choice = 'pc';
+    } else if (tvOk) {
+      choice = 'tv';
+    } else {
+      _showToast('Connect & pair a v0.5.0 device to send shared files');
+      for (final path in paths) {
+        await widget.platformBridge.deleteCachedShareFile(path);
+      }
+      return;
+    }
+
+    final targetPeer = choice == 'tv' ? _tvPeer! : _pcPeer!;
+    final targetWs = choice == 'tv' ? _tvWs : _pcWs;
+
+    if (mounted) {
+      setState(() {
+        _tabIndex = 2;
+        _keyboardBarOpen = false;
+      });
+    }
+
+    for (final path in paths) {
+      final file = File(path);
+      if (!await file.exists()) continue;
+      final job = await _transferService!.sendFile(
+        controlWs: targetWs,
+        peer: targetPeer,
+        file: file,
+      );
+      if (job.status == TransferJobStatus.completed ||
+          job.status == TransferJobStatus.cancelled) {
+        await widget.platformBridge.deleteCachedShareFile(path);
       }
     }
   }
@@ -281,12 +400,19 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
       final srvPub = base64Decode(srvPubB64);
       final srvFp = await SecureChannelDart.sha256Fingerprint(srvPub);
 
+      final srvProto = ProtocolVersion.tryFromJson(msg.fields['proto']);
+      final srvCaps = (msg.fields['caps'] as List?)?.cast<String>();
+      final srvHelloHash = (srvProto != null && srvCaps != null)
+          ? await SecureChannelDart.helloCapsHash(srvProto, srvCaps)
+          : null;
+
       final sigOk = await SecureChannelDart.verifyServerHandshake(
         serverDeviceId: msg.deviceId,
         serverPubKeyB64: srvPubB64,
         serverNonce: srvNonce,
         serverEphemeralPub: srvEph,
         serverSignatureB64: srvSigB64,
+        serverHelloHash: srvHelloHash,
       );
       if (!sigOk) {
         ws.disconnect();
@@ -311,18 +437,26 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
         return;
       }
 
+      final cliHelloHash = await SecureChannelDart.helloCapsHash(
+        ProtocolVersion.current,
+        kDefaultClientCaps,
+      );
       final (channel, cliEphB64, cliNonceB64) =
           await SecureChannelDart.establishClientChannel(
         serverDeviceId: msg.deviceId,
         serverEd25519Pub: srvPub,
         serverNonce: srvNonce,
         serverX25519Pub: srvEph,
+        serverHelloHash: srvHelloHash,
+        clientHelloHash: srvHelloHash != null ? cliHelloHash : null,
       );
       ws.sendPlaintextHandshake(
         EcosystemMessage.keyExchange(
           deviceId: _deviceId,
           ephemeralPubkey: cliEphB64,
           clientNonce: cliNonceB64,
+          proto: ProtocolVersion.current,
+          caps: kDefaultClientCaps,
         ),
       );
       ws.attachSecureChannel(channel);
@@ -354,22 +488,22 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
       }
     } else if (msg.type == 'auth_result') {
       final ok = msg.fields['authenticated'] == true;
-      final token = msg.fields['session_token'] as String?;
+      final caps = (msg.fields['negotiated_caps'] as List?)?.cast<String>();
       if (mounted) {
         setState(() {
           if (isTv) {
             _tvAuthenticated = ok;
-            _tvSessionToken = ok ? token : null;
+            if (caps != null) _tvCaps = caps;
           } else {
             _pcAuthenticated = ok;
-            _pcSessionToken = ok ? token : null;
+            if (caps != null) _pcCaps = caps;
           }
         });
       }
     } else if (msg.type == 'pair_response') {
       final accepted = msg.fields['accepted'] == true;
       final peerKey = msg.fields['public_key'] as String?;
-      final token = msg.fields['session_token'] as String?;
+      final caps = (msg.fields['negotiated_caps'] as List?)?.cast<String>();
       final reason = msg.fields['reason'] as String?;
       final stablePeerId = msg.deviceId;
       if (accepted && peerKey != null && stablePeerId.isNotEmpty) {
@@ -380,10 +514,10 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           setState(() {
             if (isTv) {
               _tvAuthenticated = true;
-              _tvSessionToken = token;
+              if (caps != null) _tvCaps = caps;
             } else {
               _pcAuthenticated = true;
-              _pcSessionToken = token;
+              if (caps != null) _pcCaps = caps;
             }
           });
         }
@@ -391,6 +525,10 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
       } else if (!accepted && reason != null && reason.isNotEmpty) {
         _showToast('Pairing failed: $reason');
       }
+    } else if (msg.type == 'error') {
+      final code = (msg.fields['code'] as String?) ?? 'ERROR';
+      final errMsg = (msg.fields['message'] as String?) ?? 'Protocol error';
+      _showToast('$code: $errMsg');
     }
   }
 
@@ -415,11 +553,9 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
         if (isTv) {
           _tvPeer = peer;
           _tvAuthenticated = false;
-          _tvSessionToken = null;
         } else {
           _pcPeer = peer;
           _pcAuthenticated = false;
-          _pcSessionToken = null;
         }
       });
     }
@@ -905,6 +1041,8 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     _tvConnSub?.cancel();
     _pcInSub?.cancel();
     _tvInSub?.cancel();
+    _sharedFilesSub?.cancel();
+    _transferService?.dispose();
     _discovery.dispose();
     _pcWs.dispose();
     _tvWs.dispose();
@@ -1068,10 +1206,13 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                       ),
                       FilesScreen(
                         platformBridge: widget.platformBridge,
+                        transferService: _transferService,
                         pcPeer: _pcAuthenticated ? _pcPeer : null,
                         tvPeer: _tvAuthenticated ? _tvPeer : null,
-                        pcSessionToken: _pcSessionToken,
-                        tvSessionToken: _tvSessionToken,
+                        pcWs: _pcWs,
+                        tvWs: _tvWs,
+                        pcCaps: _pcCaps,
+                        tvCaps: _tvCaps,
                       ),
                     ],
                   ),

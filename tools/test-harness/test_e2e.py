@@ -14,11 +14,28 @@ from ed25519_pure import Ed25519Keypair
 from latency_bench import run_benchmark
 from mock_server import MAX_PIN_ATTEMPTS, MockEcosystemServer, now_ms
 from schema_validator import load_schemas, validate_against_schema
-from secure_channel_py import SecureChannelPy, verify_server_handshake, x25519_keygen
+from secure_channel_py import (
+    BASELINE_V10_CAPS,
+    DEFAULT_CLIENT_CAPS,
+    PROTOCOL_MAJOR,
+    PROTOCOL_MINOR,
+    SUPPORTED_RANGE,
+    SecureChannelPy,
+    hello_caps_hash,
+    verify_server_handshake,
+    x25519_keygen,
+    x25519_public_from_private,
+)
 from ws_proto import WebSocketConnection, connect_ws, start_ws_server
 
 
-async def _handshake_encrypted(conn: WebSocketConnection, client_id: str) -> tuple[SecureChannelPy, dict]:
+async def _handshake_encrypted(
+    conn: WebSocketConnection,
+    client_id: str,
+    *,
+    legacy_v10: bool = False,
+    caps: list[str] | None = None,
+) -> tuple[SecureChannelPy, dict]:
     beacon = json.loads(await conn.recv_text() or "{}")
     challenge = json.loads(await conn.recv_text() or "{}")
     assert beacon["type"] == "discovery_beacon"
@@ -27,22 +44,39 @@ async def _handshake_encrypted(conn: WebSocketConnection, client_id: str) -> tup
     srv_eph = base64.b64decode(challenge["ephemeral_pubkey"])
     srv_pub_b64 = challenge["server_pubkey"]
     srv_pub = base64.b64decode(srv_pub_b64)
-    assert verify_server_handshake(
-        challenge["device_id"], srv_pub_b64, srv_nonce, srv_eph, challenge["server_signature"]
+
+    srv_proto = challenge.get("proto")
+    srv_caps = challenge.get("caps")
+    srv_hh = (
+        hello_caps_hash(srv_proto["major"], srv_proto["minor"], srv_caps)
+        if srv_proto and srv_caps is not None
+        else None
     )
+    assert verify_server_handshake(
+        challenge["device_id"], srv_pub_b64, srv_nonce, srv_eph, challenge["server_signature"], srv_hh
+    )
+
     cli_priv, cli_pub = x25519_keygen()
     cli_nonce = os.urandom(32)
-    await conn.send_text(
-        json.dumps(
-            {
-                "type": "key_exchange",
-                "device_id": client_id,
-                "timestamp": now_ms(),
-                "ephemeral_pubkey": base64.b64encode(cli_pub).decode("ascii"),
-                "client_nonce": base64.b64encode(cli_nonce).decode("ascii"),
-            }
-        )
-    )
+    kex: dict = {
+        "type": "key_exchange",
+        "device_id": client_id,
+        "timestamp": now_ms(),
+        "ephemeral_pubkey": base64.b64encode(cli_pub).decode("ascii"),
+        "client_nonce": base64.b64encode(cli_nonce).decode("ascii"),
+    }
+    if not legacy_v10:
+        cli_caps = list(caps if caps is not None else DEFAULT_CLIENT_CAPS)
+        kex["proto"] = {"major": PROTOCOL_MAJOR, "minor": PROTOCOL_MINOR}
+        kex["caps"] = cli_caps
+        cli_hh = hello_caps_hash(PROTOCOL_MAJOR, PROTOCOL_MINOR, cli_caps)
+        bind_srv_hh = srv_hh
+        bind_cli_hh = cli_hh if srv_hh is not None else None
+    else:
+        bind_srv_hh = None
+        bind_cli_hh = None
+
+    await conn.send_text(json.dumps(kex))
     ch = SecureChannelPy.derive(
         is_server=False,
         my_x25519_priv=cli_priv,
@@ -52,6 +86,8 @@ async def _handshake_encrypted(conn: WebSocketConnection, client_id: str) -> tup
         server_ed25519_pub=srv_pub,
         server_nonce=srv_nonce,
         client_nonce=cli_nonce,
+        server_hello_hash=bind_srv_hh,
+        client_hello_hash=bind_cli_hh,
     )
     return ch, beacon
 
@@ -303,6 +339,171 @@ class EcosystemE2ETests(unittest.IsolatedAsyncioTestCase):
     async def test_06_encrypted_input_latency_budget(self) -> None:
         stats = await run_benchmark("127.0.0.1", self.port, count=60, pin=self.mock.pin)
         self.assertLess(stats["p95_ms"], 30.0, f"p95 latency exceeded budget: {stats}")
+
+    def test_07_shared_known_answer_vectors(self) -> None:
+        from pathlib import Path
+        vec_path = Path(__file__).resolve().parents[2] / "proto" / "test-vectors" / "secure_channel.json"
+        v = json.loads(vec_path.read_text(encoding="utf-8"))
+        srv_x_priv = bytes.fromhex(v["server_x25519_priv_hex"])
+        cli_x_priv = bytes.fromhex(v["client_x25519_priv_hex"])
+        srv_pub = x25519_public_from_private(srv_x_priv)
+        cli_pub = x25519_public_from_private(cli_x_priv)
+        self.assertEqual(srv_pub.hex(), v["server_x25519_pub_hex"])
+        self.assertEqual(cli_pub.hex(), v["client_x25519_pub_hex"])
+
+        sh = hello_caps_hash(1, 1, v["server_caps"])
+        ch = hello_caps_hash(1, 1, v["client_caps"])
+        self.assertEqual(sh.hex(), v["server_hello_hash_hex"])
+        self.assertEqual(ch.hex(), v["client_hello_hash_hex"])
+
+        self.assertTrue(
+            verify_server_handshake(
+                v["server_device_id"],
+                v["server_ed25519_pub_b64"],
+                bytes.fromhex(v["server_nonce_hex"]),
+                srv_pub,
+                v["server_signature_v11_b64"],
+                sh,
+            )
+        )
+        cli_ch = SecureChannelPy.derive(
+            is_server=False,
+            my_x25519_priv=cli_x_priv,
+            my_x25519_pub=cli_pub,
+            peer_x25519_pub=srv_pub,
+            server_id=v["server_device_id"],
+            server_ed25519_pub=bytes.fromhex(v["server_ed25519_pub_hex"]),
+            server_nonce=bytes.fromhex(v["server_nonce_hex"]),
+            client_nonce=bytes.fromhex(v["client_nonce_hex"]),
+            server_hello_hash=sh,
+            client_hello_hash=ch,
+        )
+        self.assertEqual(cli_ch.channel_binding.hex(), v["channel_binding_v11_hex"])
+        self.assertEqual(cli_ch.auth_code, v["short_auth_code_v11"])
+
+    async def test_08_m1_legacy_v10_future_v20_and_caps_tamper_fixtures(self) -> None:
+        # 1) Legacy v0.4.0 client (omits proto/caps) connects and receives baseline 1.0 caps
+        legacy = await connect_ws("127.0.0.1", self.port)
+        kp = Ed25519Keypair()
+        try:
+            ch_leg, _ = await _handshake_encrypted(legacy, "legacy-tv-1", legacy_v10=True)
+            await _send_enc(
+                legacy,
+                ch_leg,
+                {
+                    "type": "pair_request",
+                    "device_id": "legacy-tv-1",
+                    "timestamp": now_ms(),
+                    "pin": self.mock.pin,
+                    "device_name": "Old TV",
+                    "device_type": "tv",
+                    "public_key": kp.public_b64,
+                    "signature": kp.sign_b64(ch_leg.channel_binding),
+                },
+            )
+            resp = await _recv_enc(legacy, ch_leg)
+            self.assertTrue(resp["accepted"])
+            self.assertEqual(resp["negotiated_caps"], list(BASELINE_V10_CAPS))
+        finally:
+            await legacy.close()
+
+        # 2) Future major version 2.0 client gets plaintext E_PROTOCOL_VERSION and closes
+        future = await connect_ws("127.0.0.1", self.port)
+        try:
+            await future.recv_text()
+            await future.recv_text()
+            _, cli_pub = x25519_keygen()
+            await future.send_text(
+                json.dumps(
+                    {
+                        "type": "key_exchange",
+                        "device_id": "future-phone",
+                        "timestamp": now_ms(),
+                        "id": "req-future-1",
+                        "ephemeral_pubkey": base64.b64encode(cli_pub).decode("ascii"),
+                        "client_nonce": base64.b64encode(os.urandom(32)).decode("ascii"),
+                        "proto": {"major": 2, "minor": 0},
+                        "caps": ["input"],
+                    }
+                )
+            )
+            err = json.loads(await asyncio.wait_for(future.recv_text(), timeout=2.0) or "{}")
+            self.assertEqual(err["type"], "error")
+            self.assertEqual(err["code"], "E_PROTOCOL_VERSION")
+            self.assertEqual(err["supported_range"], SUPPORTED_RANGE)
+            self.assertEqual(err["ref"], "req-future-1")
+        finally:
+            await future.close()
+
+        # 3) MITM tamper test: editing caps in transit MUST break signature verification!
+        tamper = await connect_ws("127.0.0.1", self.port)
+        try:
+            await tamper.recv_text()
+            challenge = json.loads(await tamper.recv_text() or "{}")
+            srv_nonce = base64.b64decode(challenge["nonce"])
+            srv_eph = base64.b64decode(challenge["ephemeral_pubkey"])
+            srv_pub_b64 = challenge["server_pubkey"]
+            srv_pub = base64.b64decode(srv_pub_b64)
+
+            # 3a: Attacker strips files.v2 from server's auth_challenge.caps -> server sig fails
+            tampered_srv_hh = hello_caps_hash(1, 1, ["input", "clipboard"])
+            self.assertFalse(
+                verify_server_handshake(
+                    challenge["device_id"],
+                    srv_pub_b64,
+                    srv_nonce,
+                    srv_eph,
+                    challenge["server_signature"],
+                    tampered_srv_hh,
+                )
+            )
+
+            # 3b: Attacker strips files.v2 from client's key_exchange.caps in transit -> client sig fails
+            real_srv_hh = hello_caps_hash(1, 1, challenge["caps"])
+            cli_priv, cli_pub = x25519_keygen()
+            cli_nonce = os.urandom(32)
+            # Client signed binding with full caps...
+            cli_real_hh = hello_caps_hash(1, 1, ["input", "clipboard", "files.v2"])
+            ch_real = SecureChannelPy.derive(
+                is_server=False,
+                my_x25519_priv=cli_priv,
+                my_x25519_pub=cli_pub,
+                peer_x25519_pub=srv_eph,
+                server_id=challenge["device_id"],
+                server_ed25519_pub=srv_pub,
+                server_nonce=srv_nonce,
+                client_nonce=cli_nonce,
+                server_hello_hash=real_srv_hh,
+                client_hello_hash=cli_real_hh,
+            )
+            # ...but attacker strips files.v2 from key_exchange before it reaches server!
+            await tamper.send_text(
+                json.dumps(
+                    {
+                        "type": "key_exchange",
+                        "device_id": "legacy-tv-1",
+                        "timestamp": now_ms(),
+                        "ephemeral_pubkey": base64.b64encode(cli_pub).decode("ascii"),
+                        "client_nonce": base64.b64encode(cli_nonce).decode("ascii"),
+                        "proto": {"major": 1, "minor": 1},
+                        "caps": ["input", "clipboard"],
+                    }
+                )
+            )
+            await _send_enc(
+                tamper,
+                ch_real,
+                {
+                    "type": "auth_response",
+                    "device_id": "legacy-tv-1",
+                    "timestamp": now_ms(),
+                    "signature": kp.sign_b64(ch_real.channel_binding),
+                },
+            )
+            auth_res = await _recv_enc(tamper, ch_real)
+            self.assertFalse(auth_res["authenticated"], "Downgrade tamper MUST fail signature verification!")
+        finally:
+            await tamper.close()
 
 
 if __name__ == "__main__":

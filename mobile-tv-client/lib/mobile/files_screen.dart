@@ -1,25 +1,34 @@
-import 'dart:convert';
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../core/clipboard_bridge.dart';
 import '../core/protocol.dart';
+import '../core/transfer_service.dart';
+import '../core/ws_client.dart';
 
-/// Material 3 Expressive Decentralized LAN File Sharing harmonized with Phone.dc.html.
+/// Material 3 Expressive AEAD-Encrypted File Transfer Manager (`files.v2`).
+/// Replaces plaintext `:8901` HTTP uploads with two-channel resumable ChaCha20-Poly1305 transfers.
 class FilesScreen extends StatefulWidget {
   final PlatformBridge platformBridge;
+  final TransferService? transferService;
   final DiscoveredPeer? pcPeer;
   final DiscoveredPeer? tvPeer;
-  final String? pcSessionToken;
-  final String? tvSessionToken;
+  final EcosystemWsClient pcWs;
+  final EcosystemWsClient tvWs;
+  final List<String> pcCaps;
+  final List<String> tvCaps;
 
   const FilesScreen({
     super.key,
     required this.platformBridge,
+    required this.transferService,
     required this.pcPeer,
     required this.tvPeer,
-    required this.pcSessionToken,
-    required this.tvSessionToken,
+    required this.pcWs,
+    required this.tvWs,
+    required this.pcCaps,
+    required this.tvCaps,
   });
 
   @override
@@ -27,26 +36,39 @@ class FilesScreen extends StatefulWidget {
 }
 
 class _FilesScreenState extends State<FilesScreen> {
-  bool _uploading = false;
-  bool _loadingFiles = false;
+  StreamSubscription<List<TransferJob>>? _jobsSub;
+  List<TransferJob> _jobs = [];
   String? _bannerMsg;
-  List<Map<String, dynamic>> _sharedFiles = [];
 
   @override
   void initState() {
     super.initState();
-    _refreshFiles();
+    _bindService();
   }
 
   @override
   void didUpdateWidget(covariant FilesScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.pcPeer?.host != widget.pcPeer?.host ||
-        oldWidget.tvPeer?.host != widget.tvPeer?.host ||
-        oldWidget.pcSessionToken != widget.pcSessionToken ||
-        oldWidget.tvSessionToken != widget.tvSessionToken) {
-      _refreshFiles();
+    if (oldWidget.transferService != widget.transferService) {
+      _bindService();
     }
+  }
+
+  void _bindService() {
+    _jobsSub?.cancel();
+    final svc = widget.transferService;
+    if (svc != null) {
+      _jobs = List.unmodifiable(svc.jobs);
+      _jobsSub = svc.jobsStream.listen((list) {
+        if (mounted) setState(() => _jobs = list);
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _jobsSub?.cancel();
+    super.dispose();
   }
 
   String _formatBytes(int bytes) {
@@ -59,107 +81,67 @@ class _FilesScreenState extends State<FilesScreen> {
     return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
   }
 
-  Future<void> _sendFile(String target) async {
+  Future<void> _pickAndSend(String target) async {
     HapticFeedback.selectionClick();
-    String? uploadHost;
-    String? authToken;
-    String uploadTarget = target;
+    final svc = widget.transferService;
+    if (svc == null) return;
 
-    if (target == 'tv') {
-      if (widget.tvPeer != null && widget.tvSessionToken != null) {
-        uploadHost = widget.tvPeer!.host;
-        authToken = widget.tvSessionToken;
-        uploadTarget = 'tv';
-      } else if (widget.pcPeer != null && widget.pcSessionToken != null) {
-        uploadHost = widget.pcPeer!.host;
-        authToken = widget.pcSessionToken;
-        uploadTarget = 'tv';
-      }
-    } else {
-      uploadHost = widget.pcPeer?.host;
-      authToken = widget.pcSessionToken;
-      uploadTarget = 'pc';
-    }
+    final peer = target == 'tv' ? widget.tvPeer : widget.pcPeer;
+    final ws = target == 'tv' ? widget.tvWs : widget.pcWs;
+    final caps = target == 'tv' ? widget.tvCaps : widget.pcCaps;
 
-    if (uploadHost == null ||
-        uploadHost.isEmpty ||
-        authToken == null ||
-        authToken.isEmpty) {
+    if (peer == null || !ws.isEncrypted) {
       setState(() => _bannerMsg = target == 'tv'
-          ? 'Pair & authenticate with TV or PC first.'
-          : 'Pair & authenticate with PC first.');
+          ? 'Pair & connect to Android TV first.'
+          : 'Pair & connect to PC first.');
+      return;
+    }
+    if (!caps.contains('files.v2')) {
+      setState(() => _bannerMsg =
+          'Update the ${target == 'tv' ? 'TV' : 'PC'} app to v0.5.0 for encrypted files.v2 transfers.');
       return;
     }
 
-    setState(() {
-      _uploading = true;
-      _bannerMsg = 'Sending directly over local Wi-Fi...';
-    });
-
     try {
-      final result = await widget.platformBridge.pickAndUploadFile(
-        host: uploadHost,
-        target: uploadTarget,
-        authToken: authToken,
+      final picked = await widget.platformBridge.pickFileToCache();
+      if (!mounted || picked == null || picked['cancelled'] == true) return;
+      final path = picked['path'] as String?;
+      if (path == null || path.isEmpty) return;
+
+      setState(() => _bannerMsg = 'Encrypting & streaming ${picked['filename']}...');
+      final job = await svc.sendFile(
+        controlWs: ws,
+        peer: peer,
+        file: File(path),
       );
-      if (!mounted) return;
-      if (result == null || result['cancelled'] == true) {
-        setState(() => _bannerMsg = null);
-      } else {
-        final name = result['filename'] ?? 'file';
-        final size = (result['size_bytes'] as num?)?.toInt() ?? -1;
-        setState(() {
-          _bannerMsg = target == 'tv'
-              ? 'Sent $name (${_formatBytes(size)}) directly to Android TV'
-              : 'Sent $name (${_formatBytes(size)}) directly to PC';
-        });
-        await _refreshFiles();
+      if (job.status == TransferJobStatus.completed) {
+        await widget.platformBridge.deleteCachedShareFile(path);
+        if (mounted) {
+          setState(() => _bannerMsg =
+              'Verified SHA-256 · Sent ${job.fileName} (${_formatBytes(job.totalBytes)})');
+        }
+      } else if (job.status == TransferJobStatus.failed && mounted) {
+        setState(() => _bannerMsg = job.errorMessage ?? 'Transfer failed');
       }
     } catch (err) {
-      if (mounted) setState(() => _bannerMsg = 'Transfer failed: $err');
-    } finally {
-      if (mounted) setState(() => _uploading = false);
+      if (mounted) setState(() => _bannerMsg = 'Transfer error: $err');
     }
   }
 
-  Future<void> _refreshFiles() async {
-    final String? host;
-    final String? token;
-    if (widget.pcPeer != null && widget.pcSessionToken != null) {
-      host = widget.pcPeer!.host;
-      token = widget.pcSessionToken;
-    } else if (widget.tvPeer != null && widget.tvSessionToken != null) {
-      host = widget.tvPeer!.host;
-      token = widget.tvSessionToken;
-    } else {
-      return;
-    }
-    if (host.isEmpty || token == null || token.isEmpty) return;
-
-    setState(() => _loadingFiles = true);
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);
-    try {
-      final req = await client.getUrl(Uri.parse('http://$host:8901/files'));
-      req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
-      final resp = await req.close().timeout(const Duration(seconds: 4));
-      if (resp.statusCode == 200 && mounted) {
-        final body = await resp.transform(utf8.decoder).join();
-        final list = (jsonDecode(body) as List)
-            .map((e) => Map<String, dynamic>.from(e as Map))
-            .toList();
-        setState(() => _sharedFiles = list);
-      }
-    } catch (_) {
-    } finally {
-      client.close(force: true);
-      if (mounted) setState(() => _loadingFiles = false);
-    }
-  }
+  EcosystemWsClient _wsForJob(TransferJob job) =>
+      job.peer.deviceType == 'tv' ? widget.tvWs : widget.pcWs;
 
   @override
   Widget build(BuildContext context) {
-    final pcReady = widget.pcPeer != null;
-    final tvReady = widget.tvPeer != null || widget.pcPeer != null;
+    final pcReady = widget.pcPeer != null && widget.pcCaps.contains('files.v2');
+    final tvReady = widget.tvPeer != null && widget.tvCaps.contains('files.v2');
+
+    final pcSubtitle = widget.pcPeer == null
+        ? 'PC offline'
+        : (pcReady ? 'Encrypted · files.v2' : 'Update PC app to transfer');
+    final tvSubtitle = widget.tvPeer == null
+        ? 'TV offline'
+        : (tvReady ? 'Encrypted · files.v2' : 'Update TV app to transfer');
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -170,10 +152,10 @@ class _FilesScreenState extends State<FilesScreen> {
               child: _heroCard(
                 icon: Icons.computer_rounded,
                 title: 'Send to PC',
-                subtitle: pcReady ? 'Direct Wi-Fi drop' : 'PC offline',
+                subtitle: pcSubtitle,
                 bg: pcReady ? const Color(0xFFA63B1F) : Colors.white,
                 fg: pcReady ? Colors.white : const Color(0xFF9C7B70),
-                onTap: (_uploading || !pcReady) ? null : () => _sendFile('pc'),
+                onTap: pcReady ? () => _pickAndSend('pc') : null,
               ),
             ),
             const SizedBox(width: 12),
@@ -181,17 +163,15 @@ class _FilesScreenState extends State<FilesScreen> {
               child: _heroCard(
                 icon: Icons.tv_rounded,
                 title: 'Send to TV',
-                subtitle: widget.tvPeer != null
-                    ? 'Direct to TV'
-                    : (pcReady ? 'Via PC Hub' : 'TV offline'),
+                subtitle: tvSubtitle,
                 bg: tvReady ? const Color(0xFFBDF0F1) : Colors.white,
                 fg: tvReady ? const Color(0xFF004F51) : const Color(0xFF9C7B70),
-                onTap: (_uploading || !tvReady) ? null : () => _sendFile('tv'),
+                onTap: tvReady ? () => _pickAndSend('tv') : null,
               ),
             ),
           ],
         ),
-        if (_uploading || _bannerMsg != null) ...[
+        if (_bannerMsg != null) ...[
           const SizedBox(height: 12),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
@@ -201,25 +181,11 @@ class _FilesScreenState extends State<FilesScreen> {
             ),
             child: Row(
               children: [
-                if (_uploading)
-                  const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2.4,
-                      color: Color(0xFFA63B1F),
-                    ),
-                  )
-                else
-                  const Icon(
-                    Icons.check_circle_rounded,
-                    color: Color(0xFF00696B),
-                    size: 20,
-                  ),
-                const SizedBox(width: 12),
+                const Icon(Icons.lock_rounded, color: Color(0xFF00696B), size: 18),
+                const SizedBox(width: 10),
                 Expanded(
                   child: Text(
-                    _bannerMsg ?? 'Transferring...',
+                    _bannerMsg!,
                     style: const TextStyle(
                       fontSize: 13,
                       fontWeight: FontWeight.w700,
@@ -234,41 +200,30 @@ class _FilesScreenState extends State<FilesScreen> {
         const SizedBox(height: 16),
         Expanded(
           child: Container(
-            padding: const EdgeInsets.fromLTRB(18, 14, 18, 14),
+            padding: const EdgeInsets.fromLTRB(18, 16, 18, 14),
             decoration: BoxDecoration(
               color: Colors.white,
               borderRadius: BorderRadius.circular(36),
             ),
             child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text(
-                      widget.pcPeer != null ? 'Shared on PC' : 'Shared on TV',
-                      style: const TextStyle(
-                        fontSize: 17,
-                        fontWeight: FontWeight.w900,
-                        letterSpacing: -0.3,
-                        color: Color(0xFF3A0B00),
-                      ),
-                    ),
-                    IconButton(
-                      style: IconButton.styleFrom(
-                        backgroundColor: const Color(0xFFFFF1EC),
-                        foregroundColor: const Color(0xFFA63B1F),
-                      ),
-                      onPressed: _loadingFiles ? null : _refreshFiles,
-                      icon: const Icon(Icons.refresh_rounded, size: 20),
-                    ),
-                  ],
+                const Text(
+                  'Encrypted Transfers',
+                  style: TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.w900,
+                    letterSpacing: -0.3,
+                    color: Color(0xFF3A0B00),
+                  ),
                 ),
-                const SizedBox(height: 8),
+                const SizedBox(height: 10),
                 Expanded(
-                  child: _sharedFiles.isEmpty
+                  child: _jobs.isEmpty
                       ? const Center(
                           child: Text(
-                            'Files you share appear here automatically.',
+                            'Resumable AEAD-encrypted transfers (or items shared from Android Share Sheet) appear here.',
+                            textAlign: TextAlign.center,
                             style: TextStyle(
                               color: Color(0xFF6B4A3F),
                               fontWeight: FontWeight.w600,
@@ -276,50 +231,9 @@ class _FilesScreenState extends State<FilesScreen> {
                           ),
                         )
                       : ListView.separated(
-                          itemCount: _sharedFiles.length,
-                          separatorBuilder: (_, __) => const SizedBox(height: 8),
-                          itemBuilder: (_, idx) {
-                            final item = _sharedFiles[idx];
-                            final name = item['name'] as String? ?? 'file';
-                            final size = (item['size_bytes'] as num?)?.toInt() ?? 0;
-                            return Container(
-                              decoration: BoxDecoration(
-                                color: const Color(0xFFFFF8F5),
-                                borderRadius: BorderRadius.circular(22),
-                              ),
-                              child: ListTile(
-                                leading: Container(
-                                  width: 42,
-                                  height: 42,
-                                  decoration: BoxDecoration(
-                                    color: const Color(0xFFFFDBD0),
-                                    borderRadius: BorderRadius.circular(14),
-                                  ),
-                                  child: const Icon(
-                                    Icons.insert_drive_file_rounded,
-                                    color: Color(0xFFA63B1F),
-                                    size: 20,
-                                  ),
-                                ),
-                                title: Text(
-                                  name,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontWeight: FontWeight.w800,
-                                    color: Color(0xFF3A0B00),
-                                  ),
-                                ),
-                                subtitle: Text(
-                                  _formatBytes(size),
-                                  style: const TextStyle(
-                                    fontWeight: FontWeight.w600,
-                                    color: Color(0xFF6B4A3F),
-                                  ),
-                                ),
-                              ),
-                            );
-                          },
+                          itemCount: _jobs.length,
+                          separatorBuilder: (_, __) => const SizedBox(height: 10),
+                          itemBuilder: (_, idx) => _buildJobTile(_jobs[idx]),
                         ),
                 ),
               ],
@@ -327,6 +241,100 @@ class _FilesScreenState extends State<FilesScreen> {
           ),
         ),
       ],
+    );
+  }
+
+  Widget _buildJobTile(TransferJob job) {
+    final svc = widget.transferService;
+    final ws = _wsForJob(job);
+    final pct = (job.progress * 100).round();
+
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFFF8F5),
+        borderRadius: BorderRadius.circular(24),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      job.fileName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w800,
+                        color: Color(0xFF3A0B00),
+                      ),
+                    ),
+                    Text(
+                      '${job.peer.name} · ${_formatBytes(job.bytesTransferred)} / ${_formatBytes(job.totalBytes)} · ${job.status.name}',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: Color(0xFF6B4A3F),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (job.status == TransferJobStatus.active && svc != null)
+                IconButton(
+                  tooltip: 'Pause',
+                  onPressed: () => svc.pauseJob(job.transferId),
+                  icon: const Icon(Icons.pause_rounded, color: Color(0xFFA63B1F)),
+                ),
+              if ((job.status == TransferJobStatus.paused ||
+                      job.status == TransferJobStatus.failed) &&
+                  svc != null)
+                IconButton(
+                  tooltip: 'Resume / Retry',
+                  onPressed: () => svc.resumeJob(ws, job.transferId),
+                  icon: const Icon(Icons.play_arrow_rounded, color: Color(0xFF00696B)),
+                ),
+              if (job.status != TransferJobStatus.completed &&
+                  job.status != TransferJobStatus.cancelled &&
+                  svc != null)
+                IconButton(
+                  tooltip: 'Cancel',
+                  onPressed: () => svc.cancelJob(ws, job.transferId),
+                  icon: const Icon(Icons.close_rounded, color: Color(0xFF6B4A3F)),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: LinearProgressIndicator(
+              value: job.progress,
+              minHeight: 6,
+              backgroundColor: const Color(0xFFFFDBD0),
+              color: job.status == TransferJobStatus.completed
+                  ? const Color(0xFF00696B)
+                  : const Color(0xFFA63B1F),
+            ),
+          ),
+          if (job.errorMessage != null) ...[
+            const SizedBox(height: 4),
+            Text(
+              job.errorMessage!,
+              style: const TextStyle(fontSize: 11, color: Color(0xFFBA1A1A)),
+            ),
+          ] else if (job.status == TransferJobStatus.active) ...[
+            const SizedBox(height: 4),
+            Text(
+              '$pct% · ChaCha20-Poly1305 encrypted',
+              style: const TextStyle(fontSize: 11, color: Color(0xFF6B4A3F)),
+            ),
+          ],
+        ],
+      ),
     );
   }
 

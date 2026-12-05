@@ -1,21 +1,63 @@
 package com.ecosystem.client
 
 import android.app.Notification
+import android.content.Context
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import org.json.JSONObject
 
 /**
  * Captures posted and dismissed Android notifications and relays them directly over
- * `EcosystemClipboardService`'s persistent background WebSocket so notification mirroring
- * continues 24/7 even when the Flutter UI is closed.
+ * `EcosystemClipboardService`'s persistent background WebSocket.
+ *
+ * Privacy filter (M4): banking, authenticator, and private messaging apps are blocked
+ * by default unless explicitly opted-in by the user.
  */
 class EcosystemNotificationListener : NotificationListenerService() {
+    companion object {
+        private const val PREFS = "ecosystem_notif_filter"
+        private const val KEY_ALLOWED = "allowed_packages"
+        private const val KEY_DENIED = "denied_packages"
+
+        private val DEFAULT_BLOCKED_KEYWORDS = listOf(
+            "bank", "wallet", "pay", "paypal", "revolut", "wise", "monzo", "chase", "wellsfargo",
+            "authenticator", "authy", "1password", "bitwarden", "keepass", "lastpass",
+            "whatsapp", "telegram", "signal", "messenger", "messaging", "mms", "sms", "viber"
+        )
+
+        fun isPackageAllowed(context: Context, pkg: String): Boolean {
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val allowed = prefs.getStringSet(KEY_ALLOWED, emptySet()) ?: emptySet()
+            if (pkg in allowed) return true
+            val denied = prefs.getStringSet(KEY_DENIED, emptySet()) ?: emptySet()
+            if (pkg in denied) return false
+            val lower = pkg.lowercase()
+            return DEFAULT_BLOCKED_KEYWORDS.none { lower.contains(it) }
+        }
+
+        fun setPackageAllowed(context: Context, pkg: String, allow: Boolean) {
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val allowed = (prefs.getStringSet(KEY_ALLOWED, emptySet()) ?: emptySet()).toMutableSet()
+            val denied = (prefs.getStringSet(KEY_DENIED, emptySet()) ?: emptySet()).toMutableSet()
+            if (allow) {
+                allowed.add(pkg)
+                denied.remove(pkg)
+            } else {
+                denied.add(pkg)
+                allowed.remove(pkg)
+            }
+            prefs.edit()
+                .putStringSet(KEY_ALLOWED, allowed)
+                .putStringSet(KEY_DENIED, denied)
+                .apply()
+        }
+    }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return
         if (sbn.packageName == packageName) return
         if (sbn.isOngoing) return
+        if (!isPackageAllowed(this, sbn.packageName)) return
 
         val extras = sbn.notification.extras
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim() ?: ""
@@ -44,6 +86,7 @@ class EcosystemNotificationListener : NotificationListenerService() {
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         if (sbn == null || sbn.packageName == packageName) return
+        if (!isPackageAllowed(this, sbn.packageName)) return
         val json = JSONObject()
             .put("type", "notification_mirror")
             .put("device_id", EcosystemClipboardService.currentDeviceId(this))

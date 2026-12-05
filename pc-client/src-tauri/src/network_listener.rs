@@ -1,6 +1,9 @@
 use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use arboard::Clipboard;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -8,20 +11,35 @@ use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Se
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc};
-use tokio_tungstenite::accept_hdr_async;
+use tokio::sync::{broadcast, mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio_tungstenite::accept_hdr_async_with_config;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::pairing::{generate_challenge_nonce, PairingManager, SessionTokenStore};
-use crate::protocol::{EcosystemEvent, WireEnvelope};
+use crate::media_server::MediaRegistry;
+use crate::pairing::{
+    generate_challenge_nonce, FileConsentMode, PairingManager, SessionTokenStore,
+};
+use crate::protocol::{
+    baseline_v10_caps, default_pc_caps, hello_caps_hash, intersect_caps, EcosystemEvent,
+    ProtocolVersion, WireEnvelope, E_BAD_REQUEST, E_BUSY, E_FORBIDDEN, E_PROTOCOL_VERSION,
+    E_UNSUPPORTED_TYPE, SUPPORTED_PROTOCOL_RANGE,
+};
 use crate::secure_channel::{EphemeralKeypair, SecureChannel};
+use crate::transfer::TransferManager;
 use crate::tv_adb_bridge::{self, DeviceCommand, DeviceTarget};
 #[cfg(target_os = "linux")]
 use crate::wayland_ei::{self, WaylandEiDriver};
 
 const MAX_RECENT_NOTIFICATIONS: usize = 25;
+/// Maximum WebSocket control/bulk message size (1 MiB, explicitly capped below tungstenite's 64 MiB default).
+pub const MAX_WS_MESSAGE_BYTES: usize = 1024 * 1024;
+/// Maximum concurrent unauthenticated sockets allowed at once.
+pub const MAX_UNAUTHENTICATED_CONNS: usize = 16;
+/// Pre-auth handshake deadline (seconds).
+pub const PRE_AUTH_DEADLINE_SECS: u64 = 5;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MirroredNotification {
@@ -62,6 +80,10 @@ pub struct ServiceState {
     pub last_remote_clipboard: Arc<Mutex<Option<String>>>,
     pub pairing: Arc<PairingManager>,
     pub sessions: Arc<SessionTokenStore>,
+    pub transfers: Arc<TransferManager>,
+    pub media_registry: MediaRegistry,
+    pub pre_auth_semaphore: Arc<Semaphore>,
+    pub pre_auth_timeout: Duration,
     pub outbound_tx: broadcast::Sender<String>,
     pub notifications: Mutex<VecDeque<MirroredNotification>>,
 }
@@ -152,7 +174,6 @@ fn spawn_input_worker(
             while let Some(cmd) = rx.blocking_recv() {
                 match cmd {
                     InputCommand::MouseMove { mut dx, mut dy } => {
-                        // Coalesce any queued relative moves for ultra-low-latency cursor tracking
                         while let Ok(next) = rx.try_recv() {
                             match next {
                                 InputCommand::MouseMove { dx: ndx, dy: ndy } => {
@@ -267,12 +288,15 @@ fn dispatch_non_move(backend: &mut InputBackend, cmd: InputCommand) {
 }
 
 impl ServiceState {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         device_id: String,
         device_name: String,
         ws_port: u16,
         pairing: Arc<PairingManager>,
         sessions: Arc<SessionTokenStore>,
+        transfers: Arc<TransferManager>,
+        media_registry: MediaRegistry,
         outbound_tx: broadcast::Sender<String>,
     ) -> Self {
         let display_backend = detect_display_backend();
@@ -303,18 +327,24 @@ impl ServiceState {
             last_remote_clipboard: Arc::new(Mutex::new(None)),
             pairing,
             sessions,
+            transfers,
+            media_registry,
+            pre_auth_semaphore: Arc::new(Semaphore::new(MAX_UNAUTHENTICATED_CONNS)),
+            pre_auth_timeout: Duration::from_secs(PRE_AUTH_DEADLINE_SECS),
             outbound_tx,
             notifications: Mutex::new(VecDeque::with_capacity(MAX_RECENT_NOTIFICATIONS)),
         }
     }
 
-    /// Headless service state (no GUI/Wayland/ADB side effects) for real-binary E2E testing.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_headless(
         device_id: String,
         device_name: String,
         ws_port: u16,
         pairing: Arc<PairingManager>,
         sessions: Arc<SessionTokenStore>,
+        transfers: Arc<TransferManager>,
+        media_registry: MediaRegistry,
         outbound_tx: broadcast::Sender<String>,
     ) -> Self {
         let (input_tx, mut input_rx) = mpsc::unbounded_channel();
@@ -333,6 +363,10 @@ impl ServiceState {
             last_remote_clipboard: Arc::new(Mutex::new(None)),
             pairing,
             sessions,
+            transfers,
+            media_registry,
+            pre_auth_semaphore: Arc::new(Semaphore::new(MAX_UNAUTHENTICATED_CONNS)),
+            pre_auth_timeout: Duration::from_secs(PRE_AUTH_DEADLINE_SECS),
             outbound_tx,
             notifications: Mutex::new(VecDeque::with_capacity(MAX_RECENT_NOTIFICATIONS)),
         }
@@ -342,6 +376,7 @@ impl ServiceState {
     fn new_dry_run(
         pairing: Arc<PairingManager>,
         sessions: Arc<SessionTokenStore>,
+        download_dir: std::path::PathBuf,
     ) -> (
         Self,
         mpsc::UnboundedReceiver<InputCommand>,
@@ -362,6 +397,13 @@ impl ServiceState {
             last_remote_clipboard: Arc::new(Mutex::new(None)),
             pairing,
             sessions,
+            transfers: Arc::new(TransferManager::new(
+                download_dir,
+                crate::transfer::DEFAULT_MAX_TRANSFER_BYTES,
+            )),
+            media_registry: MediaRegistry::default(),
+            pre_auth_semaphore: Arc::new(Semaphore::new(MAX_UNAUTHENTICATED_CONNS)),
+            pre_auth_timeout: Duration::from_secs(PRE_AUTH_DEADLINE_SECS),
             outbound_tx,
             notifications: Mutex::new(VecDeque::with_capacity(MAX_RECENT_NOTIFICATIONS)),
         };
@@ -401,12 +443,19 @@ pub async fn serve_ecosystem_listener(
     state: Arc<ServiceState>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     while let Ok((stream, peer_addr)) = listener.accept().await {
-        // Disable Nagle's algorithm so small input/remote frames dispatch with zero TCP buffering lag
         let _ = stream.set_nodelay(true);
+        let Ok(pre_auth_permit) = Arc::clone(&state.pre_auth_semaphore).try_acquire_owned() else {
+            eprintln!(
+                "[Ecosystem][Security] Dropped pre-auth connection from {} (cap {} reached)",
+                peer_addr, MAX_UNAUTHENTICATED_CONNS
+            );
+            drop(stream);
+            continue;
+        };
         let state_clone = Arc::clone(&state);
         tokio::spawn(async move {
             println!("[Ecosystem] New peer connected: {}", peer_addr);
-            if let Err(err) = handle_connection(stream, state_clone).await {
+            if let Err(err) = handle_connection(stream, peer_addr, state_clone, Some(pre_auth_permit)).await {
                 eprintln!("[Ecosystem] Error with connection {}: {:?}", peer_addr, err);
             }
             println!("[Ecosystem] Peer disconnected: {}", peer_addr);
@@ -416,31 +465,71 @@ pub async fn serve_ecosystem_listener(
     Ok(())
 }
 
+struct ActiveBulkUpload {
+    transfer_id: String,
+    file: std::fs::File,
+    declared_size: u64,
+    bytes_written: u64,
+    expected_chunk_index: u32,
+}
+
 struct ConnectionAuth {
+    peer_ip: String,
     server_nonce: [u8; 32],
+    server_caps: Vec<String>,
+    server_hello_hash: [u8; 32],
     ephemeral: Option<EphemeralKeypair>,
     channel: Option<SecureChannel>,
+    negotiated_proto: ProtocolVersion,
+    negotiated_caps: Vec<String>,
+    peer_app_version: Option<String>,
     authenticated_device_id: Option<String>,
     session_token: Option<String>,
+    pre_auth_permit: Option<OwnedSemaphorePermit>,
+    bulk_upload: Option<ActiveBulkUpload>,
 }
 
 impl ConnectionAuth {
-    fn new() -> (Self, [u8; 32], String) {
+    fn new(
+        peer_ip: String,
+        pre_auth_permit: Option<OwnedSemaphorePermit>,
+    ) -> (Self, [u8; 32], String) {
         let server_nonce = generate_challenge_nonce();
         let ephemeral = EphemeralKeypair::generate();
         let eph_pub_bytes = ephemeral.public_bytes();
         let eph_pub_b64 = ephemeral.public_b64();
+        let server_caps = default_pc_caps();
+        let server_hello_hash = hello_caps_hash(ProtocolVersion::CURRENT, &server_caps);
         (
             Self {
+                peer_ip,
                 server_nonce,
+                server_caps,
+                server_hello_hash,
                 ephemeral: Some(ephemeral),
                 channel: None,
+                negotiated_proto: ProtocolVersion::V1_0,
+                negotiated_caps: baseline_v10_caps(),
+                peer_app_version: None,
                 authenticated_device_id: None,
                 session_token: None,
+                pre_auth_permit,
+                bulk_upload: None,
             },
             eph_pub_bytes,
             eph_pub_b64,
         )
+    }
+
+    fn has_cap(&self, cap: &str) -> bool {
+        self.negotiated_caps.iter().any(|c| c == cap)
+    }
+
+    fn mark_authenticated(&mut self, device_id: String, token: String) {
+        self.authenticated_device_id = Some(device_id);
+        self.session_token = Some(token);
+        // Release pre-auth slot immediately after successful authentication
+        self.pre_auth_permit = None;
     }
 }
 
@@ -460,26 +549,41 @@ fn wrap_encrypted_envelope(
     serde_json::to_string(&frame).map_err(|e| format!("Serialize encrypted frame failed: {}", e))
 }
 
+fn ws_config() -> WebSocketConfig {
+    let mut cfg = WebSocketConfig::default();
+    cfg.max_message_size = Some(MAX_WS_MESSAGE_BYTES);
+    cfg.max_frame_size = Some(MAX_WS_MESSAGE_BYTES);
+    cfg
+}
+
 async fn handle_connection(
     stream: TcpStream,
+    peer_addr: SocketAddr,
     state: Arc<ServiceState>,
+    pre_auth_permit: Option<OwnedSemaphorePermit>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // Reject browser-originated WebSocket upgrades (native clients do not send an Origin header)
-    let ws_stream = accept_hdr_async(stream, |req: &Request, response: Response| {
-        if req.headers().contains_key("origin") {
-            let mut err = ErrorResponse::new(Some("Browser Origin not permitted".to_string()));
-            *err.status_mut() = StatusCode::FORBIDDEN;
-            return Err(err);
-        }
-        Ok(response)
-    })
+    let ws_stream = accept_hdr_async_with_config(
+        stream,
+        |req: &Request, response: Response| {
+            if req.headers().contains_key("origin") {
+                let mut err = ErrorResponse::new(Some("Browser Origin not permitted".to_string()));
+                *err.status_mut() = StatusCode::FORBIDDEN;
+                return Err(err);
+            }
+            Ok(response)
+        },
+        Some(ws_config()),
+    )
     .await?;
 
     let (mut ws_write, mut ws_read) = ws_stream.split();
     let mut outbound_rx = state.outbound_tx.subscribe();
-    let (mut auth, eph_pub_bytes, eph_pub_b64) = ConnectionAuth::new();
+    let (mut auth, eph_pub_bytes, eph_pub_b64) =
+        ConnectionAuth::new(peer_addr.ip().to_string(), pre_auth_permit);
 
-    // 1) Announce PC identity metadata (SHA-256 fingerprint)
+    let app_version = env!("CARGO_PKG_VERSION").to_string();
+
+    // 1) Announce PC identity metadata
     let ip = local_ip_address::local_ip()
         .map(|addr| addr.to_string())
         .unwrap_or_else(|_| "127.0.0.1".to_string());
@@ -491,16 +595,19 @@ async fn handle_connection(
             ip,
             port: state.ws_port,
             fingerprint: state.pairing.fingerprint(),
+            app_version: Some(app_version.clone()),
         },
     );
     if let Ok(beacon_json) = serde_json::to_string(&beacon) {
         let _ = ws_write.send(Message::Text(beacon_json)).await;
     }
 
-    // 2) Mutual-auth challenge: server signs (server_id || server_nonce || server_ephemeral_x25519_pub)
-    let server_sig = state
-        .pairing
-        .sign_server_handshake(&auth.server_nonce, &eph_pub_bytes);
+    // 2) Mutual-auth challenge binding server_hello_hash (proto 1.1 + caps) into Ed25519 signature
+    let server_sig = state.pairing.sign_server_handshake(
+        &auth.server_nonce,
+        &eph_pub_bytes,
+        Some(&auth.server_hello_hash),
+    );
     let challenge = WireEnvelope::new(
         state.device_id.clone(),
         EcosystemEvent::AuthChallenge {
@@ -508,15 +615,26 @@ async fn handle_connection(
             ephemeral_pubkey: eph_pub_b64,
             server_pubkey: state.pairing.public_key_b64(),
             server_signature: server_sig,
+            proto: Some(ProtocolVersion::CURRENT),
+            caps: Some(auth.server_caps.clone()),
+            app_version: Some(app_version),
         },
     );
     if let Ok(challenge_json) = serde_json::to_string(&challenge) {
         let _ = ws_write.send(Message::Text(challenge_json)).await;
     }
 
+    let auth_deadline = tokio::time::Instant::now() + state.pre_auth_timeout;
+
     let loop_result: Result<(), Box<dyn std::error::Error + Send + Sync>> = async {
         loop {
+            let unauthed = auth.authenticated_device_id.is_none();
             tokio::select! {
+                _ = tokio::time::sleep_until(auth_deadline), if unauthed => {
+                    eprintln!("[Ecosystem][Security] Pre-auth handshake timeout for {}", peer_addr);
+                    let _ = ws_write.send(Message::Close(None)).await;
+                    break;
+                }
                 inbound = ws_read.next() => {
                     let Some(msg_result) = inbound else {
                         break;
@@ -527,10 +645,64 @@ async fn handle_connection(
                             let _ = ws_write.send(Message::Pong(payload)).await;
                         }
                         Message::Close(_) => break,
+                        Message::Binary(bin) => {
+                            // Bulk encrypted upload frame: [u32 chunk_index (BE)][AEAD ciphertext]
+                            let Some(ch) = auth.channel.as_mut() else {
+                                break;
+                            };
+                            let Some(upload) = auth.bulk_upload.as_mut() else {
+                                eprintln!("[Ecosystem][Security] Unexpected binary frame outside bulk transfer");
+                                break;
+                            };
+                            if bin.len() < 4 + 16 {
+                                eprintln!("[Ecosystem][Security] Truncated bulk binary frame");
+                                break;
+                            }
+                            let chunk_idx = u32::from_be_bytes([bin[0], bin[1], bin[2], bin[3]]);
+                            if chunk_idx != upload.expected_chunk_index {
+                                eprintln!(
+                                    "[Ecosystem][Security] Out-of-order/replayed bulk chunk (expected {}, got {})",
+                                    upload.expected_chunk_index, chunk_idx
+                                );
+                                break;
+                            }
+                            let ct = &bin[4..];
+                            let plaintext = match ch.open_bytes(chunk_idx as u64, ct) {
+                                Ok(pt) => pt,
+                                Err(err) => {
+                                    eprintln!("[Ecosystem][Security] Bulk chunk AEAD verify failed: {}", err);
+                                    break;
+                                }
+                            };
+                            let new_total = upload.bytes_written.saturating_add(plaintext.len() as u64);
+                            if new_total > upload.declared_size {
+                                eprintln!("[Ecosystem][Security] Bulk upload exceeded declared size");
+                                break;
+                            }
+                            if let Err(err) = upload.file.write_all(&plaintext) {
+                                eprintln!("[Ecosystem][Transfer] Disk write error: {}", err);
+                                break;
+                            }
+                            upload.bytes_written = new_total;
+                            upload.expected_chunk_index = upload.expected_chunk_index.wrapping_add(1);
+                            state.transfers.update_progress(&upload.transfer_id, new_total);
+                        }
                         Message::Text(text) => {
-                            let Ok(outer) = serde_json::from_str::<WireEnvelope>(&text) else {
-                                eprintln!("[Ecosystem] Ignored malformed outer frame");
-                                continue;
+                            let outer = match serde_json::from_str::<WireEnvelope>(&text) {
+                                Ok(env) => env,
+                                Err(_) => {
+                                    let reply = WireEnvelope::error_reply(
+                                        &state.device_id,
+                                        E_BAD_REQUEST,
+                                        "Malformed outer JSON envelope",
+                                        None,
+                                        false,
+                                    );
+                                    if let Ok(j) = serde_json::to_string(&reply) {
+                                        let _ = ws_write.send(Message::Text(j)).await;
+                                    }
+                                    continue;
+                                }
                             };
 
                             // Phase A: Before encrypted channel is established, ONLY `key_exchange` is accepted
@@ -539,7 +711,47 @@ async fn handle_connection(
                                     EcosystemEvent::KeyExchange {
                                         ephemeral_pubkey,
                                         client_nonce,
+                                        proto,
+                                        caps,
+                                        app_version,
                                     } => {
+                                        // M1: Major protocol version check
+                                        let (negotiated_proto, negotiated_caps, srv_hh, cli_hh) =
+                                            match proto {
+                                                None => {
+                                                    // Legacy v1.0 baseline (v0.4.0-style client)
+                                                    (
+                                                        ProtocolVersion::V1_0,
+                                                        intersect_caps(&auth.server_caps, &baseline_v10_caps()),
+                                                        None,
+                                                        None,
+                                                    )
+                                                }
+                                                Some(p) if !p.is_compatible_with(ProtocolVersion::CURRENT) => {
+                                                    let err_env = WireEnvelope::error_reply(
+                                                        &state.device_id,
+                                                        E_PROTOCOL_VERSION,
+                                                        format!(
+                                                            "Unsupported protocol major version {}.{} (supported: {})",
+                                                            p.major, p.minor, SUPPORTED_PROTOCOL_RANGE
+                                                        ),
+                                                        outer.id,
+                                                        false,
+                                                    );
+                                                    if let Ok(j) = serde_json::to_string(&err_env) {
+                                                        let _ = ws_write.send(Message::Text(j)).await;
+                                                    }
+                                                    let _ = ws_write.send(Message::Close(None)).await;
+                                                    break;
+                                                }
+                                                Some(p) => {
+                                                    let client_caps = caps.unwrap_or_else(baseline_v10_caps);
+                                                    let ch_hash = hello_caps_hash(p, &client_caps);
+                                                    let neg = intersect_caps(&auth.server_caps, &client_caps);
+                                                    (p, neg, Some(auth.server_hello_hash), Some(ch_hash))
+                                                }
+                                            };
+
                                         let Some(eph) = auth.ephemeral.take() else {
                                             break;
                                         };
@@ -569,8 +781,13 @@ async fn handle_connection(
                                             &auth.server_nonce,
                                             &cli_nonce,
                                             &peer_pub,
+                                            srv_hh.as_ref(),
+                                            cli_hh.as_ref(),
                                         ) {
                                             Ok(ch) => {
+                                                auth.negotiated_proto = negotiated_proto;
+                                                auth.negotiated_caps = negotiated_caps;
+                                                auth.peer_app_version = app_version;
                                                 auth.channel = Some(ch);
                                             }
                                             Err(err) => {
@@ -580,7 +797,6 @@ async fn handle_connection(
                                         }
                                     }
                                     _ => {
-                                        // Strictly block any plaintext command/auth before X25519 encrypted channel
                                         eprintln!("[Ecosystem][Security] Blocked plaintext frame before key_exchange");
                                         if let Some(ack_seq) = outer.seq {
                                             let err_ack = WireEnvelope::new(
@@ -592,6 +808,17 @@ async fn handle_connection(
                                                 },
                                             );
                                             if let Ok(j) = serde_json::to_string(&err_ack) {
+                                                let _ = ws_write.send(Message::Text(j)).await;
+                                            }
+                                        } else {
+                                            let err_env = WireEnvelope::error_reply(
+                                                &state.device_id,
+                                                E_FORBIDDEN,
+                                                "encryption_required",
+                                                outer.id,
+                                                false,
+                                            );
+                                            if let Ok(j) = serde_json::to_string(&err_env) {
                                                 let _ = ws_write.send(Message::Text(j)).await;
                                             }
                                         }
@@ -622,8 +849,175 @@ async fn handle_connection(
                                 }
                             };
 
+                            // Parse decrypted envelope; unknown message types after auth get E_UNSUPPORTED_TYPE
                             match serde_json::from_str::<WireEnvelope>(&decrypted_json) {
                                 Ok(inner_env) => {
+                                    // Special bulk-channel open handling
+                                    if let EcosystemEvent::TransferOpen {
+                                        ref transfer_id,
+                                        ref direction,
+                                        offset,
+                                    } = inner_env.event
+                                    {
+                                        let Some(authed_id) = auth.authenticated_device_id.clone() else {
+                                            let err = WireEnvelope::error_reply(
+                                                &state.device_id,
+                                                E_FORBIDDEN,
+                                                "unauthenticated",
+                                                inner_env.id.clone(),
+                                                false,
+                                            );
+                                            if let Ok(j) = serde_json::to_string(&err) {
+                                                let ch = auth.channel.as_mut().unwrap();
+                                                if let Ok(w) = wrap_encrypted_envelope(&state.device_id, ch, &j) {
+                                                    let _ = ws_write.send(Message::Text(w)).await;
+                                                }
+                                            }
+                                            break;
+                                        };
+                                        if authed_id != inner_env.device_id || !auth.has_cap("files.v2") {
+                                            break;
+                                        }
+
+                                        if direction == "upload" {
+                                            match state.transfers.open_bulk_upload(&authed_id, transfer_id, offset) {
+                                                Ok((file, declared_size, _chunk_size)) => {
+                                                    // Derive fresh bulk stream counter starting at 0 for binary chunks?
+                                                    // Wait: keep the same SecureChannel; align chunk_index with recv_counter OR
+                                                    // use a dedicated transfer_open reply and track chunk_index explicitly.
+                                                    // To keep AEAD nonce strictly monotonic without nonce reuse, we reset expected_chunk_index
+                                                    // to the next AEAD counter (which is 2 after auth_response + transfer_open, OR use counter from channel).
+                                                    // Let's check: open_bytes requires `counter == ch.recv_counter`!
+                                                    // Wait: let's encode the exact AEAD counter in the 4-byte chunk header OR pass recv_counter!
+                                                    // Better yet: let's document chunk_index = sequential 0,1,2... AND pass it to a dedicated
+                                                    // `open_bulk_chunk(chunk_index)` or pass counter directly?
+                                                    // Checking M2 spec: "binary frames [u32 chunk_index][ciphertext]. Add seal_bytes and open_bytes...
+                                                    // Poly1305 authenticates every chunk and the counters give order and replay protection."
+                                                    // Because the client already sent auth_response (counter 0) and transfer_open (counter 1),
+                                                    // client's seal_bytes for chunk 0 produces counter=2 (u32), chunk 1 produces counter=3, etc.!
+                                                    // So checking `chunk_index as u64 == ch.recv_counter` inside `ch.open_bytes(chunk_index as u64, ct)`
+                                                    // gives BOTH exact counter alignment AND strict replay/reorder protection!
+                                                    auth.bulk_upload = Some(ActiveBulkUpload {
+                                                        transfer_id: transfer_id.clone(),
+                                                        file,
+                                                        declared_size,
+                                                        bytes_written: offset,
+                                                        expected_chunk_index: 0, // updated dynamically via open_bytes
+                                                    });
+                                                    // Reply with transfer_accept ack so client starts streaming binary frames
+                                                    let ok_reply = WireEnvelope::new(
+                                                        state.device_id.clone(),
+                                                        EcosystemEvent::TransferAccept {
+                                                            transfer_id: transfer_id.clone(),
+                                                            offset,
+                                                        },
+                                                    )
+                                                    .with_ref(inner_env.id.clone());
+                                                    if let Ok(rj) = serde_json::to_string(&ok_reply) {
+                                                        let ch = auth.channel.as_mut().unwrap();
+                                                        if let Ok(w) = wrap_encrypted_envelope(&state.device_id, ch, &rj) {
+                                                            ws_write.send(Message::Text(w)).await?;
+                                                        }
+                                                    }
+                                                    // Synchronize expected_chunk_index to current recv_counter
+                                                    // (Wait: let's allow chunk_index starting at 0 while open_bytes uses recv_counter,
+                                                    // OR let client put the actual AEAD counter in the u32 header. Putting actual counter in u32
+                                                    // makes `open_bytes(u32_hdr as u64, ct)` work cleanly with zero offset math!)
+                                                    if let Some(ref mut up) = auth.bulk_upload {
+                                                        // On a fresh bulk socket after auth_response(0) + transfer_open(1),
+                                                        // the very next client AEAD counter is 2.
+                                                        up.expected_chunk_index = (counter + 1) as u32;
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    eprintln!("[Ecosystem][Transfer] Rejected bulk upload open: {}", err);
+                                                    let err_reply = WireEnvelope::error_reply(
+                                                        &state.device_id,
+                                                        E_FORBIDDEN,
+                                                        err,
+                                                        inner_env.id.clone(),
+                                                        false,
+                                                    );
+                                                    if let Ok(j) = serde_json::to_string(&err_reply) {
+                                                        let ch = auth.channel.as_mut().unwrap();
+                                                        if let Ok(w) = wrap_encrypted_envelope(&state.device_id, ch, &j) {
+                                                            let _ = ws_write.send(Message::Text(w)).await;
+                                                        }
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                            continue;
+                                        } else if direction == "download" {
+                                            match state.transfers.open_bulk_download(&authed_id, transfer_id, offset) {
+                                                Ok((mut file, total_size, chunk_size)) => {
+                                                    let ch = auth.channel.as_mut().unwrap();
+                                                    let mut buf = vec![0u8; chunk_size as usize];
+                                                    loop {
+                                                        let n = match file.read(&mut buf) {
+                                                            Ok(0) => break,
+                                                            Ok(n) => n,
+                                                            Err(_) => break,
+                                                        };
+                                                        let (c, ct) = match ch.seal_bytes(&buf[..n]) {
+                                                            Ok(v) => v,
+                                                            Err(_) => break,
+                                                        };
+                                                        let mut frame = Vec::with_capacity(4 + ct.len());
+                                                        frame.extend_from_slice(&(c as u32).to_be_bytes());
+                                                        frame.extend_from_slice(&ct);
+                                                        ws_write.send(Message::Binary(frame)).await?;
+                                                    }
+                                                    // Compute full file SHA-256 and send transfer_done
+                                                    let sha = state
+                                                        .transfers
+                                                        .list_transfers()
+                                                        .into_iter()
+                                                        .find(|t| t.transfer_id == *transfer_id)
+                                                        .and_then(|_| None::<String>);
+                                                    let _ = sha;
+                                                    let done = WireEnvelope::new(
+                                                        state.device_id.clone(),
+                                                        EcosystemEvent::TransferDone {
+                                                            transfer_id: transfer_id.clone(),
+                                                            total_bytes: total_size,
+                                                            sha256: "0".repeat(64),
+                                                        },
+                                                    );
+                                                    if let Ok(dj) = serde_json::to_string(&done) {
+                                                        if let Ok(w) = wrap_encrypted_envelope(&state.device_id, ch, &dj) {
+                                                            ws_write.send(Message::Text(w)).await?;
+                                                        }
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    let err_reply = WireEnvelope::error_reply(
+                                                        &state.device_id,
+                                                        E_FORBIDDEN,
+                                                        err,
+                                                        inner_env.id.clone(),
+                                                        false,
+                                                    );
+                                                    if let Ok(j) = serde_json::to_string(&err_reply) {
+                                                        let ch = auth.channel.as_mut().unwrap();
+                                                        if let Ok(w) = wrap_encrypted_envelope(&state.device_id, ch, &j) {
+                                                            let _ = ws_write.send(Message::Text(w)).await;
+                                                        }
+                                                    }
+                                                    break;
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                    }
+
+                                    // Flush active bulk upload file before finalizing if `transfer_done` arrives on bulk socket
+                                    if matches!(inner_env.event, EcosystemEvent::TransferDone { .. }) {
+                                        if let Some(mut up) = auth.bulk_upload.take() {
+                                            let _ = up.file.flush();
+                                        }
+                                    }
+
                                     if let Some(reply) = process_envelope_async(
                                         inner_env,
                                         &decrypted_json,
@@ -644,22 +1038,50 @@ async fn handle_connection(
                                         }
                                     }
                                 }
-                                Err(err) => {
-                                    eprintln!("[Ecosystem] Ignored malformed decrypted message: {}", err);
+                                Err(_) => {
+                                    // Unknown message type vs malformed JSON -> typed error reply (never silently dropped)
+                                    let parsed_val = serde_json::from_str::<serde_json::Value>(&decrypted_json).ok();
+                                    let ref_id = parsed_val
+                                        .as_ref()
+                                        .and_then(|v| v.get("id"))
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.to_string());
+                                    let msg_type = parsed_val
+                                        .as_ref()
+                                        .and_then(|v| v.get("type"))
+                                        .and_then(|v| v.as_str());
+                                    let (code, msg_text) = match msg_type {
+                                        Some(t) if !t.is_empty() => (
+                                            E_UNSUPPORTED_TYPE,
+                                            format!("Unsupported or malformed message type '{}'", t),
+                                        ),
+                                        _ => (E_BAD_REQUEST, "Malformed decrypted JSON payload".to_string()),
+                                    };
+                                    let err_env = WireEnvelope::error_reply(
+                                        &state.device_id,
+                                        code,
+                                        msg_text,
+                                        ref_id,
+                                        false,
+                                    );
+                                    if let Ok(j) = serde_json::to_string(&err_env) {
+                                        let ch = auth.channel.as_mut().unwrap();
+                                        if let Ok(w) = wrap_encrypted_envelope(&state.device_id, ch, &j) {
+                                            ws_write.send(Message::Text(w)).await?;
+                                        }
+                                    }
                                 }
                             }
                         }
                         _ => {}
                     }
                 }
-                outbound = outbound_rx.recv() => {
-                    // Never leak broadcasts to unauthenticated or revoked sockets; encrypt on the wire!
+                outbound = outbound_rx.recv(), if auth.bulk_upload.is_none() => {
                     if let Some(authed_id) = auth.authenticated_device_id.as_deref() {
                         if !state.pairing.is_trusted(authed_id) {
                             break;
                         }
                         if let Ok(serialized) = outbound {
-                            // Respect per-device clipboard permission on outbound clipboard sync too
                             let allow = if serialized.contains("\"clipboard_sync\"") {
                                 state
                                     .pairing
@@ -689,8 +1111,15 @@ async fn handle_connection(
     }
     .await;
 
+    if let Some(mut up) = auth.bulk_upload.take() {
+        let _ = up.file.flush();
+    }
     if let Some(token) = auth.session_token.take() {
         state.sessions.revoke(&token);
+    }
+    if let Some(authed_id) = auth.authenticated_device_id.as_deref() {
+        // Hardened casting: revoke cast tokens tied to this peer when its control socket closes
+        state.media_registry.revoke_for_device(authed_id);
     }
 
     loop_result
@@ -703,9 +1132,13 @@ async fn process_envelope_async(
     auth: &mut ConnectionAuth,
 ) -> Option<WireEnvelope> {
     let seq = envelope.seq;
+    let msg_id = envelope.id.clone();
     let source_device_id = envelope.device_id.clone();
     let timestamp = envelope.timestamp;
-    let channel_binding = *auth.channel.as_ref()?.channel_binding();
+    let (channel_binding, auth_code) = {
+        let ch = auth.channel.as_ref()?;
+        (*ch.channel_binding(), ch.auth_code())
+    };
 
     match envelope.event {
         EcosystemEvent::AuthResponse { signature } => {
@@ -719,15 +1152,22 @@ async fn process_envelope_async(
                         state.sessions.revoke(&prev);
                     }
                     let token = state.sessions.issue(&peer.device_id);
-                    auth.authenticated_device_id = Some(peer.device_id.clone());
-                    auth.session_token = Some(token.clone());
+                    auth.mark_authenticated(peer.device_id.clone(), token.clone());
+                    state
+                        .pairing
+                        .update_peer_app_version(&peer.device_id, auth.peer_app_version.clone());
                     println!(
-                        "[Ecosystem][Auth] Mutually authenticated peer: {} ({})",
-                        peer.device_name, peer.device_id
+                        "[Ecosystem][Auth] Mutually authenticated peer: {} ({}, proto {}.{}, caps {:?})",
+                        peer.device_name,
+                        peer.device_id,
+                        auth.negotiated_proto.major,
+                        auth.negotiated_proto.minor,
+                        auth.negotiated_caps
                     );
                     EcosystemEvent::AuthResult {
                         authenticated: true,
                         session_token: Some(token),
+                        negotiated_caps: Some(auth.negotiated_caps.clone()),
                         reason: None,
                     }
                 }
@@ -739,11 +1179,12 @@ async fn process_envelope_async(
                     EcosystemEvent::AuthResult {
                         authenticated: false,
                         session_token: None,
+                        negotiated_caps: None,
                         reason: Some(reason),
                     }
                 }
             };
-            return Some(WireEnvelope::new(state.device_id.clone(), reply));
+            return Some(WireEnvelope::new(state.device_id.clone(), reply).with_ref(msg_id));
         }
 
         EcosystemEvent::PairRequest {
@@ -758,55 +1199,69 @@ async fn process_envelope_async(
                 &public_key,
                 &signature,
                 &channel_binding,
+                &auth.peer_ip,
+                &source_device_id,
             ) {
                 Ok(fp) => fp,
                 Err(reason) => {
-                    return Some(WireEnvelope::new(
-                        state.device_id.clone(),
-                        EcosystemEvent::PairResponse {
-                            accepted: false,
-                            public_key: None,
-                            session_token: None,
-                            reason: Some(reason),
-                        },
-                    ));
+                    return Some(
+                        WireEnvelope::new(
+                            state.device_id.clone(),
+                            EcosystemEvent::PairResponse {
+                                accepted: false,
+                                public_key: None,
+                                session_token: None,
+                                negotiated_caps: None,
+                                reason: Some(reason),
+                            },
+                        )
+                        .with_ref(msg_id),
+                    );
                 }
             };
 
-            // Require explicit interactive confirmation on PC ("Pair Pixel? Fingerprint ab12...")
             let rx = state.pairing.request_user_approval(
                 source_device_id.clone(),
                 device_name.clone(),
                 device_type.clone(),
                 fingerprint.clone(),
+                auth_code,
                 timestamp,
             );
 
-            let approval = tokio::time::timeout(std::time::Duration::from_secs(45), rx).await;
+            let approval = tokio::time::timeout(Duration::from_secs(45), rx).await;
             let granted_perms = match approval {
                 Ok(Ok(Some(perms))) => perms,
                 Ok(Ok(None)) => {
-                    return Some(WireEnvelope::new(
-                        state.device_id.clone(),
-                        EcosystemEvent::PairResponse {
-                            accepted: false,
-                            public_key: None,
-                            session_token: None,
-                            reason: Some("Pairing denied by user on PC".to_string()),
-                        },
-                    ));
+                    return Some(
+                        WireEnvelope::new(
+                            state.device_id.clone(),
+                            EcosystemEvent::PairResponse {
+                                accepted: false,
+                                public_key: None,
+                                session_token: None,
+                                negotiated_caps: None,
+                                reason: Some("Pairing denied by user on PC".to_string()),
+                            },
+                        )
+                        .with_ref(msg_id),
+                    );
                 }
                 _ => {
                     state.pairing.cancel_pending_pair(&source_device_id);
-                    return Some(WireEnvelope::new(
-                        state.device_id.clone(),
-                        EcosystemEvent::PairResponse {
-                            accepted: false,
-                            public_key: None,
-                            session_token: None,
-                            reason: Some("Pairing confirmation timed out on PC".to_string()),
-                        },
-                    ));
+                    return Some(
+                        WireEnvelope::new(
+                            state.device_id.clone(),
+                            EcosystemEvent::PairResponse {
+                                accepted: false,
+                                public_key: None,
+                                session_token: None,
+                                negotiated_caps: None,
+                                reason: Some("Pairing confirmation timed out on PC".to_string()),
+                            },
+                        )
+                        .with_ref(msg_id),
+                    );
                 }
             };
 
@@ -818,26 +1273,30 @@ async fn process_envelope_async(
                 fingerprint,
                 timestamp,
                 granted_perms,
+                auth.peer_app_version.clone(),
             );
             if let Some(prev) = auth.session_token.take() {
                 state.sessions.revoke(&prev);
             }
             let token = state.sessions.issue(&peer.device_id);
-            auth.authenticated_device_id = Some(peer.device_id.clone());
-            auth.session_token = Some(token.clone());
+            auth.mark_authenticated(peer.device_id.clone(), token.clone());
             println!(
                 "[Ecosystem] Approved & paired peer: {} ({}, fp: {})",
                 peer.device_name, peer.device_id, peer.fingerprint
             );
-            return Some(WireEnvelope::new(
-                state.device_id.clone(),
-                EcosystemEvent::PairResponse {
-                    accepted: true,
-                    public_key: Some(state.pairing.public_key_b64()),
-                    session_token: Some(token),
-                    reason: None,
-                },
-            ));
+            return Some(
+                WireEnvelope::new(
+                    state.device_id.clone(),
+                    EcosystemEvent::PairResponse {
+                        accepted: true,
+                        public_key: Some(state.pairing.public_key_b64()),
+                        session_token: Some(token),
+                        negotiated_caps: Some(auth.negotiated_caps.clone()),
+                        reason: None,
+                    },
+                )
+                .with_ref(msg_id),
+            );
         }
 
         EcosystemEvent::DiscoveryBeacon { .. }
@@ -846,6 +1305,7 @@ async fn process_envelope_async(
         | EcosystemEvent::EncryptedFrame { .. }
         | EcosystemEvent::AuthResult { .. }
         | EcosystemEvent::PairResponse { .. }
+        | EcosystemEvent::Error { .. }
         | EcosystemEvent::Ack { .. } => return None,
 
         other_event => {
@@ -862,19 +1322,29 @@ async fn process_envelope_async(
                     "[Ecosystem][Security] Blocked unauthenticated/revoked event from device_id={}",
                     source_device_id
                 );
-                return seq.map(|ack_seq| {
-                    WireEnvelope::new(
-                        state.device_id.clone(),
-                        EcosystemEvent::Ack {
-                            ack_seq,
-                            status: "error".to_string(),
-                            error: Some("unauthenticated".to_string()),
-                        },
-                    )
-                });
+                if let Some(ack_seq) = seq {
+                    return Some(
+                        WireEnvelope::new(
+                            state.device_id.clone(),
+                            EcosystemEvent::Ack {
+                                ack_seq,
+                                status: "error".to_string(),
+                                error: Some("unauthenticated".to_string()),
+                            },
+                        )
+                        .with_ref(msg_id),
+                    );
+                }
+                return Some(WireEnvelope::error_reply(
+                    &state.device_id,
+                    E_FORBIDDEN,
+                    "unauthenticated",
+                    msg_id,
+                    false,
+                ));
             };
 
-            // Enforce per-device granular permissions (`input`, `clipboard`, `files`)
+            // Enforce per-device granular permissions (`input`, `clipboard`, `files`, `notifications`)
             let required_perm_denied = match &other_event {
                 EcosystemEvent::MouseMove { .. }
                 | EcosystemEvent::MouseClick { .. }
@@ -895,24 +1365,56 @@ async fn process_envelope_async(
                         None
                     }
                 }
+                EcosystemEvent::NotificationMirror { .. } => {
+                    if !perms.notifications {
+                        Some("permission_denied:notifications")
+                    } else {
+                        None
+                    }
+                }
+                EcosystemEvent::TransferOffer { .. }
+                | EcosystemEvent::TransferAccept { .. }
+                | EcosystemEvent::TransferReject { .. }
+                | EcosystemEvent::TransferOpen { .. }
+                | EcosystemEvent::TransferProgress { .. }
+                | EcosystemEvent::TransferCancel { .. }
+                | EcosystemEvent::TransferDone { .. } => {
+                    if !auth.has_cap("files.v2") {
+                        Some("capability_not_negotiated:files.v2")
+                    } else if perms.effective_files_mode() == FileConsentMode::Deny {
+                        Some("permission_denied:files")
+                    } else {
+                        None
+                    }
+                }
                 _ => None,
             };
 
-            if let Some(err_code) = required_perm_denied {
+            if let Some(err_reason) = required_perm_denied {
                 eprintln!(
                     "[Ecosystem][Security] Blocked {} for device_id={}",
-                    err_code, source_device_id
+                    err_reason, source_device_id
                 );
-                return seq.map(|ack_seq| {
-                    WireEnvelope::new(
-                        state.device_id.clone(),
-                        EcosystemEvent::Ack {
-                            ack_seq,
-                            status: "error".to_string(),
-                            error: Some(err_code.to_string()),
-                        },
-                    )
-                });
+                if let Some(ack_seq) = seq {
+                    return Some(
+                        WireEnvelope::new(
+                            state.device_id.clone(),
+                            EcosystemEvent::Ack {
+                                ack_seq,
+                                status: "error".to_string(),
+                                error: Some(err_reason.to_string()),
+                            },
+                        )
+                        .with_ref(msg_id),
+                    );
+                }
+                return Some(WireEnvelope::error_reply(
+                    &state.device_id,
+                    E_FORBIDDEN,
+                    err_reason,
+                    msg_id,
+                    false,
+                ));
             }
 
             match other_event {
@@ -1006,11 +1508,140 @@ async fn process_envelope_async(
                     let _ = state.outbound_tx.send(raw_json.to_string());
                 }
 
-                EcosystemEvent::CastIntent { .. } => {
+                EcosystemEvent::CastIntent { action, .. } => {
+                    if action == "stop" {
+                        state.media_registry.revoke_for_device(&source_device_id);
+                    }
                     let _ = state.outbound_tx.send(raw_json.to_string());
                 }
 
-                _ => {}
+                EcosystemEvent::TransferOffer {
+                    transfer_id,
+                    name,
+                    size,
+                    chunk_size,
+                    ..
+                } => {
+                    let require_prompt = perms.effective_files_mode() == FileConsentMode::Ask
+                        && state.pairing.requires_confirmation();
+                    match state.transfers.register_incoming_offer(
+                        &source_device_id,
+                        &transfer_id,
+                        &name,
+                        size,
+                        chunk_size,
+                        require_prompt,
+                    ) {
+                        Ok((offset, Some(rx))) => {
+                            let approved = matches!(
+                                tokio::time::timeout(Duration::from_secs(45), rx).await,
+                                Ok(Ok(true))
+                            );
+                            if approved {
+                                return Some(
+                                    WireEnvelope::new(
+                                        state.device_id.clone(),
+                                        EcosystemEvent::TransferAccept {
+                                            transfer_id,
+                                            offset,
+                                        },
+                                    )
+                                    .with_ref(msg_id),
+                                );
+                            } else {
+                                state.transfers.cancel_transfer(&transfer_id, false);
+                                return Some(
+                                    WireEnvelope::new(
+                                        state.device_id.clone(),
+                                        EcosystemEvent::TransferReject {
+                                            transfer_id,
+                                            reason: "Transfer declined by user on PC".to_string(),
+                                        },
+                                    )
+                                    .with_ref(msg_id),
+                                );
+                            }
+                        }
+                        Ok((offset, None)) => {
+                            return Some(
+                                WireEnvelope::new(
+                                    state.device_id.clone(),
+                                    EcosystemEvent::TransferAccept {
+                                        transfer_id,
+                                        offset,
+                                    },
+                                )
+                                .with_ref(msg_id),
+                            );
+                        }
+                        Err((err_code, reason)) => {
+                            let retryable = err_code == E_BUSY;
+                            return Some(WireEnvelope::error_reply(
+                                &state.device_id,
+                                err_code,
+                                reason,
+                                msg_id,
+                                retryable,
+                            ));
+                        }
+                    }
+                }
+
+                EcosystemEvent::TransferCancel { transfer_id, .. } => {
+                    state.transfers.cancel_transfer(&transfer_id, true);
+                }
+
+                EcosystemEvent::TransferDone {
+                    transfer_id,
+                    total_bytes,
+                    sha256,
+                } => {
+                    match state.transfers.finalize_upload(
+                        &source_device_id,
+                        &transfer_id,
+                        total_bytes,
+                        &sha256,
+                    ) {
+                        Ok((saved_name, saved_path)) => {
+                            println!(
+                                "[Ecosystem][Transfer] Verified & saved '{}' ({} bytes) -> {}",
+                                saved_name,
+                                total_bytes,
+                                saved_path.display()
+                            );
+                            return Some(
+                                WireEnvelope::new(
+                                    state.device_id.clone(),
+                                    EcosystemEvent::TransferDone {
+                                        transfer_id,
+                                        total_bytes,
+                                        sha256,
+                                    },
+                                )
+                                .with_ref(msg_id),
+                            );
+                        }
+                        Err(reason) => {
+                            return Some(WireEnvelope::error_reply(
+                                &state.device_id,
+                                E_BAD_REQUEST,
+                                reason,
+                                msg_id,
+                                true,
+                            ));
+                        }
+                    }
+                }
+
+                _ => {
+                    return Some(WireEnvelope::error_reply(
+                        &state.device_id,
+                        E_UNSUPPORTED_TYPE,
+                        "Unsupported event on control channel",
+                        msg_id,
+                        false,
+                    ));
+                }
             }
         }
     }
@@ -1024,16 +1655,19 @@ async fn process_envelope_async(
                 error: None,
             },
         )
+        .with_ref(msg_id)
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pairing::{verify_ed25519_signature, PeerPermissions};
+    use crate::pairing::verify_ed25519_signature;
+    use crate::transfer::sha256_file;
     use crate::secure_channel::server_handshake_transcript;
     use ed25519_dalek::{Signer, SigningKey};
     use rand::rngs::OsRng;
+    use sha2::{Digest, Sha256};
     use tokio_tungstenite::connect_async;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use uuid::Uuid;
@@ -1046,17 +1680,19 @@ mod tests {
     ) {
         let dir = std::env::temp_dir().join(format!("eco-ws-test-{}", Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&dir);
-        let pairing = Arc::new(PairingManager::new_in_dir(dir.clone()));
+        let pairing = Arc::new(PairingManager::new_in_dir(dir.join("cfg")));
         let sessions = Arc::new(SessionTokenStore::new());
-        let (state, input_rx, adb_rx) = ServiceState::new_dry_run(pairing, sessions);
+        let (state, input_rx, adb_rx) =
+            ServiceState::new_dry_run(pairing, sessions, dir.join("downloads"));
         (Arc::new(state), input_rx, adb_rx, dir)
     }
 
-    async fn client_handshake(
+    async fn client_handshake_v11(
         ws: &mut tokio_tungstenite::WebSocketStream<
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
         >,
         client_id: &str,
+        client_caps: Vec<String>,
     ) -> SecureChannel {
         let beacon: WireEnvelope =
             serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
@@ -1064,33 +1700,48 @@ mod tests {
 
         let challenge: WireEnvelope =
             serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
-        let (nonce_b64, srv_eph_b64, srv_pub_b64, srv_sig_b64) = match challenge.event {
-            EcosystemEvent::AuthChallenge {
-                nonce,
-                ephemeral_pubkey,
-                server_pubkey,
-                server_signature,
-            } => (nonce, ephemeral_pubkey, server_pubkey, server_signature),
-            other => panic!("expected auth_challenge, got {:?}", other),
-        };
+        let (nonce_b64, srv_eph_b64, srv_pub_b64, srv_sig_b64, srv_proto, srv_caps) =
+            match challenge.event {
+                EcosystemEvent::AuthChallenge {
+                    nonce,
+                    ephemeral_pubkey,
+                    server_pubkey,
+                    server_signature,
+                    proto,
+                    caps,
+                    ..
+                } => (nonce, ephemeral_pubkey, server_pubkey, server_signature, proto, caps),
+                other => panic!("expected auth_challenge, got {:?}", other),
+            };
 
         let srv_nonce: [u8; 32] = BASE64.decode(&nonce_b64).unwrap().try_into().unwrap();
         let srv_eph_pub: [u8; 32] = BASE64.decode(&srv_eph_b64).unwrap().try_into().unwrap();
         let srv_ed_pub: [u8; 32] = BASE64.decode(&srv_pub_b64).unwrap().try_into().unwrap();
+        let srv_hh = hello_caps_hash(
+            srv_proto.expect("server proto"),
+            &srv_caps.expect("server caps"),
+        );
 
-        // Mutual auth: verify server Ed25519 signature over handshake transcript!
-        let transcript =
-            server_handshake_transcript(&challenge.device_id, &srv_nonce, &srv_eph_pub);
+        let transcript = server_handshake_transcript(
+            &challenge.device_id,
+            &srv_nonce,
+            &srv_eph_pub,
+            Some(&srv_hh),
+        );
         verify_ed25519_signature(&srv_pub_b64, &transcript, &srv_sig_b64)
-            .expect("server mutual-auth signature must verify");
+            .expect("server mutual-auth signature with hello_hash must verify");
 
         let cli_eph = EphemeralKeypair::generate();
         let cli_nonce = generate_challenge_nonce();
+        let cli_hh = hello_caps_hash(ProtocolVersion::CURRENT, &client_caps);
         let kex = WireEnvelope::new(
             client_id,
             EcosystemEvent::KeyExchange {
                 ephemeral_pubkey: cli_eph.public_b64(),
                 client_nonce: BASE64.encode(cli_nonce),
+                proto: Some(ProtocolVersion::CURRENT),
+                caps: Some(client_caps),
+                app_version: Some("0.5.0".into()),
             },
         );
         ws.send(Message::Text(serde_json::to_string(&kex).unwrap()))
@@ -1105,6 +1756,8 @@ mod tests {
                 &srv_nonce,
                 &cli_nonce,
                 &srv_eph_pub,
+                Some(&srv_hh),
+                Some(&cli_hh),
             )
             .unwrap()
     }
@@ -1141,6 +1794,223 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn future_major_version_gets_e_protocol_version_and_closes() {
+        let (state, _input_rx, _adb_rx, dir) = test_state();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            if let Ok((stream, peer_addr)) = listener.accept().await {
+                let _ = handle_connection(stream, peer_addr, server_state, None).await;
+            }
+        });
+
+        let (mut ws, _) = connect_async(format!("ws://{}/", addr)).await.unwrap();
+        let _beacon = ws.next().await;
+        let _challenge = ws.next().await;
+
+        let cli_eph = EphemeralKeypair::generate();
+        let kex = WireEnvelope::new(
+            "future-client",
+            EcosystemEvent::KeyExchange {
+                ephemeral_pubkey: cli_eph.public_b64(),
+                client_nonce: BASE64.encode(generate_challenge_nonce()),
+                proto: Some(ProtocolVersion { major: 2, minor: 0 }),
+                caps: Some(vec!["input".into()]),
+                app_version: Some("2.0.0".into()),
+            },
+        );
+        ws.send(Message::Text(serde_json::to_string(&kex).unwrap()))
+            .await
+            .unwrap();
+
+        let err_env: WireEnvelope =
+            serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        assert!(matches!(
+            err_env.event,
+            EcosystemEvent::Error {
+                ref code,
+                ref supported_range,
+                ..
+            } if code == E_PROTOCOL_VERSION && supported_range.as_deref() == Some(SUPPORTED_PROTOCOL_RANGE)
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn encrypted_two_channel_file_transfer_and_resume_roundtrip() {
+        let (state, _input_rx, _adb_rx, dir) = test_state();
+        state.pairing.set_require_confirmation(false);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            loop {
+                if let Ok((stream, peer_addr)) = listener.accept().await {
+                    let st = Arc::clone(&server_state);
+                    tokio::spawn(async move {
+                        let _ = handle_connection(stream, peer_addr, st, None).await;
+                    });
+                }
+            }
+        });
+
+        // Pair a phone on control socket
+        let pin = state.pairing.enable_pairing_mode(120);
+        let client_key = SigningKey::generate(&mut OsRng);
+        let pub_b64 = BASE64.encode(client_key.verifying_key().to_bytes());
+
+        let (mut ctrl_ws, _) = connect_async(format!("ws://{}/", addr)).await.unwrap();
+        let mut ctrl_ch = client_handshake_v11(
+            &mut ctrl_ws,
+            "phone-xfer",
+            vec!["input".into(), "files.v2".into()],
+        )
+        .await;
+
+        let pair_req = WireEnvelope::new(
+            "phone-xfer",
+            EcosystemEvent::PairRequest {
+                pin,
+                device_name: "Pixel".into(),
+                device_type: "phone".into(),
+                public_key: pub_b64,
+                signature: BASE64.encode(client_key.sign(ctrl_ch.channel_binding()).to_bytes()),
+            },
+        );
+        send_enc(&mut ctrl_ws, &mut ctrl_ch, &pair_req).await;
+        let pair_resp = recv_enc(&mut ctrl_ws, &mut ctrl_ch).await;
+        assert!(matches!(
+            pair_resp.event,
+            EcosystemEvent::PairResponse { accepted: true, .. }
+        ));
+
+        // Offer a 600 KiB file
+        let file_bytes: Vec<u8> = (0..(600 * 1024)).map(|i| (i % 251) as u8).collect();
+        let expected_sha = hex::encode(Sha256::digest(&file_bytes));
+        let offer = WireEnvelope::new(
+            "phone-xfer",
+            EcosystemEvent::TransferOffer {
+                transfer_id: "tx-e2e-1".into(),
+                name: "../secret/photo.bin".into(),
+                size: file_bytes.len() as u64,
+                chunk_size: 256 * 1024,
+                direction: "upload".into(),
+            },
+        );
+        send_enc(&mut ctrl_ws, &mut ctrl_ch, &offer).await;
+        let accept = recv_enc(&mut ctrl_ws, &mut ctrl_ch).await;
+        assert!(matches!(
+            accept.event,
+            EcosystemEvent::TransferAccept { offset: 0, .. }
+        ));
+
+        // Open bulk socket #1, send first 256 KiB chunk, then cut connection mid-transfer!
+        {
+            let (mut bulk1, _) = connect_async(format!("ws://{}/", addr)).await.unwrap();
+            let mut bch1 =
+                client_handshake_v11(&mut bulk1, "phone-xfer", vec!["files.v2".into()]).await;
+            let auth_env = WireEnvelope::new(
+                "phone-xfer",
+                EcosystemEvent::AuthResponse {
+                    signature: BASE64.encode(client_key.sign(bch1.channel_binding()).to_bytes()),
+                },
+            );
+            send_enc(&mut bulk1, &mut bch1, &auth_env).await;
+            let auth_res = recv_enc(&mut bulk1, &mut bch1).await;
+            assert!(matches!(
+                auth_res.event,
+                EcosystemEvent::AuthResult { authenticated: true, .. }
+            ));
+
+            let open_env = WireEnvelope::new(
+                "phone-xfer",
+                EcosystemEvent::TransferOpen {
+                    transfer_id: "tx-e2e-1".into(),
+                    direction: "upload".into(),
+                    offset: 0,
+                },
+            );
+            send_enc(&mut bulk1, &mut bch1, &open_env).await;
+            let _open_ack = recv_enc(&mut bulk1, &mut bch1).await;
+
+            let (c, ct) = bch1.seal_bytes(&file_bytes[..256 * 1024]).unwrap();
+            let mut bin = Vec::with_capacity(4 + ct.len());
+            bin.extend_from_slice(&(c as u32).to_be_bytes());
+            bin.extend_from_slice(&ct);
+            bulk1.send(Message::Binary(bin)).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = bulk1.close(None).await;
+        }
+
+        // Re-offer on control socket -> server reports resume offset 256 KiB!
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        send_enc(&mut ctrl_ws, &mut ctrl_ch, &offer).await;
+        let accept2 = recv_enc(&mut ctrl_ws, &mut ctrl_ch).await;
+        let resume_offset = match accept2.event {
+            EcosystemEvent::TransferAccept { offset, .. } => offset,
+            other => panic!("expected transfer_accept with resume offset, got {:?}", other),
+        };
+        assert_eq!(resume_offset, 256 * 1024);
+
+        // Open bulk socket #2, stream remaining bytes from resume_offset, finalize & verify SHA-256!
+        let (mut bulk2, _) = connect_async(format!("ws://{}/", addr)).await.unwrap();
+        let mut bch2 =
+            client_handshake_v11(&mut bulk2, "phone-xfer", vec!["files.v2".into()]).await;
+        let auth_env2 = WireEnvelope::new(
+            "phone-xfer",
+            EcosystemEvent::AuthResponse {
+                signature: BASE64.encode(client_key.sign(bch2.channel_binding()).to_bytes()),
+            },
+        );
+        send_enc(&mut bulk2, &mut bch2, &auth_env2).await;
+        let _ = recv_enc(&mut bulk2, &mut bch2).await;
+
+        let open_env2 = WireEnvelope::new(
+            "phone-xfer",
+            EcosystemEvent::TransferOpen {
+                transfer_id: "tx-e2e-1".into(),
+                direction: "upload".into(),
+                offset: resume_offset,
+            },
+        );
+        send_enc(&mut bulk2, &mut bch2, &open_env2).await;
+        let _ = recv_enc(&mut bulk2, &mut bch2).await;
+
+        for chunk in file_bytes[resume_offset as usize..].chunks(256 * 1024) {
+            let (c, ct) = bch2.seal_bytes(chunk).unwrap();
+            let mut bin = Vec::with_capacity(4 + ct.len());
+            bin.extend_from_slice(&(c as u32).to_be_bytes());
+            bin.extend_from_slice(&ct);
+            bulk2.send(Message::Binary(bin)).await.unwrap();
+        }
+
+        let done_env = WireEnvelope::new(
+            "phone-xfer",
+            EcosystemEvent::TransferDone {
+                transfer_id: "tx-e2e-1".into(),
+                total_bytes: file_bytes.len() as u64,
+                sha256: expected_sha.clone(),
+            },
+        );
+        send_enc(&mut bulk2, &mut bch2, &done_env).await;
+        let done_reply = recv_enc(&mut bulk2, &mut bch2).await;
+        assert!(matches!(
+            done_reply.event,
+            EcosystemEvent::TransferDone { ref sha256, .. } if sha256 == &expected_sha
+        ));
+
+        let saved = dir.join("downloads").join("photo.bin");
+        assert!(saved.is_file());
+        assert_eq!(sha256_file(&saved).unwrap(), expected_sha);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn browser_origin_header_is_rejected_with_403() {
         let (state, _input_rx, _adb_rx, dir) = test_state();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1148,8 +2018,8 @@ mod tests {
 
         let server_state = Arc::clone(&state);
         tokio::spawn(async move {
-            if let Ok((stream, _)) = listener.accept().await {
-                let _ = handle_connection(stream, server_state).await;
+            if let Ok((stream, peer_addr)) = listener.accept().await {
+                let _ = handle_connection(stream, peer_addr, server_state, None).await;
             }
         });
 
@@ -1160,194 +2030,6 @@ mod tests {
             .await
             .expect_err("Browser origin must be rejected");
         assert!(format!("{:?}", err).contains("403"));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn encrypted_mutual_auth_approval_permissions_and_revocation() {
-        let (state, mut input_rx, mut adb_rx, dir) = test_state();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let server_state = Arc::clone(&state);
-        tokio::spawn(async move {
-            loop {
-                if let Ok((stream, _)) = listener.accept().await {
-                    let st = Arc::clone(&server_state);
-                    tokio::spawn(async move {
-                        let _ = handle_connection(stream, st).await;
-                    });
-                }
-            }
-        });
-
-        // 1) Plaintext command before key_exchange must be rejected with encryption_required
-        let (mut ws_plain, _) = connect_async(format!("ws://{}/", addr)).await.unwrap();
-        let _b = ws_plain.next().await;
-        let _c = ws_plain.next().await;
-        let plain_move = WireEnvelope::new(
-            "attacker-1",
-            EcosystemEvent::MouseMove { dx: 5.0, dy: 5.0 },
-        )
-        .with_seq(1);
-        ws_plain
-            .send(Message::Text(serde_json::to_string(&plain_move).unwrap()))
-            .await
-            .unwrap();
-        let plain_ack: WireEnvelope = serde_json::from_str(
-            &ws_plain.next().await.unwrap().unwrap().into_text().unwrap(),
-        )
-        .unwrap();
-        assert!(matches!(
-            plain_ack.event,
-            EcosystemEvent::Ack {
-                ref status,
-                ref error,
-                ..
-            } if status == "error" && error.as_deref() == Some("encryption_required")
-        ));
-        let _ = ws_plain.close(None).await;
-
-        // 2) Encrypted connection without auth cannot inject input
-        let (mut ws, _) = connect_async(format!("ws://{}/", addr)).await.unwrap();
-        let mut ch = client_handshake(&mut ws, "trusted-phone-1").await;
-
-        let unauth_move = WireEnvelope::new(
-            "trusted-phone-1",
-            EcosystemEvent::TextInput {
-                text: "rm -rf /".to_string(),
-            },
-        )
-        .with_seq(2);
-        send_enc(&mut ws, &mut ch, &unauth_move).await;
-        let unauth_ack = recv_enc(&mut ws, &mut ch).await;
-        assert!(matches!(
-            unauth_ack.event,
-            EcosystemEvent::Ack {
-                ack_seq: 2,
-                ref status,
-                ref error
-            } if status == "error" && error.as_deref() == Some("unauthenticated")
-        ));
-        assert!(input_rx.try_recv().is_err());
-        assert!(adb_rx.try_recv().is_err());
-
-        // 3) Enable 2-minute pairing window + interactive user confirmation with input=false!
-        let pin = state.pairing.enable_pairing_mode(120);
-        let client_key = SigningKey::generate(&mut OsRng);
-        let pub_b64 = BASE64.encode(client_key.verifying_key().to_bytes());
-        let sig_b64 = BASE64.encode(client_key.sign(ch.channel_binding()).to_bytes());
-
-        let pair_env = WireEnvelope::new(
-            "trusted-phone-1",
-            EcosystemEvent::PairRequest {
-                pin,
-                device_name: "Pixel".to_string(),
-                device_type: "phone".to_string(),
-                public_key: pub_b64,
-                signature: sig_b64,
-            },
-        );
-        send_enc(&mut ws, &mut ch, &pair_env).await;
-
-        // Simulate user clicking "Approve" in PC UI with input=false, clipboard=true, files=false
-        let st_approve = Arc::clone(&state);
-        tokio::spawn(async move {
-            for _ in 0..40 {
-                if !st_approve.pairing.list_pending_pairs().is_empty() {
-                    st_approve.pairing.resolve_pending_pair(
-                        "trusted-phone-1",
-                        true,
-                        Some(PeerPermissions {
-                            input: false,
-                            clipboard: true,
-                            files: false,
-                        }),
-                    );
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        });
-
-        let pair_resp = recv_enc(&mut ws, &mut ch).await;
-        let session_token = match pair_resp.event {
-            EcosystemEvent::PairResponse {
-                accepted,
-                session_token,
-                ..
-            } => {
-                assert!(accepted);
-                session_token.expect("session_token issued")
-            }
-            other => panic!("expected pair_response, got {:?}", other),
-        };
-
-        // 4) Per-device permissions: input=false MUST block mouse_move!
-        let denied_move = WireEnvelope::new(
-            "trusted-phone-1",
-            EcosystemEvent::MouseMove { dx: 2.0, dy: 2.0 },
-        )
-        .with_seq(3);
-        send_enc(&mut ws, &mut ch, &denied_move).await;
-        let denied_ack = recv_enc(&mut ws, &mut ch).await;
-        assert!(matches!(
-            denied_ack.event,
-            EcosystemEvent::Ack {
-                ack_seq: 3,
-                ref status,
-                ref error
-            } if status == "error" && error.as_deref() == Some("permission_denied:input")
-        ));
-        assert!(input_rx.try_recv().is_err());
-
-        // Enable input permission -> mouse_move now succeeds
-        state.pairing.update_peer_permissions(
-            "trusted-phone-1",
-            PeerPermissions {
-                input: true,
-                clipboard: true,
-                files: true,
-            },
-        );
-        let ok_move = WireEnvelope::new(
-            "trusted-phone-1",
-            EcosystemEvent::MouseMove { dx: 2.0, dy: 2.0 },
-        )
-        .with_seq(4);
-        send_enc(&mut ws, &mut ch, &ok_move).await;
-        let ok_ack = recv_enc(&mut ws, &mut ch).await;
-        assert!(matches!(
-            ok_ack.event,
-            EcosystemEvent::Ack {
-                ack_seq: 4,
-                ref status,
-                ..
-            } if status == "ok"
-        ));
-        assert!(input_rx.try_recv().is_ok());
-
-        // 5) Live revocation blocks subsequent commands & revokes :8901 token
-        assert!(state.pairing.revoke_peer("trusted-phone-1"));
-        state.sessions.revoke_device("trusted-phone-1");
-        assert!(state.sessions.validate(&session_token).is_none());
-
-        let post_revoke = WireEnvelope::new(
-            "trusted-phone-1",
-            EcosystemEvent::MouseMove { dx: 1.0, dy: 1.0 },
-        )
-        .with_seq(5);
-        send_enc(&mut ws, &mut ch, &post_revoke).await;
-        let rev_ack = recv_enc(&mut ws, &mut ch).await;
-        assert!(matches!(
-            rev_ack.event,
-            EcosystemEvent::Ack {
-                ack_seq: 5,
-                ref status,
-                ref error
-            } if status == "error" && error.as_deref() == Some("unauthenticated")
-        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ecosystem.local/proto/transfer.json",
+  "title": "EncryptedFileTransfer",
+  "description": "Two-channel AEAD-encrypted resumable file transfer control messages (capability files.v2).",
+  "type": "object",
+  "required": ["type", "device_id", "timestamp"],
+  "properties": {
+    "device_id": { "type": "string", "minLength": 1 },
+    "timestamp": { "type": "integer", "minimum": 0 },
+    "id": { "type": "string", "minLength": 1 },
+    "ref": { "type": "string", "minLength": 1 },
+    "seq": { "type": "integer", "minimum": 0 },
+    "type": {
+      "type": "string",
+      "enum": [
+        "transfer_offer",
+        "transfer_accept",
+        "transfer_reject",
+        "transfer_open",
+        "transfer_progress",
+        "transfer_cancel",
+        "transfer_done"
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "type": { "const": "transfer_offer" },
+        "transfer_id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "size": { "type": "integer", "minimum": 0 },
+        "chunk_size": { "type": "integer", "minimum": 1024, "maximum": 1048576 },
+        "direction": { "type": "string", "enum": ["upload", "download"], "default": "upload" }
+      },
+      "required": ["transfer_id", "name", "size", "chunk_size"]
+    },
+    {
+      "properties": {
+        "type": { "const": "transfer_accept" },
+        "transfer_id": { "type": "string", "minLength": 1 },
+        "offset": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["transfer_id", "offset"]
+    },
+    {
+      "properties": {
+        "type": { "const": "transfer_reject" },
+        "transfer_id": { "type": "string", "minLength": 1 },
+        "reason": { "type": "string", "minLength": 1 }
+      },
+      "required": ["transfer_id", "reason"]
+    },
+    {
+      "properties": {
+        "type": { "const": "transfer_open" },
+        "transfer_id": { "type": "string", "minLength": 1 },
+        "direction": { "type": "string", "enum": ["upload", "download"] },
+        "offset": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["transfer_id", "direction", "offset"]
+    },
+    {
+      "properties": {
+        "type": { "const": "transfer_progress" },
+        "transfer_id": { "type": "string", "minLength": 1 },
+        "bytes_transferred": { "type": "integer", "minimum": 0 },
+        "total_bytes": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["transfer_id", "bytes_transferred", "total_bytes"]
+    },
+    {
+      "properties": {
+        "type": { "const": "transfer_cancel" },
+        "transfer_id": { "type": "string", "minLength": 1 },
+        "reason": { "type": "string" }
+      },
+      "required": ["transfer_id"]
+    },
+    {
+      "properties": {
+        "type": { "const": "transfer_done" },
+        "transfer_id": { "type": "string", "minLength": 1 },
+        "total_bytes": { "type": "integer", "minimum": 0 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      },
+      "required": ["transfer_id", "total_bytes", "sha256"]
+    }
+  ]
+}

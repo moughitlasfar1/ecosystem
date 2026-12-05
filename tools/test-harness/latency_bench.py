@@ -13,7 +13,15 @@ import time
 
 from ed25519_pure import Ed25519Keypair
 from mock_server import MockEcosystemServer, now_ms
-from secure_channel_py import SecureChannelPy, verify_server_handshake, x25519_keygen
+from secure_channel_py import (
+    DEFAULT_CLIENT_CAPS,
+    PROTOCOL_MAJOR,
+    PROTOCOL_MINOR,
+    SecureChannelPy,
+    hello_caps_hash,
+    verify_server_handshake,
+    x25519_keygen,
+)
 from ws_proto import connect_ws, start_ws_server
 
 
@@ -32,13 +40,22 @@ async def run_benchmark(
     srv_eph = base64.b64decode(challenge["ephemeral_pubkey"])
     srv_pub_b64 = challenge["server_pubkey"]
     srv_pub = base64.b64decode(srv_pub_b64)
+    srv_proto = challenge.get("proto")
+    srv_caps = challenge.get("caps")
+    srv_hh = (
+        hello_caps_hash(srv_proto["major"], srv_proto["minor"], srv_caps)
+        if srv_proto and srv_caps is not None
+        else None
+    )
     if not verify_server_handshake(
-        challenge["device_id"], srv_pub_b64, srv_nonce, srv_eph, challenge["server_signature"]
+        challenge["device_id"], srv_pub_b64, srv_nonce, srv_eph, challenge["server_signature"], srv_hh
     ):
         raise RuntimeError("Server handshake verification failed")
 
     cli_priv, cli_pub = x25519_keygen()
     cli_nonce = os.urandom(32)
+    cli_caps = list(DEFAULT_CLIENT_CAPS)
+    cli_hh = hello_caps_hash(PROTOCOL_MAJOR, PROTOCOL_MINOR, cli_caps) if srv_hh else None
     await conn.send_text(
         json.dumps(
             {
@@ -47,6 +64,8 @@ async def run_benchmark(
                 "timestamp": now_ms(),
                 "ephemeral_pubkey": base64.b64encode(cli_pub).decode("ascii"),
                 "client_nonce": base64.b64encode(cli_nonce).decode("ascii"),
+                "proto": {"major": PROTOCOL_MAJOR, "minor": PROTOCOL_MINOR},
+                "caps": cli_caps,
             }
         )
     )
@@ -59,6 +78,8 @@ async def run_benchmark(
         server_ed25519_pub=srv_pub,
         server_nonce=srv_nonce,
         client_nonce=cli_nonce,
+        server_hello_hash=srv_hh,
+        client_hello_hash=cli_hh,
     )
 
     kp = Ed25519Keypair()

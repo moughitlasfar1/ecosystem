@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ecosystem.local/proto/events.json",
   "title": "EcosystemNetworkMessage",
-  "description": "Tagged-union wire protocol for discovery, pairing, remote input, clipboard sync, and LAN media casting across PC, Android Phone, and Android TV.",
+  "description": "Tagged-union wire protocol for discovery, version/capability-negotiated mutual auth, remote input, clipboard sync, encrypted file transfer (files.v2), typed errors, and LAN media casting.",
   "type": "object",
   "required": ["type", "device_id", "timestamp"],
   "properties": {
@@ -15,6 +15,16 @@
       "type": "integer",
       "minimum": 0,
       "description": "Unix epoch timestamp in milliseconds"
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Unique message UUID for correlating error and control replies"
+    },
+    "ref": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional reference to the originating message id"
     },
     "seq": {
       "type": "integer",
@@ -42,6 +52,14 @@
         "notification_mirror",
         "launch_app",
         "file_transfer",
+        "transfer_offer",
+        "transfer_accept",
+        "transfer_reject",
+        "transfer_open",
+        "transfer_progress",
+        "transfer_cancel",
+        "transfer_done",
+        "error",
         "ack"
       ]
     }
@@ -103,7 +121,8 @@
         "device_type": { "type": "string", "enum": ["pc", "phone", "tv"] },
         "ip": { "type": "string", "minLength": 1 },
         "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-        "fingerprint": { "type": "string", "minLength": 8 }
+        "fingerprint": { "type": "string", "minLength": 8 },
+        "app_version": { "type": "string" }
       },
       "required": ["device_name", "device_type", "ip", "port", "fingerprint"]
     },
@@ -113,7 +132,21 @@
         "nonce": { "type": "string", "minLength": 32, "description": "Base64-encoded 32-byte random per-connection server challenge nonce" },
         "ephemeral_pubkey": { "type": "string", "minLength": 32, "description": "Base64-encoded 32-byte server ephemeral X25519 public key" },
         "server_pubkey": { "type": "string", "minLength": 32, "description": "Base64-encoded 32-byte server long-term Ed25519 public key" },
-        "server_signature": { "type": "string", "minLength": 64, "description": "Base64-encoded Ed25519 signature over server handshake transcript" }
+        "server_signature": { "type": "string", "minLength": 64, "description": "Base64-encoded Ed25519 signature over server handshake transcript + canonical proto/caps SHA-256" },
+        "proto": {
+          "type": "object",
+          "required": ["major", "minor"],
+          "properties": {
+            "major": { "type": "integer", "minimum": 1 },
+            "minor": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        "caps": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "app_version": { "type": "string" }
       },
       "required": ["nonce", "ephemeral_pubkey", "server_pubkey", "server_signature"]
     },
@@ -121,7 +154,21 @@
       "properties": {
         "type": { "const": "key_exchange" },
         "ephemeral_pubkey": { "type": "string", "minLength": 32, "description": "Base64-encoded 32-byte client ephemeral X25519 public key" },
-        "client_nonce": { "type": "string", "minLength": 32, "description": "Base64-encoded 32-byte client random nonce" }
+        "client_nonce": { "type": "string", "minLength": 32, "description": "Base64-encoded 32-byte client random nonce" },
+        "proto": {
+          "type": "object",
+          "required": ["major", "minor"],
+          "properties": {
+            "major": { "type": "integer", "minimum": 1 },
+            "minor": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        "caps": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "app_version": { "type": "string" }
       },
       "required": ["ephemeral_pubkey", "client_nonce"]
     },
@@ -144,7 +191,11 @@
       "properties": {
         "type": { "const": "auth_result" },
         "authenticated": { "type": "boolean" },
-        "session_token": { "type": "string", "minLength": 32, "description": "Per-session Bearer token for HTTP :8901 endpoints" },
+        "session_token": { "type": "string", "minLength": 32, "description": "Optional legacy session token" },
+        "negotiated_caps": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
         "reason": { "type": "string" }
       },
       "required": ["authenticated"]
@@ -156,7 +207,7 @@
         "device_name": { "type": "string", "minLength": 1 },
         "device_type": { "type": "string", "enum": ["pc", "phone", "tv"] },
         "public_key": { "type": "string", "minLength": 32, "description": "Base64-encoded Ed25519 public key" },
-        "signature": { "type": "string", "minLength": 64, "description": "Base64-encoded Ed25519 proof-of-possession signature over raw challenge nonce bytes" }
+        "signature": { "type": "string", "minLength": 64, "description": "Base64-encoded Ed25519 proof-of-possession signature over channel_binding" }
       },
       "required": ["pin", "device_name", "device_type", "public_key", "signature"]
     },
@@ -165,7 +216,11 @@
         "type": { "const": "pair_response" },
         "accepted": { "type": "boolean" },
         "public_key": { "type": "string", "description": "Receiver Base64-encoded Ed25519 public key when accepted" },
-        "session_token": { "type": "string", "minLength": 32, "description": "Per-session Bearer token for HTTP :8901 endpoints when accepted" },
+        "session_token": { "type": "string", "minLength": 32 },
+        "negotiated_caps": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
         "reason": { "type": "string" }
       },
       "required": ["accepted"]
@@ -211,6 +266,88 @@
         "target": { "type": "string", "enum": ["pc", "phone", "tv"] }
       },
       "required": ["filename", "size_bytes"]
+    },
+    {
+      "properties": {
+        "type": { "const": "transfer_offer" },
+        "transfer_id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "size": { "type": "integer", "minimum": 0 },
+        "chunk_size": { "type": "integer", "minimum": 1024, "maximum": 1048576 },
+        "direction": { "type": "string", "enum": ["upload", "download"], "default": "upload" }
+      },
+      "required": ["transfer_id", "name", "size", "chunk_size"]
+    },
+    {
+      "properties": {
+        "type": { "const": "transfer_accept" },
+        "transfer_id": { "type": "string", "minLength": 1 },
+        "offset": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["transfer_id", "offset"]
+    },
+    {
+      "properties": {
+        "type": { "const": "transfer_reject" },
+        "transfer_id": { "type": "string", "minLength": 1 },
+        "reason": { "type": "string", "minLength": 1 }
+      },
+      "required": ["transfer_id", "reason"]
+    },
+    {
+      "properties": {
+        "type": { "const": "transfer_open" },
+        "transfer_id": { "type": "string", "minLength": 1 },
+        "direction": { "type": "string", "enum": ["upload", "download"] },
+        "offset": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["transfer_id", "direction", "offset"]
+    },
+    {
+      "properties": {
+        "type": { "const": "transfer_progress" },
+        "transfer_id": { "type": "string", "minLength": 1 },
+        "bytes_transferred": { "type": "integer", "minimum": 0 },
+        "total_bytes": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["transfer_id", "bytes_transferred", "total_bytes"]
+    },
+    {
+      "properties": {
+        "type": { "const": "transfer_cancel" },
+        "transfer_id": { "type": "string", "minLength": 1 },
+        "reason": { "type": "string" }
+      },
+      "required": ["transfer_id"]
+    },
+    {
+      "properties": {
+        "type": { "const": "transfer_done" },
+        "transfer_id": { "type": "string", "minLength": 1 },
+        "total_bytes": { "type": "integer", "minimum": 0 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      },
+      "required": ["transfer_id", "total_bytes", "sha256"]
+    },
+    {
+      "properties": {
+        "type": { "const": "error" },
+        "code": {
+          "type": "string",
+          "enum": [
+            "E_PROTOCOL_VERSION",
+            "E_UNSUPPORTED_TYPE",
+            "E_BAD_REQUEST",
+            "E_FORBIDDEN",
+            "E_BUSY",
+            "E_TOO_LARGE"
+          ]
+        },
+        "message": { "type": "string", "minLength": 1 },
+        "retryable": { "type": "boolean", "default": false },
+        "supported_range": { "type": "string" }
+      },
+      "required": ["code", "message"]
     },
     {
       "properties": {

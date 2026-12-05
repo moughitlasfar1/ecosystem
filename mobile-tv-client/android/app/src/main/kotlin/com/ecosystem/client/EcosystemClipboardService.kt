@@ -12,15 +12,18 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -173,6 +176,60 @@ class EcosystemClipboardService : Service() {
 
     private val peers = ConcurrentHashMap<String, PeerSocketState>()
     private var localServer: LocalPeerServer? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private val wakeRenewRunnable = object : Runnable {
+        override fun run() {
+            val hasActive = peers.values.any { it.connected } || localServer != null
+            if (hasActive) {
+                acquireNetworkLocks()
+                mainHandler.postDelayed(this, 8 * 60 * 1000L)
+            } else {
+                releaseNetworkLocks()
+            }
+        }
+    }
+
+    private fun acquireNetworkLocks() {
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            if (multicastLock == null) {
+                multicastLock = wm.createMulticastLock("ecosystem:mdns").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (multicastLock?.isHeld == false) multicastLock?.acquire()
+
+            if (wifiLock == null) {
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm.createWifiLock(mode, "ecosystem:lowlatency").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wifiLock?.isHeld == false) wifiLock?.acquire()
+
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (wakeLock == null) {
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ecosystem:mesh").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            wakeLock?.acquire(10 * 60 * 1000L) // Timed 10-min partial WakeLock renewed while active
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseNetworkLocks() {
+        try { if (multicastLock?.isHeld == true) multicastLock?.release() } catch (_: Exception) {}
+        try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (_: Exception) {}
+        try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) {}
+    }
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
         val clip = clipboardManager.primaryClip ?: return@OnPrimaryClipChangedListener
@@ -216,9 +273,12 @@ class EcosystemClipboardService : Service() {
         if (!isRunningOnTv()) {
             connectRole("tv")
         }
+        acquireNetworkLocks()
+        mainHandler.postDelayed(wakeRenewRunnable, 8 * 60 * 1000L)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        acquireNetworkLocks()
         connectRole("pc")
         if (!isRunningOnTv()) {
             connectRole("tv")
@@ -227,6 +287,7 @@ class EcosystemClipboardService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
+        releaseNetworkLocks()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_DETACH)
         }
@@ -248,6 +309,8 @@ class EcosystemClipboardService : Service() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(wakeRenewRunnable)
+        releaseNetworkLocks()
         localServer?.stop()
         localServer = null
         clipboardManager.removePrimaryClipChangedListener(clipListener)
@@ -383,16 +446,37 @@ class EcosystemClipboardService : Service() {
                 val srvPub = CryptoPrimitives.decodeBase64(srvPubB64) ?: return
                 val srvSig = outer.optString("server_signature", "")
 
-                // Mutual authentication: require pinned server Ed25519 key + valid signature!
+                // Mutual authentication: require pinned server Ed25519 key + valid signature (with v1.1 hello hash)!
                 val pinned = securityStore.getPinnedServerKey(serverId)
                 if (pinned == null || !CryptoPrimitives.constantTimeEquals(pinned, srvPubB64)) {
                     ws.close(4003, "Unpinned server identity")
                     return
                 }
-                val transcript = CryptoPrimitives.serverHandshakeTranscript(serverId, srvNonce, srvEph)
+                val srvProto = outer.optJSONObject("proto")
+                val srvCapsArr = outer.optJSONArray("caps")
+                val srvHelloHash = if (srvProto != null && srvCapsArr != null) {
+                    val srvCaps = (0 until srvCapsArr.length()).map { srvCapsArr.getString(it) }
+                    CryptoPrimitives.helloCapsHash(
+                        srvProto.optInt("major", 1),
+                        srvProto.optInt("minor", 0),
+                        srvCaps
+                    )
+                } else {
+                    null
+                }
+                val transcript = CryptoPrimitives.serverHandshakeTranscript(
+                    serverId, srvNonce, srvEph, srvHelloHash
+                )
                 if (!CryptoPrimitives.ed25519Verify(srvPubB64, transcript, srvSig)) {
                     ws.close(4003, "Invalid server handshake signature")
                     return
+                }
+
+                val myCaps = listOf("cast", "clipboard", "files.v2", "input", "notifications")
+                val cliHelloHash = if (srvHelloHash != null) {
+                    CryptoPrimitives.helloCapsHash(1, 1, myCaps)
+                } else {
+                    null
                 }
 
                 val cliEph = EphemeralKeypairKt.generate()
@@ -403,6 +487,9 @@ class EcosystemClipboardService : Service() {
                     .put("timestamp", System.currentTimeMillis())
                     .put("ephemeral_pubkey", cliEph.publicBase64())
                     .put("client_nonce", CryptoPrimitives.encodeBase64(cliNonce))
+                    .put("proto", JSONObject().put("major", 1).put("minor", 1))
+                    .put("caps", JSONArray(myCaps))
+                    .put("app_version", "0.5.0")
                     .toString()
                 ws.send(kex)
 
@@ -412,7 +499,9 @@ class EcosystemClipboardService : Service() {
                     serverEd25519Pub = srvPub,
                     serverNonce = srvNonce,
                     clientNonce = cliNonce,
-                    peerEphemeralPub = srvEph
+                    peerEphemeralPub = srvEph,
+                    serverHelloHash = srvHelloHash,
+                    clientHelloHash = cliHelloHash
                 )
                 state.channel = ch
 

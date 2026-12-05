@@ -1,11 +1,91 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+
+pub const PROTOCOL_MAJOR: u32 = 1;
+pub const PROTOCOL_MINOR: u32 = 1;
+pub const SUPPORTED_PROTOCOL_RANGE: &str = "1.0..1.1";
+
+pub const E_PROTOCOL_VERSION: &str = "E_PROTOCOL_VERSION";
+pub const E_UNSUPPORTED_TYPE: &str = "E_UNSUPPORTED_TYPE";
+pub const E_BAD_REQUEST: &str = "E_BAD_REQUEST";
+pub const E_FORBIDDEN: &str = "E_FORBIDDEN";
+pub const E_BUSY: &str = "E_BUSY";
+pub const E_TOO_LARGE: &str = "E_TOO_LARGE";
+
+pub const BASELINE_V10_CAPS: &[&str] = &["cast", "clipboard", "input"];
+pub const DEFAULT_PC_CAPS: &[&str] = &[
+    "cast",
+    "clipboard",
+    "files.v2",
+    "input",
+    "notifications",
+    "tv_adb",
+];
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ProtocolVersion {
+    pub major: u32,
+    pub minor: u32,
+}
+
+impl ProtocolVersion {
+    pub const V1_0: Self = Self { major: 1, minor: 0 };
+    pub const CURRENT: Self = Self {
+        major: PROTOCOL_MAJOR,
+        minor: PROTOCOL_MINOR,
+    };
+
+    pub fn is_compatible_with(&self, local: Self) -> bool {
+        self.major == local.major
+    }
+}
+
+/// Canonical JSON representation of `(proto, caps)` hashed into both handshake signatures
+/// so an active MITM cannot strip or alter negotiated capabilities.
+pub fn canonical_hello_json(proto: ProtocolVersion, caps: &[String]) -> String {
+    let unique_sorted: BTreeSet<&str> = caps.iter().map(|s| s.as_str()).collect();
+    let caps_vec: Vec<&str> = unique_sorted.into_iter().collect();
+    let caps_json = serde_json::to_string(&caps_vec).unwrap_or_else(|_| "[]".to_string());
+    format!(
+        "{{\"caps\":{},\"proto\":{{\"major\":{},\"minor\":{}}}}}",
+        caps_json, proto.major, proto.minor
+    )
+}
+
+pub fn hello_caps_hash(proto: ProtocolVersion, caps: &[String]) -> [u8; 32] {
+    let canonical = canonical_hello_json(proto, caps);
+    Sha256::digest(canonical.as_bytes()).into()
+}
+
+pub fn default_pc_caps() -> Vec<String> {
+    DEFAULT_PC_CAPS.iter().map(|s| (*s).to_string()).collect()
+}
+
+pub fn baseline_v10_caps() -> Vec<String> {
+    BASELINE_V10_CAPS.iter().map(|s| (*s).to_string()).collect()
+}
+
+pub fn intersect_caps(local: &[String], remote: &[String]) -> Vec<String> {
+    let local_set: BTreeSet<&str> = local.iter().map(|s| s.as_str()).collect();
+    let remote_set: BTreeSet<&str> = remote.iter().map(|s| s.as_str()).collect();
+    local_set
+        .intersection(&remote_set)
+        .map(|s| (*s).to_string())
+        .collect()
+}
 
 /// Shared tagged-union wire protocol matching `/proto/events.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireEnvelope {
     pub device_id: String,
     pub timestamp: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub ref_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
     #[serde(flatten)]
@@ -48,6 +128,8 @@ pub enum EcosystemEvent {
         ip: String,
         port: u16,
         fingerprint: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        app_version: Option<String>,
     },
 
     #[serde(rename = "auth_challenge")]
@@ -56,19 +138,28 @@ pub enum EcosystemEvent {
         ephemeral_pubkey: String,
         server_pubkey: String,
         server_signature: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        proto: Option<ProtocolVersion>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        caps: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        app_version: Option<String>,
     },
 
     #[serde(rename = "key_exchange")]
     KeyExchange {
         ephemeral_pubkey: String,
         client_nonce: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        proto: Option<ProtocolVersion>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        caps: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        app_version: Option<String>,
     },
 
     #[serde(rename = "encrypted_frame")]
-    EncryptedFrame {
-        counter: u64,
-        ciphertext: String,
-    },
+    EncryptedFrame { counter: u64, ciphertext: String },
 
     #[serde(rename = "auth_response")]
     AuthResponse { signature: String },
@@ -78,6 +169,8 @@ pub enum EcosystemEvent {
         authenticated: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         session_token: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        negotiated_caps: Option<Vec<String>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
@@ -98,6 +191,8 @@ pub enum EcosystemEvent {
         public_key: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         session_token: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        negotiated_caps: Option<Vec<String>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
@@ -133,6 +228,60 @@ pub enum EcosystemEvent {
         app_name: Option<String>,
     },
 
+    #[serde(rename = "transfer_offer")]
+    TransferOffer {
+        transfer_id: String,
+        name: String,
+        size: u64,
+        chunk_size: u32,
+        #[serde(default = "default_transfer_direction")]
+        direction: String,
+    },
+
+    #[serde(rename = "transfer_accept")]
+    TransferAccept { transfer_id: String, offset: u64 },
+
+    #[serde(rename = "transfer_reject")]
+    TransferReject { transfer_id: String, reason: String },
+
+    #[serde(rename = "transfer_open")]
+    TransferOpen {
+        transfer_id: String,
+        direction: String,
+        offset: u64,
+    },
+
+    #[serde(rename = "transfer_progress")]
+    TransferProgress {
+        transfer_id: String,
+        bytes_transferred: u64,
+        total_bytes: u64,
+    },
+
+    #[serde(rename = "transfer_cancel")]
+    TransferCancel {
+        transfer_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+
+    #[serde(rename = "transfer_done")]
+    TransferDone {
+        transfer_id: String,
+        total_bytes: u64,
+        sha256: String,
+    },
+
+    #[serde(rename = "error")]
+    Error {
+        code: String,
+        message: String,
+        #[serde(default)]
+        retryable: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        supported_range: Option<String>,
+    },
+
     #[serde(rename = "ack")]
     Ack {
         ack_seq: u64,
@@ -150,6 +299,10 @@ fn default_notification_category() -> String {
     "msg".to_string()
 }
 
+fn default_transfer_direction() -> String {
+    "upload".to_string()
+}
+
 pub fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -162,6 +315,8 @@ impl WireEnvelope {
         Self {
             device_id: device_id.into(),
             timestamp: now_millis(),
+            id: Some(Uuid::new_v4().to_string()),
+            ref_id: None,
             seq: None,
             event,
         }
@@ -170,5 +325,138 @@ impl WireEnvelope {
     pub fn with_seq(mut self, seq: u64) -> Self {
         self.seq = Some(seq);
         self
+    }
+
+    pub fn with_ref(mut self, ref_id: Option<String>) -> Self {
+        self.ref_id = ref_id;
+        self
+    }
+
+    pub fn error_reply(
+        device_id: impl Into<String>,
+        code: &str,
+        message: impl Into<String>,
+        ref_id: Option<String>,
+        retryable: bool,
+    ) -> Self {
+        Self::new(
+            device_id,
+            EcosystemEvent::Error {
+                code: code.to_string(),
+                message: message.into(),
+                retryable,
+                supported_range: if code == E_PROTOCOL_VERSION {
+                    Some(SUPPORTED_PROTOCOL_RANGE.to_string())
+                } else {
+                    None
+                },
+            },
+        )
+        .with_ref(ref_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_version_comparison_and_major_compatibility() {
+        let v10 = ProtocolVersion::V1_0;
+        let v11 = ProtocolVersion::CURRENT;
+        let v12 = ProtocolVersion { major: 1, minor: 2 };
+        let v20 = ProtocolVersion { major: 2, minor: 0 };
+
+        assert!(v10 < v11);
+        assert!(v11 < v12);
+        assert!(v10.is_compatible_with(v11));
+        assert!(v12.is_compatible_with(v11));
+        assert!(!v20.is_compatible_with(v11));
+    }
+
+    #[test]
+    fn capability_intersection_is_sorted_and_deduplicated() {
+        let local = vec![
+            "tv_adb".into(),
+            "input".into(),
+            "files.v2".into(),
+            "clipboard".into(),
+            "input".into(),
+        ];
+        let remote = vec!["files.v2".into(), "cast".into(), "input".into()];
+        assert_eq!(intersect_caps(&local, &remote), vec!["files.v2", "input"]);
+    }
+
+    #[test]
+    fn canonical_hello_json_sorts_and_deduplicates_caps() {
+        let a = canonical_hello_json(
+            ProtocolVersion::CURRENT,
+            &["input".into(), "cast".into(), "input".into()],
+        );
+        let b = canonical_hello_json(
+            ProtocolVersion::CURRENT,
+            &["cast".into(), "input".into()],
+        );
+        assert_eq!(
+            a,
+            r#"{"caps":["cast","input"],"proto":{"major":1,"minor":1}}"#
+        );
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn fuzz_malformed_envelopes_never_panic_decoder() {
+        let mut seed: u64 = 0xD00D_F00D_ABCD_5678;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            seed.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+
+        let templates = [
+            r#"{"type":"transfer_offer","device_id":"p","timestamp":1,"transfer_id":"t","name":"a","size":-1,"chunk_size":1024}"#,
+            r#"{"type":"error","device_id":"p","timestamp":1,"code":"E_UNKNOWN","message":"m","retryable":"nope"}"#,
+            r#"{"type":"key_exchange","device_id":"p","timestamp":1,"proto":{"major":"one","minor":1}}"#,
+            r#"{"type":"mouse_move","device_id":"p","timestamp":1,"dx":null,"dy":0}"#,
+            r#"{"type":"encrypted_frame","device_id":"p","timestamp":1,"counter":-5,"ciphertext":123}"#,
+            r#"{}"#,
+            r#"[]"#,
+            r#"null"#,
+        ];
+        for t in templates {
+            let _ = serde_json::from_str::<WireEnvelope>(t);
+        }
+
+        // 500 pseudo-random byte/string mutations into the JSON envelope decoder
+        let alphabet = b"abcdefghijklmnopqrstuvwxyz0123456789{}\"':,[].-_/\\ \n";
+        for _ in 0..500 {
+            let len = (next_u64() as usize) % 256;
+            let mut s = String::with_capacity(len);
+            for _ in 0..len {
+                let idx = (next_u64() as usize) % alphabet.len();
+                s.push(alphabet[idx] as char);
+            }
+            let _ = serde_json::from_str::<WireEnvelope>(&s);
+        }
+
+        // Roundtrip structured v1.1 error & transfer envelopes
+        let err_env = WireEnvelope::error_reply(
+            "pc-1",
+            E_PROTOCOL_VERSION,
+            "Upgrade required",
+            Some("id-42".into()),
+            false,
+        );
+        let err_json = serde_json::to_string(&err_env).unwrap();
+        let decoded: WireEnvelope = serde_json::from_str(&err_json).unwrap();
+        assert_eq!(decoded.ref_id.as_deref(), Some("id-42"));
+        match decoded.event {
+            EcosystemEvent::Error { code, supported_range, .. } => {
+                assert_eq!(code, E_PROTOCOL_VERSION);
+                assert_eq!(supported_range.as_deref(), Some(SUPPORTED_PROTOCOL_RANGE));
+            }
+            other => panic!("expected Error event, got {:?}", other),
+        }
     }
 }

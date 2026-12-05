@@ -91,20 +91,65 @@ object CryptoPrimitives {
         }
     }
 
+    private fun jsonQuote(s: String): String {
+        val sb = StringBuilder(s.length + 2)
+        sb.append('"')
+        for (c in s) {
+            when (c) {
+                '"' -> sb.append("\\\"")
+                '\\' -> sb.append("\\\\")
+                '\b' -> sb.append("\\b")
+                '\u000C' -> sb.append("\\f")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> sb.append(c)
+            }
+        }
+        sb.append('"')
+        return sb.toString()
+    }
+
+    fun canonicalHelloJson(major: Int, minor: Int, caps: Collection<String>): String {
+        val sorted = caps.toSortedSet()
+        val capsJson = sorted.joinToString(",", "[", "]") { jsonQuote(it) }
+        return "{\"caps\":$capsJson,\"proto\":{\"major\":$major,\"minor\":$minor}}"
+    }
+
+    fun helloCapsHash(major: Int, minor: Int, caps: Collection<String>): ByteArray {
+        val canonical = canonicalHelloJson(major, minor, caps)
+        return MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(Charsets.UTF_8))
+    }
+
+    fun intersectCaps(local: Collection<String>, remote: Collection<String>): List<String> {
+        val remoteSet = remote.toSet()
+        return local.filter { it in remoteSet }.toSortedSet().toList()
+    }
+
+    fun shortAuthCode(channelBinding: ByteArray): String {
+        val v = ByteBuffer.wrap(channelBinding, 0, 4).order(ByteOrder.BIG_ENDIAN).int.toLong() and 0xFFFFFFFFL
+        return "%06d".format(v % 1_000_000L)
+    }
+
     fun serverHandshakeTranscript(
         serverDeviceId: String,
         serverNonce: ByteArray,
-        serverEphemeralPub: ByteArray
+        serverEphemeralPub: ByteArray,
+        serverHelloHash: ByteArray? = null
     ): ByteArray {
         val prefix = "ecosystem-v2-srv|".toByteArray(Charsets.UTF_8)
         val idBytes = serverDeviceId.toByteArray(Charsets.UTF_8)
-        val out = ByteArray(prefix.size + idBytes.size + 1 + 32 + 32)
+        val extra = if (serverHelloHash != null) 32 else 0
+        val out = ByteArray(prefix.size + idBytes.size + 1 + 32 + 32 + extra)
         var off = 0
         System.arraycopy(prefix, 0, out, off, prefix.size); off += prefix.size
         System.arraycopy(idBytes, 0, out, off, idBytes.size); off += idBytes.size
         out[off++] = '|'.code.toByte()
         System.arraycopy(serverNonce, 0, out, off, 32); off += 32
-        System.arraycopy(serverEphemeralPub, 0, out, off, 32)
+        System.arraycopy(serverEphemeralPub, 0, out, off, 32); off += 32
+        if (serverHelloHash != null) {
+            System.arraycopy(serverHelloHash, 0, out, off, 32)
+        }
         return out
     }
 
@@ -114,7 +159,9 @@ object CryptoPrimitives {
         serverNonce: ByteArray,
         clientNonce: ByteArray,
         serverX25519Pub: ByteArray,
-        clientX25519Pub: ByteArray
+        clientX25519Pub: ByteArray,
+        serverHelloHash: ByteArray? = null,
+        clientHelloHash: ByteArray? = null
     ): ByteArray {
         val md = MessageDigest.getInstance("SHA-256")
         md.update("ecosystem-v2-bind|".toByteArray(Charsets.UTF_8))
@@ -125,6 +172,10 @@ object CryptoPrimitives {
         md.update(clientNonce)
         md.update(serverX25519Pub)
         md.update(clientX25519Pub)
+        if (serverHelloHash != null && clientHelloHash != null) {
+            md.update(serverHelloHash)
+            md.update(clientHelloHash)
+        }
         return md.digest()
     }
 }
@@ -140,6 +191,12 @@ class EphemeralKeypairKt private constructor(
             val pub = priv.generatePublicKey().encoded
             return EphemeralKeypairKt(priv, pub)
         }
+
+        fun fromSecretBytes(bytes: ByteArray): EphemeralKeypairKt {
+            val priv = X25519PrivateKeyParameters(bytes, 0)
+            val pub = priv.generatePublicKey().encoded
+            return EphemeralKeypairKt(priv, pub)
+        }
     }
 
     fun publicBase64(): String = CryptoPrimitives.encodeBase64(publicBytes)
@@ -150,7 +207,9 @@ class EphemeralKeypairKt private constructor(
         serverEd25519Pub: ByteArray,
         serverNonce: ByteArray,
         clientNonce: ByteArray,
-        peerEphemeralPub: ByteArray
+        peerEphemeralPub: ByteArray,
+        serverHelloHash: ByteArray? = null,
+        clientHelloHash: ByteArray? = null
     ): SecureChannelKt {
         require(peerEphemeralPub.size == 32) { "Invalid peer X25519 pubkey" }
         val shared = ByteArray(32)
@@ -187,7 +246,9 @@ class EphemeralKeypairKt private constructor(
             serverNonce,
             clientNonce,
             srvPub,
-            cliPub
+            cliPub,
+            serverHelloHash,
+            clientHelloHash
         )
         return SecureChannelKt(sendKey, recvKey, binding)
     }
@@ -209,6 +270,8 @@ class SecureChannelKt(
     private var sendCounter: Long = 0L
     private var recvCounter: Long = 0L
 
+    fun authCode(): String = CryptoPrimitives.shortAuthCode(channelBinding)
+
     private fun buildNonce(counter: Long): ByteArray {
         val buf = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
         buf.putInt(0)
@@ -224,31 +287,41 @@ class SecureChannelKt(
     }
 
     @Synchronized
-    fun encryptText(plaintext: String): Pair<Long, String> {
+    fun sealBytes(plaintext: ByteArray): Pair<Long, ByteArray> {
         val counter = sendCounter++
         val cipher = ChaCha20Poly1305()
         cipher.init(true, AEADParameters(KeyParameter(sendKey), 128, buildNonce(counter), buildAad(counter)))
-        val pt = plaintext.toByteArray(Charsets.UTF_8)
-        val out = ByteArray(cipher.getOutputSize(pt.size))
-        var len = cipher.processBytes(pt, 0, pt.size, out, 0)
+        val out = ByteArray(cipher.getOutputSize(plaintext.size))
+        var len = cipher.processBytes(plaintext, 0, plaintext.size, out, 0)
         len += cipher.doFinal(out, len)
-        return Pair(counter, CryptoPrimitives.encodeBase64(out.copyOf(len)))
+        return Pair(counter, out.copyOf(len))
+    }
+
+    @Synchronized
+    fun openBytes(counter: Long, ciphertext: ByteArray): ByteArray {
+        if (counter != recvCounter) {
+            throw SecurityException("AEAD counter mismatch (expected $recvCounter, got $counter)")
+        }
+        val cipher = ChaCha20Poly1305()
+        cipher.init(false, AEADParameters(KeyParameter(recvKey), 128, buildNonce(counter), buildAad(counter)))
+        val out = ByteArray(cipher.getOutputSize(ciphertext.size))
+        var len = cipher.processBytes(ciphertext, 0, ciphertext.size, out, 0)
+        len += cipher.doFinal(out, len)
+        recvCounter++
+        return out.copyOf(len)
+    }
+
+    @Synchronized
+    fun encryptText(plaintext: String): Pair<Long, String> {
+        val (counter, ct) = sealBytes(plaintext.toByteArray(Charsets.UTF_8))
+        return Pair(counter, CryptoPrimitives.encodeBase64(ct))
     }
 
     @Synchronized
     fun decryptText(counter: Long, ciphertextB64: String): String {
-        if (counter != recvCounter) {
-            throw SecurityException("AEAD counter mismatch (expected $recvCounter, got $counter)")
-        }
         val ct = CryptoPrimitives.decodeBase64(ciphertextB64)
             ?: throw SecurityException("Invalid base64 ciphertext")
-        val cipher = ChaCha20Poly1305()
-        cipher.init(false, AEADParameters(KeyParameter(recvKey), 128, buildNonce(counter), buildAad(counter)))
-        val out = ByteArray(cipher.getOutputSize(ct.size))
-        var len = cipher.processBytes(ct, 0, ct.size, out, 0)
-        len += cipher.doFinal(out, len)
-        recvCounter++
-        return String(out, 0, len, Charsets.UTF_8)
+        return String(openBytes(counter, ct), Charsets.UTF_8)
     }
 }
 
@@ -539,8 +612,15 @@ class DeviceSecurityStore(context: Context) {
 
     fun signBytes(message: ByteArray): String = CryptoPrimitives.ed25519Sign(getOrCreateSeedBytes(), message)
 
-    fun signServerHandshake(deviceId: String, serverNonce: ByteArray, serverEphPub: ByteArray): String {
-        val transcript = CryptoPrimitives.serverHandshakeTranscript(deviceId, serverNonce, serverEphPub)
+    fun signServerHandshake(
+        deviceId: String,
+        serverNonce: ByteArray,
+        serverEphPub: ByteArray,
+        serverHelloHash: ByteArray? = null
+    ): String {
+        val transcript = CryptoPrimitives.serverHandshakeTranscript(
+            deviceId, serverNonce, serverEphPub, serverHelloHash
+        )
         return signBytes(transcript)
     }
 

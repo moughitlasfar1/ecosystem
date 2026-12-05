@@ -1,10 +1,74 @@
 import 'dart:convert';
+import 'package:uuid/uuid.dart';
 
-/// Shared wire protocol models matching `/proto/events.json`.
+const int kProtocolMajor = 1;
+const int kProtocolMinor = 1;
+const String kAppVersion = '0.5.0';
+const String kSupportedProtocolRange = '1.0..1.1';
+
+const List<String> kBaselineV10Caps = ['cast', 'clipboard', 'input'];
+const List<String> kDefaultClientCaps = [
+  'cast',
+  'clipboard',
+  'files.v2',
+  'input',
+  'notifications',
+];
+
+class EcosystemErrorCodes {
+  static const String protocolVersion = 'E_PROTOCOL_VERSION';
+  static const String unsupportedType = 'E_UNSUPPORTED_TYPE';
+  static const String badRequest = 'E_BAD_REQUEST';
+  static const String forbidden = 'E_FORBIDDEN';
+  static const String busy = 'E_BUSY';
+  static const String tooLarge = 'E_TOO_LARGE';
+}
+
+class ProtocolVersion {
+  final int major;
+  final int minor;
+
+  const ProtocolVersion(this.major, this.minor);
+
+  static const ProtocolVersion v1_0 = ProtocolVersion(1, 0);
+  static const ProtocolVersion current =
+      ProtocolVersion(kProtocolMajor, kProtocolMinor);
+
+  bool isCompatibleWith(ProtocolVersion other) => major == other.major;
+
+  Map<String, dynamic> toJson() => {'major': major, 'minor': minor};
+
+  static ProtocolVersion? tryFromJson(dynamic raw) {
+    if (raw is! Map) return null;
+    final maj = raw['major'];
+    final min = raw['minor'];
+    if (maj is! num || min is! num) return null;
+    return ProtocolVersion(maj.toInt(), min.toInt());
+  }
+}
+
+/// Canonical JSON string for `(proto, caps)` hashed into handshake signatures.
+String canonicalHelloJson(ProtocolVersion proto, List<String> caps) {
+  final sorted = caps.toSet().toList()..sort();
+  final capsEncoded = jsonEncode(sorted);
+  return '{"caps":$capsEncoded,"proto":{"major":${proto.major},"minor":${proto.minor}}}';
+}
+
+List<String> intersectCaps(List<String> local, List<String> remote) {
+  final remoteSet = remote.toSet();
+  final out = local.toSet().where(remoteSet.contains).toList()..sort();
+  return out;
+}
+
+/// Shared wire protocol models matching `/proto/events.json`, `/proto/error.json`, and `/proto/transfer.json`.
 class EcosystemMessage {
+  static const _uuid = Uuid();
+
   final String type;
   final String deviceId;
   final int timestamp;
+  final String? id;
+  final String? refId;
   final int? seq;
   final Map<String, dynamic> fields;
 
@@ -12,11 +76,14 @@ class EcosystemMessage {
     required this.type,
     required this.deviceId,
     required this.timestamp,
+    this.id,
+    this.refId,
     this.seq,
     required this.fields,
   });
 
   static int nowMs() => DateTime.now().millisecondsSinceEpoch;
+  static String newId() => _uuid.v4();
 
   factory EcosystemMessage.mouseMove(
     String deviceId,
@@ -87,6 +154,7 @@ class EcosystemMessage {
         type: 'clipboard_sync',
         deviceId: deviceId,
         timestamp: nowMs(),
+        id: newId(),
         fields: {'mime_type': mimeType, 'payload': payload},
       );
 
@@ -94,14 +162,21 @@ class EcosystemMessage {
     required String deviceId,
     required String ephemeralPubkey,
     required String clientNonce,
+    ProtocolVersion? proto,
+    List<String>? caps,
+    String appVersion = kAppVersion,
   }) =>
       EcosystemMessage(
         type: 'key_exchange',
         deviceId: deviceId,
         timestamp: nowMs(),
+        id: newId(),
         fields: {
           'ephemeral_pubkey': ephemeralPubkey,
           'client_nonce': clientNonce,
+          if (proto != null) 'proto': proto.toJson(),
+          if (caps != null) 'caps': caps,
+          'app_version': appVersion,
         },
       );
 
@@ -128,6 +203,7 @@ class EcosystemMessage {
         type: 'auth_response',
         deviceId: deviceId,
         timestamp: nowMs(),
+        id: newId(),
         fields: {'signature': signature},
       );
 
@@ -143,6 +219,7 @@ class EcosystemMessage {
         type: 'pair_request',
         deviceId: deviceId,
         timestamp: nowMs(),
+        id: newId(),
         fields: {
           'pin': pin,
           'device_name': deviceName,
@@ -164,6 +241,7 @@ class EcosystemMessage {
         type: 'cast_intent',
         deviceId: deviceId,
         timestamp: nowMs(),
+        id: newId(),
         fields: {
           'url': url,
           'media_type': mediaType,
@@ -187,6 +265,7 @@ class EcosystemMessage {
         type: 'notification_mirror',
         deviceId: deviceId,
         timestamp: nowMs(),
+        id: newId(),
         fields: {
           'notification_id': notificationId,
           'package_name': packageName,
@@ -207,9 +286,159 @@ class EcosystemMessage {
         type: 'launch_app',
         deviceId: deviceId,
         timestamp: nowMs(),
+        id: newId(),
         fields: {
           'package_name': packageName,
           if (appName != null) 'app_name': appName,
+        },
+      );
+
+  factory EcosystemMessage.transferOffer({
+    required String deviceId,
+    required String transferId,
+    required String name,
+    required int size,
+    int chunkSize = 256 * 1024,
+    String direction = 'upload',
+  }) =>
+      EcosystemMessage(
+        type: 'transfer_offer',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'transfer_id': transferId,
+          'name': name,
+          'size': size,
+          'chunk_size': chunkSize,
+          'direction': direction,
+        },
+      );
+
+  factory EcosystemMessage.transferAccept({
+    required String deviceId,
+    required String transferId,
+    required int offset,
+    String? refId,
+  }) =>
+      EcosystemMessage(
+        type: 'transfer_accept',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        refId: refId,
+        fields: {
+          'transfer_id': transferId,
+          'offset': offset,
+        },
+      );
+
+  factory EcosystemMessage.transferReject({
+    required String deviceId,
+    required String transferId,
+    required String reason,
+    String? refId,
+  }) =>
+      EcosystemMessage(
+        type: 'transfer_reject',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        refId: refId,
+        fields: {
+          'transfer_id': transferId,
+          'reason': reason,
+        },
+      );
+
+  factory EcosystemMessage.transferOpen({
+    required String deviceId,
+    required String transferId,
+    required String direction,
+    required int offset,
+  }) =>
+      EcosystemMessage(
+        type: 'transfer_open',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'transfer_id': transferId,
+          'direction': direction,
+          'offset': offset,
+        },
+      );
+
+  factory EcosystemMessage.transferProgress({
+    required String deviceId,
+    required String transferId,
+    required int bytesTransferred,
+    required int totalBytes,
+  }) =>
+      EcosystemMessage(
+        type: 'transfer_progress',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        fields: {
+          'transfer_id': transferId,
+          'bytes_transferred': bytesTransferred,
+          'total_bytes': totalBytes,
+        },
+      );
+
+  factory EcosystemMessage.transferCancel({
+    required String deviceId,
+    required String transferId,
+    String? reason,
+  }) =>
+      EcosystemMessage(
+        type: 'transfer_cancel',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'transfer_id': transferId,
+          if (reason != null) 'reason': reason,
+        },
+      );
+
+  factory EcosystemMessage.transferDone({
+    required String deviceId,
+    required String transferId,
+    required int totalBytes,
+    required String sha256,
+  }) =>
+      EcosystemMessage(
+        type: 'transfer_done',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'transfer_id': transferId,
+          'total_bytes': totalBytes,
+          'sha256': sha256,
+        },
+      );
+
+  factory EcosystemMessage.error({
+    required String deviceId,
+    required String code,
+    required String message,
+    String? refId,
+    bool retryable = false,
+    String? supportedRange,
+  }) =>
+      EcosystemMessage(
+        type: 'error',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        refId: refId,
+        fields: {
+          'code': code,
+          'message': message,
+          'retryable': retryable,
+          if (supportedRange != null) 'supported_range': supportedRange,
         },
       );
 
@@ -217,6 +446,8 @@ class EcosystemMessage {
         'type': type,
         'device_id': deviceId,
         'timestamp': timestamp,
+        if (id != null) 'id': id,
+        if (refId != null) 'ref': refId,
         if (seq != null) 'seq': seq,
         ...fields,
       };
@@ -228,12 +459,16 @@ class EcosystemMessage {
       ..remove('type')
       ..remove('device_id')
       ..remove('timestamp')
+      ..remove('id')
+      ..remove('ref')
       ..remove('seq');
 
     return EcosystemMessage(
       type: json['type'] as String,
       deviceId: json['device_id'] as String,
       timestamp: (json['timestamp'] as num).toInt(),
+      id: json['id'] as String?,
+      refId: json['ref'] as String?,
       seq: (json['seq'] as num?)?.toInt(),
       fields: fields,
     );
@@ -247,6 +482,7 @@ class DiscoveredPeer {
   final String host;
   final int port;
   final String fingerprint;
+  final String? appVersion;
 
   const DiscoveredPeer({
     required this.deviceId,
@@ -255,6 +491,7 @@ class DiscoveredPeer {
     required this.host,
     required this.port,
     required this.fingerprint,
+    this.appVersion,
   });
 
   Uri get wsUri => Uri.parse('ws://$host:$port');

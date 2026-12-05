@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ecosystem.local/proto/error.json",
+  "title": "EcosystemError",
+  "description": "Typed protocol and authorization error reply.",
+  "type": "object",
+  "required": ["type", "device_id", "timestamp", "code", "message"],
+  "properties": {
+    "type": { "const": "error" },
+    "device_id": { "type": "string", "minLength": 1 },
+    "timestamp": { "type": "integer", "minimum": 0 },
+    "id": { "type": "string", "minLength": 1 },
+    "ref": { "type": "string", "minLength": 1 },
+    "seq": { "type": "integer", "minimum": 0 },
+    "code": {
+      "type": "string",
+      "enum": [
+        "E_PROTOCOL_VERSION",
+        "E_UNSUPPORTED_TYPE",
+        "E_BAD_REQUEST",
+        "E_FORBIDDEN",
+        "E_BUSY",
+        "E_TOO_LARGE"
+      ]
+    },
+    "message": { "type": "string", "minLength": 1 },
+    "retryable": { "type": "boolean", "default": false },
+    "supported_range": { "type": "string" }
+  },
+  "additionalProperties": false
+}

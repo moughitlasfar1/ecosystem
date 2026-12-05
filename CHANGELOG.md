@@ -1,0 +1,24 @@
+# Changelog
+
+All notable changes to Ecosystem are documented in this file.
+
+## [0.5.0] - 2026-12-05
+
+### Added
+- **Protocol Versioning & Capability Negotiation (M1):** Added `proto: {major, minor}` (`1.1`) and `caps` (`input`, `clipboard`, `notifications`, `cast`, `files.v2`, `tv_adb`) to `auth_challenge` and `key_exchange`, cryptographically bound via SHA-256 of canonical JSON into both handshake signatures to prevent downgrade attacks.
+- **Typed Protocol Errors (`proto/error.json`):** Added envelope `id`/`ref` correlation and typed error replies (`E_PROTOCOL_VERSION`, `E_UNSUPPORTED_TYPE`, `E_BAD_REQUEST`, `E_FORBIDDEN`, `E_BUSY`, `E_TOO_LARGE`). Major version mismatches receive `E_PROTOCOL_VERSION` with `supported_range` before socket close; legacy v1.0 clients fall back to baseline capabilities (`cast`, `clipboard`, `input`).
+- **Two-Channel AEAD-Encrypted Resumable File Transfer (M2):** Added `proto/transfer.json`, Rust `transfer.rs`, Dart `transfer_service.dart`, and Kotlin `LocalPeerServer.kt` support for raw binary AEAD chunk frames (`[u32 counter][ChaCha20-Poly1305 ciphertext]`, 256 KiB chunks), `.part` + metadata crash-safe resume, SHA-256 verification, filename sanitization, `create_new` collision avoidance, concurrency/size caps, and `deny`/`ask`/`allow` file consent modes.
+- **Android Background Reliability & Share Sheet (M3):** Held `MulticastLock`, low-latency `WifiLock`, and timed partial `WakeLock` during active sessions in `EcosystemClipboardService.kt`; added `ACTION_SEND` / `ACTION_SEND_MULTIPLE` (`*/*`) Share Sheet handling in `MainActivity.kt`; un-ignored Gradle wrapper files in `android/.gitignore`.
+- **Hardening, Shared Vectors & Repo Hygiene (M4):** Added `proto/test-vectors/secure_channel.json` verified across Rust, Dart, Kotlin, and Python; added 6-digit Short Authentication Code (SAC) from `channel_binding`; added per-IP + per-device PIN rate limiting, 5s pre-auth deadline, 16-socket unauthenticated cap, and 1 MiB WebSocket frame limits; added `LICENSE`, `SECURITY.md`, `THREAT_MODEL.md`, `CHANGELOG.md`, and `.github/dependabot.yml`.
+
+### Removed
+- Removed legacy plaintext HTTP file endpoints (`/upload`, `/files`, `/downloads/:name`) from `:8901` in both Rust `media_server.rs` and Kotlin `LocalPeerServer.kt`. Port `:8901` now serves only IP-bound, session-revocable `/media/:token` casting streams.
+
+## [0.4.0] - 2026-12-04
+- Material 3 Expressive UI refresh across PC Hub, Android Phone, and Android TV.
+
+## [0.3.0] - 2026-12-04
+- Added X25519 + ChaCha20-Poly1305 AEAD transport, mutual Ed25519 auth, timed pairing approval, per-device permissions, Android Keystore wrapping, and CI test gates.
+
+## [0.1.0] - 2026-12-03
+- Initial monorepo release: Tauri v2 PC Hub (Wayland `libei` / Enigo), Flutter Phone & Android TV clients, and Python test harness.

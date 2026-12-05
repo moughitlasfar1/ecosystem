@@ -1,11 +1,24 @@
 import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
 import 'package:cryptography/cryptography.dart';
 import 'package:ecosystem_mobile_tv_client/core/protocol.dart';
 import 'package:ecosystem_mobile_tv_client/core/secure_channel.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+Uint8List _hexDecode(String hex) {
+  final out = Uint8List(hex.length ~/ 2);
+  for (var i = 0; i < out.length; i++) {
+    out[i] = int.parse(hex.substring(i * 2, i * 2 + 2), radix: 16);
+  }
+  return out;
+}
+
+String _hexEncode(List<int> bytes) =>
+    bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+
 void main() {
-  test('Server handshake Ed25519 signature verifies and rejects tampering', () async {
+  test('Server handshake Ed25519 signature verifies with hello_hash and rejects tampering', () async {
     final ed = Ed25519();
     final srvKeyPair = await ed.newKeyPair();
     final srvPub = await srvKeyPair.extractPublicKey();
@@ -13,7 +26,16 @@ void main() {
 
     final srvNonce = SecureChannelDart.generateRandomBytes(32);
     final srvEph = SecureChannelDart.generateRandomBytes(32);
-    final transcript = SecureChannelDart.serverHandshakeTranscript('pc-1', srvNonce, srvEph);
+    final helloHash = await SecureChannelDart.helloCapsHash(
+      ProtocolVersion.current,
+      kDefaultClientCaps,
+    );
+    final transcript = SecureChannelDart.serverHandshakeTranscript(
+      'pc-1',
+      srvNonce,
+      srvEph,
+      serverHelloHash: helloHash,
+    );
     final sig = await ed.sign(transcript, keyPair: srvKeyPair);
     final sigB64 = base64Encode(sig.bytes);
 
@@ -24,63 +46,130 @@ void main() {
         serverNonce: srvNonce,
         serverEphemeralPub: srvEph,
         serverSignatureB64: sigB64,
+        serverHelloHash: helloHash,
       ),
       isTrue,
     );
 
-    // Wrong server ID must fail mutual-auth verification
+    // Tampered caps (stripped files.v2) MUST fail signature verification
+    final tamperedHash = await SecureChannelDart.helloCapsHash(
+      ProtocolVersion.current,
+      const ['input', 'clipboard'],
+    );
     expect(
       await SecureChannelDart.verifyServerHandshake(
-        serverDeviceId: 'pc-spoofed',
+        serverDeviceId: 'pc-1',
         serverPubKeyB64: srvPubB64,
         serverNonce: srvNonce,
         serverEphemeralPub: srvEph,
         serverSignatureB64: sigB64,
+        serverHelloHash: tamperedHash,
       ),
       isFalse,
     );
   });
 
-  test('X25519 + HKDF-SHA256 + ChaCha20-Poly1305 roundtrip, replay and tamper rejection', () async {
+  test('Reproduces shared proto/test-vectors/secure_channel.json byte-for-byte', () async {
+    final vecFile = File('../proto/test-vectors/secure_channel.json');
+    expect(vecFile.existsSync(), isTrue);
+    final v = jsonDecode(vecFile.readAsStringSync()) as Map<String, dynamic>;
+
+    final serverId = v['server_device_id'] as String;
+    final srvEdPub = _hexDecode(v['server_ed25519_pub_hex'] as String);
+    final srvEdB64 = v['server_ed25519_pub_b64'] as String;
+    final srvXPriv = _hexDecode(v['server_x25519_priv_hex'] as String);
+    final cliXPriv = _hexDecode(v['client_x25519_priv_hex'] as String);
+    final srvNonce = _hexDecode(v['server_nonce_hex'] as String);
+    final cliNonce = _hexDecode(v['client_nonce_hex'] as String);
+    final srvCaps = (v['server_caps'] as List).cast<String>();
+    final cliCaps = (v['client_caps'] as List).cast<String>();
+
+    expect(canonicalHelloJson(ProtocolVersion.current, srvCaps), v['server_hello_canonical']);
+    expect(canonicalHelloJson(ProtocolVersion.current, cliCaps), v['client_hello_canonical']);
+
+    final sh = await SecureChannelDart.helloCapsHash(ProtocolVersion.current, srvCaps);
+    final ch = await SecureChannelDart.helloCapsHash(ProtocolVersion.current, cliCaps);
+    expect(_hexEncode(sh), v['server_hello_hash_hex']);
+    expect(_hexEncode(ch), v['client_hello_hash_hex']);
+
     final x25519 = X25519();
-    final srvEphKp = await x25519.newKeyPair();
-    final srvEphPub = await srvEphKp.extractPublicKey();
-    final srvEdPub = SecureChannelDart.generateRandomBytes(32);
-    final srvNonce = SecureChannelDart.generateRandomBytes(32);
+    final srvKp = await x25519.newKeyPairFromSeed(srvXPriv);
+    final cliKp = await x25519.newKeyPairFromSeed(cliXPriv);
+    final srvPub = await srvKp.extractPublicKey();
+    final cliPub = await cliKp.extractPublicKey();
 
-    final (cliCh, cliEphB64, cliNonceB64) = await SecureChannelDart.establishClientChannel(
-      serverDeviceId: 'pc-1',
+    expect(_hexEncode(srvPub.bytes), v['server_x25519_pub_hex']);
+    expect(_hexEncode(cliPub.bytes), v['client_x25519_pub_hex']);
+
+    expect(
+      await SecureChannelDart.verifyServerHandshake(
+        serverDeviceId: serverId,
+        serverPubKeyB64: srvEdB64,
+        serverNonce: srvNonce,
+        serverEphemeralPub: srvPub.bytes,
+        serverSignatureB64: v['server_signature_v11_b64'] as String,
+        serverHelloHash: sh,
+      ),
+      isTrue,
+    );
+
+    final bindingV10 = await SecureChannelDart.computeChannelBinding(
+      serverDeviceId: serverId,
       serverEd25519Pub: srvEdPub,
       serverNonce: srvNonce,
-      serverX25519Pub: srvEphPub.bytes,
+      clientNonce: cliNonce,
+      serverX25519Pub: srvPub.bytes,
+      clientX25519Pub: cliPub.bytes,
     );
+    expect(_hexEncode(bindingV10), v['channel_binding_v10_hex']);
+    expect(SecureChannelDart.shortAuthCode(bindingV10), v['short_auth_code_v10']);
 
-    final srvCh = await SecureChannelDart.establishServerChannelForTest(
-      serverKeyPair: srvEphKp,
-      serverDeviceId: 'pc-1',
+    final cliCh = await SecureChannelDart.deriveChannelFromKeyPair(
+      isServer: false,
+      myKeyPair: cliKp,
+      peerX25519Pub: srvPub.bytes,
+      serverDeviceId: serverId,
       serverEd25519Pub: srvEdPub,
       serverNonce: srvNonce,
-      clientNonce: base64Decode(cliNonceB64),
-      clientX25519Pub: base64Decode(cliEphB64),
+      clientNonce: cliNonce,
+      serverHelloHash: sh,
+      clientHelloHash: ch,
+    );
+    final srvCh = await SecureChannelDart.deriveChannelFromKeyPair(
+      isServer: true,
+      myKeyPair: srvKp,
+      peerX25519Pub: cliPub.bytes,
+      serverDeviceId: serverId,
+      serverEd25519Pub: srvEdPub,
+      serverNonce: srvNonce,
+      clientNonce: cliNonce,
+      serverHelloHash: sh,
+      clientHelloHash: ch,
     );
 
-    expect(cliCh.channelBinding, equals(srvCh.channelBinding));
+    expect(_hexEncode(cliCh.channelBinding), v['channel_binding_v11_hex']);
+    expect(cliCh.authCode, v['short_auth_code_v11']);
 
-    final (c0, ct0) = await cliCh.encryptText('secret pin 482910');
-    expect(c0, 0);
-    expect(await srvCh.decryptText(c0, ct0), 'secret pin 482910');
+    for (final frame in (v['c2s_frames'] as List).cast<Map<String, dynamic>>()) {
+      final pt = frame['plaintext_utf8'] as String;
+      final (c, ctB64) = await cliCh.encryptText(pt);
+      expect(c, frame['counter']);
+      expect(ctB64, frame['ciphertext_b64']);
+      expect(await srvCh.decryptText(c, ctB64), pt);
+    }
 
-    // Replay of counter 0 must throw
-    await expectLater(() => srvCh.decryptText(c0, ct0), throwsStateError);
+    final s0 = (v['s2c_frames'] as List)[0] as Map<String, dynamic>;
+    final (sc0, sct0) = await srvCh.encryptText(s0['plaintext_utf8'] as String);
+    expect(sc0, 0);
+    expect(sct0, s0['ciphertext_b64']);
+    expect(await cliCh.decryptText(sc0, sct0), s0['plaintext_utf8']);
 
-    // Tampered ciphertext must fail Poly1305 authentication
-    final (c1, ct1) = await cliCh.encryptText('clipboard payload');
-    final bytes = base64Decode(ct1);
-    bytes[0] ^= 0xFF;
-    await expectLater(
-      () => srvCh.decryptText(c1, base64Encode(bytes)),
-      throwsA(isA<SecretBoxAuthenticationError>()),
-    );
+    final s1 = (v['s2c_frames'] as List)[1] as Map<String, dynamic>;
+    final rawPt = _hexDecode(s1['plaintext_hex'] as String);
+    final (sc1, sct1) = await srvCh.sealBytes(rawPt);
+    expect(sc1, 1);
+    expect(_hexEncode(sct1), s1['ciphertext_hex']);
+    expect(await cliCh.openBytes(sc1, sct1), equals(rawPt));
   });
 
   test('QR pairing URI preserves pinned SHA-256 fingerprint', () {

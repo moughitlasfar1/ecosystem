@@ -27,7 +27,8 @@ impl DiscoveryAdvertiser {
         properties.insert("device_id".to_string(), device_id.to_string());
         properties.insert("device_type".to_string(), "pc".to_string());
         properties.insert("fingerprint".to_string(), fingerprint.to_string());
-        properties.insert("protocol".to_string(), "1".to_string());
+        properties.insert("proto".to_string(), "1.1".to_string());
+        properties.insert("protocol".to_string(), "2".to_string());
 
         let service_info = ServiceInfo::new(
             SERVICE_TYPE,

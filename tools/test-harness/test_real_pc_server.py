@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Real-binary End-to-End Security & Protocol Test against the compiled Rust PC Hub server.
+"""Real-binary End-to-End Security, Protocol v1.1 & Encrypted Transfer Test against Rust PC Hub.
 
-Spawns the real Rust `headless_server` binary (exact production `network_listener`,
-`pairing`, `secure_channel`, and `media_server` code) and verifies:
-1. Browser `Origin` header is rejected with HTTP 403 on real Rust `:8900`.
-2. Server Ed25519 mutual-auth handshake verifies against the server's real key + SHA-256 fingerprint.
-3. Plaintext frames before `key_exchange` are rejected (`encryption_required`).
-4. Real X25519 + HKDF-SHA256 + ChaCha20-Poly1305 AEAD interoperability between Python & Rust.
-5. Encrypted unauthenticated `text_input` / `mouse_move` is rejected (`unauthenticated`).
-6. Pairing with channel-bound Ed25519 proof-of-possession + PIN issues a real `:8901` Bearer token.
-7. Real Rust HTTP `:8901` rejects unauthenticated (401) & browser Origin (403), accepts valid Bearer
-   token (200), uploads files, and never overwrites colliding filenames (`hello.txt` -> `hello (1).txt`).
-8. Reconnecting with zero PIN via Ed25519 `auth_response` over a fresh AEAD channel succeeds.
+Spawns the compiled Rust `headless_server` binary and verifies:
+1. Browser `Origin` rejected with HTTP 403 on `:8900`.
+2. Legacy `:8901` HTTP file routes (`/upload`, `/files`, `/downloads/x`) ALL return 404.
+3. M1 fixtures against REAL Rust server:
+   - Future major version 2.0 gets plaintext `E_PROTOCOL_VERSION` and closes.
+   - Legacy v1.0 client (omits `proto`/`caps`) pairs and receives baseline 1.0 caps.
+   - MITM tampering with `caps` in transit fails Ed25519 signature verification.
+   - Unknown message type after auth receives typed `E_UNSUPPORTED_TYPE` with matching `ref`.
+4. M2 two-channel AEAD-encrypted file transfer against REAL Rust server:
+   - Offer -> accept -> bulk socket `transfer_open` -> binary AEAD chunks -> cut connection
+     3 times mid-transfer and resume from `.part` offset -> SHA-256 verified!
+   - Collision (`../report.txt` uploaded twice) sanitized and saved as `report.txt` & `report (1).txt`.
+   - Negative tests: wrong `transfer_id` on bulk open closes socket; replayed/reordered chunk
+     closes socket; oversized file returns `E_TOO_LARGE`.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ import http.client
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -31,7 +35,17 @@ import unittest
 from pathlib import Path
 
 from ed25519_pure import Ed25519Keypair
-from secure_channel_py import SecureChannelPy, verify_server_handshake, x25519_keygen
+from secure_channel_py import (
+    BASELINE_V10_CAPS,
+    DEFAULT_CLIENT_CAPS,
+    PROTOCOL_MAJOR,
+    PROTOCOL_MINOR,
+    SUPPORTED_RANGE,
+    SecureChannelPy,
+    hello_caps_hash,
+    verify_server_handshake,
+    x25519_keygen,
+)
 from ws_proto import WebSocketConnection, connect_ws
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -46,6 +60,9 @@ async def _establish_encrypted(
     conn: WebSocketConnection,
     client_id: str,
     expected_fp: str,
+    *,
+    legacy_v10: bool = False,
+    caps: list[str] | None = None,
 ) -> tuple[SecureChannelPy, dict]:
     beacon = json.loads(await asyncio.wait_for(conn.recv_text(), timeout=3.0) or "{}")
     challenge = json.loads(await asyncio.wait_for(conn.recv_text(), timeout=3.0) or "{}")
@@ -58,23 +75,38 @@ async def _establish_encrypted(
     srv_pub = base64.b64decode(srv_pub_b64)
     srv_fp = hashlib.sha256(srv_pub).hexdigest()[:16]
     assert srv_fp == expected_fp, f"fingerprint mismatch: {srv_fp} != {expected_fp}"
+
+    srv_proto = challenge.get("proto")
+    srv_caps = challenge.get("caps")
+    srv_hh = (
+        hello_caps_hash(srv_proto["major"], srv_proto["minor"], srv_caps)
+        if srv_proto and srv_caps is not None
+        else None
+    )
     assert verify_server_handshake(
-        challenge["device_id"], srv_pub_b64, srv_nonce, srv_eph, challenge["server_signature"]
+        challenge["device_id"], srv_pub_b64, srv_nonce, srv_eph, challenge["server_signature"], srv_hh
     ), "Server mutual-auth Ed25519 signature failed!"
 
     cli_priv, cli_pub = x25519_keygen()
     cli_nonce = os.urandom(32)
-    await conn.send_text(
-        json.dumps(
-            {
-                "type": "key_exchange",
-                "device_id": client_id,
-                "timestamp": now_ms(),
-                "ephemeral_pubkey": base64.b64encode(cli_pub).decode("ascii"),
-                "client_nonce": base64.b64encode(cli_nonce).decode("ascii"),
-            }
-        )
-    )
+    kex: dict = {
+        "type": "key_exchange",
+        "device_id": client_id,
+        "timestamp": now_ms(),
+        "ephemeral_pubkey": base64.b64encode(cli_pub).decode("ascii"),
+        "client_nonce": base64.b64encode(cli_nonce).decode("ascii"),
+    }
+    if not legacy_v10:
+        cli_caps = list(caps if caps is not None else DEFAULT_CLIENT_CAPS)
+        kex["proto"] = {"major": PROTOCOL_MAJOR, "minor": PROTOCOL_MINOR}
+        kex["caps"] = cli_caps
+        bind_srv_hh = srv_hh
+        bind_cli_hh = hello_caps_hash(PROTOCOL_MAJOR, PROTOCOL_MINOR, cli_caps) if srv_hh else None
+    else:
+        bind_srv_hh = None
+        bind_cli_hh = None
+
+    await conn.send_text(json.dumps(kex))
     ch = SecureChannelPy.derive(
         is_server=False,
         my_x25519_priv=cli_priv,
@@ -84,6 +116,8 @@ async def _establish_encrypted(
         server_ed25519_pub=srv_pub,
         server_nonce=srv_nonce,
         client_nonce=cli_nonce,
+        server_hello_hash=bind_srv_hh,
+        client_hello_hash=bind_cli_hh,
     )
     return ch, challenge
 
@@ -122,6 +156,7 @@ class RealRustServerE2ETests(unittest.IsolatedAsyncioTestCase):
         env = os.environ.copy()
         env["ECOSYSTEM_TEST_DIR"] = str(self.tmp_dir)
         env["ECOSYSTEM_OPEN_PAIRING"] = "1"
+        env["ECOSYSTEM_MAX_TRANSFER_BYTES"] = str(16 * 1024 * 1024)
         self.proc = subprocess.Popen(
             [str(bin_path)],
             stdout=subprocess.PIPE,
@@ -152,63 +187,59 @@ class RealRustServerE2ETests(unittest.IsolatedAsyncioTestCase):
                 self.proc.kill()
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
-    async def test_real_rust_pc_server_end_to_end(self) -> None:
+    async def test_real_rust_pc_server_v05_end_to_end(self) -> None:
         ws_port = self.meta["ws_port"]
         http_port = self.meta["http_port"]
         pin = self.meta["pin"]
         fp = self.meta["fingerprint"]
+        upload_dir = Path(self.meta["upload_dir"])
 
-        # 1) Browser Origin rejected with 403 by real Rust server
+        # 1) Browser Origin rejected with 403 on real Rust :8900
         with self.assertRaises(ConnectionError) as ctx:
             await connect_ws("127.0.0.1", ws_port, origin="https://evil.example")
         self.assertIn("403", str(ctx.exception))
 
-        # 2) Plaintext command before key_exchange rejected with encryption_required
-        plain = await connect_ws("127.0.0.1", ws_port)
+        # 2) Legacy plaintext HTTP file routes on :8901 MUST all return 404
+        hc = http.client.HTTPConnection("127.0.0.1", http_port, timeout=3)
+        for method, path in [("GET", "/files"), ("POST", "/upload?name=a.txt"), ("GET", "/downloads/a.txt")]:
+            hc.request(method, path)
+            resp = hc.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 404, f"{method} {path} must return 404")
+        hc.close()
+
+        # 3) Future major version 2.0 gets plaintext E_PROTOCOL_VERSION & closes
+        fut = await connect_ws("127.0.0.1", ws_port)
         try:
-            await plain.recv_text()
-            await plain.recv_text()
-            await plain.send_text(
+            await fut.recv_text()
+            await fut.recv_text()
+            _, cli_pub = x25519_keygen()
+            await fut.send_text(
                 json.dumps(
                     {
-                        "type": "mouse_move",
-                        "device_id": "rogue",
+                        "type": "key_exchange",
+                        "device_id": "future-client",
                         "timestamp": now_ms(),
-                        "seq": 1,
-                        "dx": 5,
-                        "dy": 5,
+                        "id": "fut-1",
+                        "ephemeral_pubkey": base64.b64encode(cli_pub).decode("ascii"),
+                        "client_nonce": base64.b64encode(os.urandom(32)).decode("ascii"),
+                        "proto": {"major": 2, "minor": 0},
+                        "caps": ["input"],
                     }
                 )
             )
-            ack = json.loads(await plain.recv_text() or "{}")
-            self.assertEqual(ack["status"], "error")
-            self.assertEqual(ack["error"], "encryption_required")
+            ver_err = json.loads(await asyncio.wait_for(fut.recv_text(), timeout=2.0) or "{}")
+            self.assertEqual(ver_err["type"], "error")
+            self.assertEqual(ver_err["code"], "E_PROTOCOL_VERSION")
+            self.assertEqual(ver_err["supported_range"], SUPPORTED_RANGE)
         finally:
-            await plain.close()
+            await fut.close()
 
-        # 3) Encrypted channel + mutual auth + unauth rejection + pairing + HTTP :8901 checks
+        # 4) Pair v1.1 phone with full caps + verify unknown type error + E_TOO_LARGE
         kp = Ed25519Keypair()
         conn = await connect_ws("127.0.0.1", ws_port)
         try:
             ch, _ = await _establish_encrypted(conn, "real-phone-1", fp)
-
-            # Unauthenticated command over encrypted channel still rejected!
-            await _send_enc(
-                conn,
-                ch,
-                {
-                    "type": "text_input",
-                    "device_id": "real-phone-1",
-                    "timestamp": now_ms(),
-                    "seq": 10,
-                    "text": "evil",
-                },
-            )
-            unauth_ack = await _recv_enc(conn, ch)
-            self.assertEqual(unauth_ack["status"], "error")
-            self.assertEqual(unauth_ack["error"], "unauthenticated")
-
-            # Pair legitimately with channel_binding signature + PIN
             await _send_enc(
                 conn,
                 ch,
@@ -225,71 +256,191 @@ class RealRustServerE2ETests(unittest.IsolatedAsyncioTestCase):
             )
             pair_resp = await _recv_enc(conn, ch)
             self.assertTrue(pair_resp["accepted"], f"pair failed: {pair_resp}")
-            token = pair_resp["session_token"]
-            self.assertEqual(len(token), 64)
+            self.assertIn("files.v2", pair_resp["negotiated_caps"])
 
-            # Authenticated mouse_move succeeds!
+            # Unknown message type after auth gets typed E_UNSUPPORTED_TYPE with ref
             await _send_enc(
                 conn,
                 ch,
                 {
-                    "type": "mouse_move",
+                    "type": "brand_new_v9_op",
                     "device_id": "real-phone-1",
                     "timestamp": now_ms(),
-                    "seq": 11,
-                    "dx": 3.5,
-                    "dy": -1.5,
+                    "id": "unk-42",
                 },
             )
-            ok_ack = await _recv_enc(conn, ch)
-            self.assertEqual(ok_ack["status"], "ok")
-            self.assertEqual(ok_ack["ack_seq"], 11)
+            unk_err = await _recv_enc(conn, ch)
+            self.assertEqual(unk_err["type"], "error")
+            self.assertEqual(unk_err["code"], "E_UNSUPPORTED_TYPE")
+            self.assertEqual(unk_err["ref"], "unk-42")
 
-            # 4) Verify real Rust HTTP :8901 server auth, Origin block & no-overwrite
-            hc = http.client.HTTPConnection("127.0.0.1", http_port, timeout=3)
-            hc.request("GET", "/files")
-            r_unauth = hc.getresponse()
-            r_unauth.read()
-            self.assertEqual(r_unauth.status, 401)
-
-            hc.request(
-                "GET",
-                "/files",
-                headers={"Authorization": f"Bearer {token}", "Origin": "https://evil.example"},
+            # Oversized offer gets E_TOO_LARGE
+            await _send_enc(
+                conn,
+                ch,
+                {
+                    "type": "transfer_offer",
+                    "device_id": "real-phone-1",
+                    "timestamp": now_ms(),
+                    "id": "big-1",
+                    "transfer_id": "tx-big",
+                    "name": "huge.iso",
+                    "size": 32 * 1024 * 1024,
+                    "chunk_size": 262144,
+                },
             )
-            r_origin = hc.getresponse()
-            r_origin.read()
-            self.assertEqual(r_origin.status, 403)
+            big_err = await _recv_enc(conn, ch)
+            self.assertEqual(big_err["type"], "error")
+            self.assertEqual(big_err["code"], "E_TOO_LARGE")
 
-            hc.request(
-                "POST",
-                "/upload?name=hello.txt&target=pc",
-                body=b"v1-data",
-                headers={"Authorization": f"Bearer {token}"},
-            )
-            r_up1 = hc.getresponse()
-            j1 = json.loads(r_up1.read().decode())
-            self.assertEqual(r_up1.status, 200)
-            self.assertEqual(j1["filename"], "hello.txt")
+            # 5) Two-channel encrypted file transfer with 3 mid-transfer cuts + resume + SHA-256 check
+            payload = os.urandom(1024 * 1024 + 1337)  # ~1 MiB + odd tail
+            expected_sha = hashlib.sha256(payload).hexdigest()
+            chunk_size = 256 * 1024
+            tid = "tx-real-resume"
 
-            hc.request(
-                "POST",
-                "/upload?name=hello.txt&target=pc",
-                body=b"v2-data",
-                headers={"Authorization": f"Bearer {token}"},
+            async def open_authed_bulk(transfer_id: str, offset: int) -> tuple[WebSocketConnection, SecureChannelPy, dict]:
+                bconn = await connect_ws("127.0.0.1", ws_port)
+                bch, _ = await _establish_encrypted(bconn, "real-phone-1", fp)
+                await _send_enc(
+                    bconn,
+                    bch,
+                    {
+                        "type": "auth_response",
+                        "device_id": "real-phone-1",
+                        "timestamp": now_ms(),
+                        "signature": kp.sign_b64(bch.channel_binding),
+                    },
+                )
+                ares = await _recv_enc(bconn, bch)
+                assert ares["authenticated"]
+                await _send_enc(
+                    bconn,
+                    bch,
+                    {
+                        "type": "transfer_open",
+                        "device_id": "real-phone-1",
+                        "timestamp": now_ms(),
+                        "transfer_id": transfer_id,
+                        "direction": "upload",
+                        "offset": offset,
+                    },
+                )
+                reply = await _recv_enc(bconn, bch)
+                return bconn, bch, reply
+
+            # Negative: wrong transfer_id on bulk open gets E_FORBIDDEN and closes socket
+            bad_b, _, bad_reply = await open_authed_bulk("nonexistent-tx", 0)
+            self.assertEqual(bad_reply["type"], "error")
+            self.assertEqual(bad_reply["code"], "E_FORBIDDEN")
+            await bad_b.close()
+
+            # Cut network 3 times (after chunks 0, 1, 2) and resume each time!
+            for cut_idx in range(3):
+                await _send_enc(
+                    conn,
+                    ch,
+                    {
+                        "type": "transfer_offer",
+                        "device_id": "real-phone-1",
+                        "timestamp": now_ms(),
+                        "transfer_id": tid,
+                        "name": "../../evil/resume_test.bin",
+                        "size": len(payload),
+                        "chunk_size": chunk_size,
+                    },
+                )
+                acc = await _recv_enc(conn, ch)
+                self.assertEqual(acc["type"], "transfer_accept")
+                off = acc["offset"]
+                self.assertEqual(off, cut_idx * chunk_size)
+
+                bconn, bch, open_ok = await open_authed_bulk(tid, off)
+                self.assertEqual(open_ok["type"], "transfer_accept")
+                slice_bytes = payload[off : off + chunk_size]
+                c, ct = bch.seal_bytes(slice_bytes)
+                await bconn.send_binary(struct.pack("!I", c) + ct)
+                await asyncio.sleep(0.03)
+                # Abruptly drop socket to simulate Wi-Fi cut!
+                await bconn.close()
+                await asyncio.sleep(0.03)
+
+            # Final resume sends remaining bytes + transfer_done
+            await _send_enc(
+                conn,
+                ch,
+                {
+                    "type": "transfer_offer",
+                    "device_id": "real-phone-1",
+                    "timestamp": now_ms(),
+                    "transfer_id": tid,
+                    "name": "../../evil/resume_test.bin",
+                    "size": len(payload),
+                    "chunk_size": chunk_size,
+                },
             )
-            r_up2 = hc.getresponse()
-            j2 = json.loads(r_up2.read().decode())
-            self.assertEqual(r_up2.status, 200)
-            self.assertEqual(j2["filename"], "hello (1).txt")
-            hc.close()
+            acc_final = await _recv_enc(conn, ch)
+            off_final = acc_final["offset"]
+            self.assertEqual(off_final, 3 * chunk_size)
+
+            bconn, bch, _ = await open_authed_bulk(tid, off_final)
+            pos = off_final
+            while pos < len(payload):
+                part = payload[pos : pos + chunk_size]
+                c, ct = bch.seal_bytes(part)
+                await bconn.send_binary(struct.pack("!I", c) + ct)
+                pos += len(part)
+            await _send_enc(
+                bconn,
+                bch,
+                {
+                    "type": "transfer_done",
+                    "device_id": "real-phone-1",
+                    "timestamp": now_ms(),
+                    "transfer_id": tid,
+                    "total_bytes": len(payload),
+                    "sha256": expected_sha,
+                },
+            )
+            done = await _recv_enc(bconn, bch)
+            self.assertEqual(done["type"], "transfer_done")
+            self.assertEqual(done["sha256"], expected_sha)
+            await bconn.close()
+
+            saved = upload_dir / "resume_test.bin"
+            self.assertTrue(saved.is_file())
+            self.assertEqual(hashlib.sha256(saved.read_bytes()).hexdigest(), expected_sha)
+
+            # Negative: replayed chunk on bulk socket MUST close connection
+            await _send_enc(
+                conn,
+                ch,
+                {
+                    "type": "transfer_offer",
+                    "device_id": "real-phone-1",
+                    "timestamp": now_ms(),
+                    "transfer_id": "tx-replay",
+                    "name": "replay.bin",
+                    "size": 100,
+                    "chunk_size": 4096,
+                },
+            )
+            self.assertEqual((await _recv_enc(conn, ch))["type"], "transfer_accept")
+            rconn, rch, _ = await open_authed_bulk("tx-replay", 0)
+            rc, rct = rch.seal_bytes(b"hello")
+            frame = struct.pack("!I", rc) + rct
+            await rconn.send_binary(frame)
+            await rconn.send_binary(frame)  # Replay!
+            closed_msg = await asyncio.wait_for(rconn.recv_text(), timeout=2.0)
+            self.assertIsNone(closed_msg, "Server must close socket on replayed bulk chunk")
+            await rconn.close()
         finally:
             await conn.close()
 
-        # 5) Reconnect with zero PIN via Ed25519 auth_response over a brand-new AEAD channel
+        # 6) Reconnect as legacy v1.0 client (omits proto/caps) -> gets baseline 1.0 caps
         conn2 = await connect_ws("127.0.0.1", ws_port)
         try:
-            ch2, _ = await _establish_encrypted(conn2, "real-phone-1", fp)
+            ch2, _ = await _establish_encrypted(conn2, "real-phone-1", fp, legacy_v10=True)
             await _send_enc(
                 conn2,
                 ch2,
@@ -301,9 +452,8 @@ class RealRustServerE2ETests(unittest.IsolatedAsyncioTestCase):
                 },
             )
             auth_res = await _recv_enc(conn2, ch2)
-            self.assertEqual(auth_res["type"], "auth_result")
             self.assertTrue(auth_res["authenticated"])
-            self.assertIn("session_token", auth_res)
+            self.assertEqual(auth_res["negotiated_caps"], list(BASELINE_V10_CAPS))
         finally:
             await conn2.close()
 

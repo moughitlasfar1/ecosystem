@@ -1,13 +1,15 @@
 //! Headless real PC Hub server binary for live end-to-end security & protocol tests.
-//! Runs the exact production `network_listener`, `pairing`, `secure_channel`, and `media_server`
-//! modules on ephemeral `127.0.0.1` ports without requiring a Wayland/X11 GUI session.
+//! Runs the exact production `network_listener`, `pairing`, `secure_channel`, `transfer`,
+//! and cast-only `media_server` modules on ephemeral `127.0.0.1` ports.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use pc_client_lib::media_server::{build_media_router, MediaRegistry, MediaServerState, MAX_UPLOAD_BYTES};
+use pc_client_lib::media_server::{build_media_router, MediaRegistry, MediaServerState};
 use pc_client_lib::network_listener::{serve_ecosystem_listener, ServiceState};
 use pc_client_lib::pairing::{PairingManager, SessionTokenStore};
+use pc_client_lib::transfer::{TransferManager, DEFAULT_MAX_TRANSFER_BYTES};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -22,8 +24,12 @@ async fn main() {
     let _ = std::fs::create_dir_all(&cfg_dir);
     let _ = std::fs::create_dir_all(&upload_dir);
 
+    let max_bytes: u64 = std::env::var("ECOSYSTEM_MAX_TRANSFER_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_MAX_TRANSFER_BYTES);
+
     let pairing = Arc::new(PairingManager::new_in_dir(cfg_dir));
-    // Auto-approve interactive confirmation prompt in headless E2E mode (interactive prompt is tested in Rust unit tests)
     pairing.set_require_confirmation(false);
     let pin = if std::env::var("ECOSYSTEM_OPEN_PAIRING").as_deref() == Ok("1") {
         pairing.enable_pairing_mode(120)
@@ -32,6 +38,8 @@ async fn main() {
     };
 
     let sessions = Arc::new(SessionTokenStore::new());
+    let transfers = Arc::new(TransferManager::new(upload_dir.clone(), max_bytes));
+    let media_registry = MediaRegistry::default();
     let (outbound_tx, _) = broadcast::channel::<String>(64);
 
     let ws_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
@@ -46,19 +54,21 @@ async fn main() {
         ws_port,
         Arc::clone(&pairing),
         Arc::clone(&sessions),
+        Arc::clone(&transfers),
+        media_registry.clone(),
         outbound_tx,
     ));
 
     let http_router = build_media_router(MediaServerState {
-        registry: MediaRegistry::default(),
-        pairing: Arc::clone(&pairing),
-        sessions: Arc::clone(&sessions),
-        upload_dir,
-        max_upload_bytes: MAX_UPLOAD_BYTES,
+        registry: media_registry,
     });
 
     tokio::spawn(async move {
-        let _ = axum::serve(http_listener, http_router).await;
+        let _ = axum::serve(
+            http_listener,
+            http_router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
     });
 
     let ready = serde_json::json!({
@@ -68,6 +78,7 @@ async fn main() {
         "fingerprint": pairing.fingerprint(),
         "public_key": pairing.public_key_b64(),
         "pin": pin,
+        "upload_dir": upload_dir.to_string_lossy(),
     });
     println!("HEADLESS_READY {}", ready);
 

@@ -50,6 +50,9 @@ class WebSocketConnection:
     async def send_text(self, text: str) -> None:
         await self._send_frame(OP_TEXT, text.encode("utf-8"))
 
+    async def send_binary(self, data: bytes) -> None:
+        await self._send_frame(OP_BINARY, data)
+
     async def send_pong(self, payload: bytes = b"") -> None:
         await self._send_frame(OP_PONG, payload)
 

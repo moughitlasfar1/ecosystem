@@ -1,0 +1,78 @@
+{
+  "description": "Shared Ecosystem v0.5.0 known-answer vectors for Rust, Dart, Kotlin, and Python.",
+  "server_device_id": "pc-vector-001",
+  "server_ed25519_seed_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+  "server_ed25519_pub_hex": "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664",
+  "server_ed25519_pub_b64": "ebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ=",
+  "server_fingerprint": "65b60673d6ed884b",
+  "server_x25519_priv_hex": "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
+  "server_x25519_pub_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+  "client_x25519_priv_hex": "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb",
+  "client_x25519_pub_hex": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+  "server_nonce_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+  "client_nonce_hex": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf",
+  "server_proto": {
+    "major": 1,
+    "minor": 1
+  },
+  "server_caps": [
+    "cast",
+    "clipboard",
+    "files.v2",
+    "input",
+    "notifications",
+    "tv_adb"
+  ],
+  "client_proto": {
+    "major": 1,
+    "minor": 1
+  },
+  "client_caps": [
+    "cast",
+    "clipboard",
+    "files.v2",
+    "input",
+    "notifications"
+  ],
+  "server_hello_canonical": "{\"caps\":[\"cast\",\"clipboard\",\"files.v2\",\"input\",\"notifications\",\"tv_adb\"],\"proto\":{\"major\":1,\"minor\":1}}",
+  "server_hello_hash_hex": "aee01d5aa7da20e00fdf55130342f1b4e1a8efc3d88938a827914fd1e0a9ddf5",
+  "client_hello_canonical": "{\"caps\":[\"cast\",\"clipboard\",\"files.v2\",\"input\",\"notifications\"],\"proto\":{\"major\":1,\"minor\":1}}",
+  "client_hello_hash_hex": "62a16d3a9ed2b0b7466957e984ae7ff69772fe97577adb3e129d11219c0ae99c",
+  "server_transcript_v11_hex": "65636f73797374656d2d76322d7372767c70632d766563746f722d3030317ca0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6aaee01d5aa7da20e00fdf55130342f1b4e1a8efc3d88938a827914fd1e0a9ddf5",
+  "server_signature_v11_b64": "Myc2AMep/mrPza/F/C88EH8v6DvHm15BY7d8l3Fv2i6mHANDRw9yc2+HSNOSgDRq31lcdX4NxH6cGIR9PdbNCA==",
+  "shared_secret_hex": "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742",
+  "c2s_key_hex": "2aac41eee99917132e2af4aaf7e215acca8b387c5f148ddfadfc80e0698aa1f6",
+  "s2c_key_hex": "8e1457e1e22bc8bb2f18f9fd8bb7bc5066ad021eee3f7b731939952c201c0065",
+  "channel_binding_v11_hex": "bb88419ddfe3e21993aa75da12c491c1789fdf9a1f91048befd158fc7c08d162",
+  "short_auth_code_v11": "269085",
+  "channel_binding_v10_hex": "cdedfc45b7c0672c6b0ae0fdcc11ec8dedd6cecfe7c6783c98bef0d29041f5ad",
+  "short_auth_code_v10": "925893",
+  "c2s_frames": [
+    {
+      "counter": 0,
+      "plaintext_utf8": "hello counter zero",
+      "ciphertext_hex": "a77a5564a8ebdad4e109101a404b87aaf084db8f9520db95b6253857d62423c8be9d",
+      "ciphertext_b64": "p3pVZKjr2tThCRAaQEuHqvCE24+VINuVtiU4V9YkI8i+nQ=="
+    },
+    {
+      "counter": 1,
+      "plaintext_utf8": "chunk counter one",
+      "ciphertext_hex": "49526113356ce0ac7e15564a5b8c34dd5fa9548f3d2f2c1b05547daac7062e5fd7",
+      "ciphertext_b64": "SVJhEzVs4Kx+FVZKW4w03V+pVI89LywbBVR9qscGLl/X"
+    }
+  ],
+  "s2c_frames": [
+    {
+      "counter": 0,
+      "plaintext_utf8": "server reply zero",
+      "ciphertext_hex": "d7d46b00eb259d2c79d24591adeb1478af676ee69e5d44a532a46a082a9ead34dd",
+      "ciphertext_b64": "19RrAOslnSx50kWRresUeK9nbuaeXUSlMqRqCCqerTTd"
+    },
+    {
+      "counter": 1,
+      "plaintext_hex": "000102030405060708090a0b0c0d0e0f",
+      "ciphertext_hex": "c827499331aecf02fc5d2fbd7184dfe22df190d7e40f3025ff8f1ad51b86af0c",
+      "ciphertext_b64": "yCdJkzGuzwL8XS+9cYTf4i3xkNfkDzAl/48a1RuGrww="
+    }
+  ]
+}
