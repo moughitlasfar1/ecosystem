@@ -144,6 +144,9 @@ def check_sync(
         "transfer_progress",
         "transfer_cancel",
         "transfer_done",
+        "handoff_activity",
+        "notification_action",
+        "media_control",
         "error",
     }
     dart_events = set(re.findall(r"type:\s*'([a-z_]+)'", dart_src))

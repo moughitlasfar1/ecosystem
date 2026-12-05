@@ -18,7 +18,10 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::clipboard_watcher;
+use crate::desktop_notify;
 use crate::media_server::MediaRegistry;
+use crate::mpris_bridge::{self, MediaStateInfo};
 use crate::pairing::{
     generate_challenge_nonce, FileConsentMode, PairingManager, SessionTokenStore,
 };
@@ -34,6 +37,7 @@ use crate::tv_adb_bridge::{self, DeviceCommand, DeviceTarget};
 use crate::wayland_ei::{self, WaylandEiDriver};
 
 const MAX_RECENT_NOTIFICATIONS: usize = 25;
+const MAX_RECENT_HANDOFFS: usize = 10;
 /// Maximum WebSocket control/bulk message size (1 MiB, explicitly capped below tungstenite's 64 MiB default).
 pub const MAX_WS_MESSAGE_BYTES: usize = 1024 * 1024;
 /// Maximum concurrent unauthenticated sockets allowed at once.
@@ -50,6 +54,18 @@ pub struct MirroredNotification {
     pub title: String,
     pub body: String,
     pub category: String,
+    pub timestamp: u64,
+    pub can_reply: bool,
+    pub reply_label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HandoffItem {
+    pub device_id: String,
+    pub activity_type: String,
+    pub url: Option<String>,
+    pub title: Option<String>,
+    pub text: Option<String>,
     pub timestamp: u64,
 }
 
@@ -86,6 +102,9 @@ pub struct ServiceState {
     pub pre_auth_timeout: Duration,
     pub outbound_tx: broadcast::Sender<String>,
     pub notifications: Mutex<VecDeque<MirroredNotification>>,
+    pub handoffs: Mutex<VecDeque<HandoffItem>>,
+    pub current_media: Arc<Mutex<Option<MediaStateInfo>>>,
+    pub native_notify: bool,
 }
 
 pub fn detect_display_backend() -> String {
@@ -333,6 +352,9 @@ impl ServiceState {
             pre_auth_timeout: Duration::from_secs(PRE_AUTH_DEADLINE_SECS),
             outbound_tx,
             notifications: Mutex::new(VecDeque::with_capacity(MAX_RECENT_NOTIFICATIONS)),
+            handoffs: Mutex::new(VecDeque::with_capacity(MAX_RECENT_HANDOFFS)),
+            current_media: Arc::new(Mutex::new(None)),
+            native_notify: true,
         }
     }
 
@@ -369,6 +391,9 @@ impl ServiceState {
             pre_auth_timeout: Duration::from_secs(PRE_AUTH_DEADLINE_SECS),
             outbound_tx,
             notifications: Mutex::new(VecDeque::with_capacity(MAX_RECENT_NOTIFICATIONS)),
+            handoffs: Mutex::new(VecDeque::with_capacity(MAX_RECENT_HANDOFFS)),
+            current_media: Arc::new(Mutex::new(None)),
+            native_notify: false,
         }
     }
 
@@ -406,6 +431,9 @@ impl ServiceState {
             pre_auth_timeout: Duration::from_secs(PRE_AUTH_DEADLINE_SECS),
             outbound_tx,
             notifications: Mutex::new(VecDeque::with_capacity(MAX_RECENT_NOTIFICATIONS)),
+            handoffs: Mutex::new(VecDeque::with_capacity(MAX_RECENT_HANDOFFS)),
+            current_media: Arc::new(Mutex::new(None)),
+            native_notify: false,
         };
         (state, input_rx, adb_rx)
     }
@@ -421,10 +449,33 @@ impl ServiceState {
             .unwrap_or_default()
     }
 
+    pub fn remove_notification(&self, notification_id: &str) {
+        if let Ok(mut q) = self.notifications.lock() {
+            q.retain(|item| item.notification_id != notification_id);
+        }
+    }
+
     pub fn clear_notifications(&self) {
         if let Ok(mut q) = self.notifications.lock() {
             q.clear();
         }
+    }
+
+    pub fn list_handoffs(&self) -> Vec<HandoffItem> {
+        self.handoffs
+            .lock()
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_handoffs(&self) {
+        if let Ok(mut q) = self.handoffs.lock() {
+            q.clear();
+        }
+    }
+
+    pub fn current_media(&self) -> Option<MediaStateInfo> {
+        self.current_media.lock().ok().and_then(|g| g.clone())
     }
 }
 
@@ -1440,16 +1491,18 @@ async fn process_envelope_async(
                     let _ = state.input_tx.send(InputCommand::TextInput { text });
                 }
 
-                EcosystemEvent::ClipboardSync { payload, .. } => {
-                    if let Ok(mut last_remote) = state.last_remote_clipboard.lock() {
-                        *last_remote = Some(payload.clone());
-                    }
-                    if let Ok(mut guard) = state.clipboard.lock() {
-                        if let Some(ref mut clipboard) = *guard {
-                            let _ = clipboard.set_text(payload);
-                            println!("[Ecosystem] Synced remote payload to PC clipboard");
-                        }
-                    }
+                EcosystemEvent::ClipboardSync {
+                    mime_type,
+                    payload,
+                    content_hash,
+                } => {
+                    clipboard_watcher::apply_remote_clipboard(
+                        &state.clipboard,
+                        &state.last_remote_clipboard,
+                        &mime_type,
+                        &payload,
+                        content_hash.as_deref(),
+                    );
                 }
 
                 EcosystemEvent::KeyAction { key } => {
@@ -1483,6 +1536,8 @@ async fn process_envelope_async(
                     body,
                     category,
                     dismissed,
+                    can_reply,
+                    reply_label,
                 } => {
                     if let Ok(mut q) = state.notifications.lock() {
                         if dismissed {
@@ -1493,18 +1548,92 @@ async fn process_envelope_async(
                                 q.pop_back();
                             }
                             q.push_front(MirroredNotification {
-                                notification_id,
-                                device_id: source_device_id,
+                                notification_id: notification_id.clone(),
+                                device_id: source_device_id.clone(),
                                 package_name,
                                 app_name: app_name.clone(),
                                 title: title.clone(),
                                 body: body.clone(),
                                 category,
                                 timestamp,
+                                can_reply,
+                                reply_label,
                             });
                             println!("[Ecosystem][Notify] {}: {} - {}", app_name, title, body);
+                            if state.native_notify {
+                                desktop_notify::notify_phone_alert(
+                                    app_name,
+                                    title,
+                                    body,
+                                    notification_id,
+                                    state.device_id.clone(),
+                                    state.outbound_tx.clone(),
+                                );
+                            }
                         }
                     }
+                    let _ = state.outbound_tx.send(raw_json.to_string());
+                }
+
+                EcosystemEvent::HandoffActivity {
+                    activity_type,
+                    url,
+                    title,
+                    text,
+                    auto_open,
+                } => {
+                    if let Some(ref u) = url {
+                        if !desktop_notify::is_safe_web_url(u) {
+                            return Some(WireEnvelope::error_reply(
+                                &state.device_id,
+                                E_BAD_REQUEST,
+                                "Only http:// and https:// URLs are allowed for handoff",
+                                msg_id,
+                                false,
+                            ));
+                        }
+                    }
+                    let item = HandoffItem {
+                        device_id: source_device_id.clone(),
+                        activity_type: activity_type.clone(),
+                        url: url.clone(),
+                        title: title.clone(),
+                        text: text.clone(),
+                        timestamp,
+                    };
+                    if let Ok(mut q) = state.handoffs.lock() {
+                        if q.len() >= MAX_RECENT_HANDOFFS {
+                            q.pop_back();
+                        }
+                        q.push_front(item);
+                    }
+                    if let Some(u) = url {
+                        println!("[Ecosystem][Handoff] Received URL from {}: {}", source_device_id, u);
+                        if state.native_notify {
+                            desktop_notify::notify_handoff_url(
+                                title.unwrap_or_default(),
+                                u,
+                                auto_open,
+                            );
+                        }
+                    } else if let Some(t) = text {
+                        clipboard_watcher::apply_remote_clipboard(
+                            &state.clipboard,
+                            &state.last_remote_clipboard,
+                            "text/plain",
+                            &t,
+                            None,
+                        );
+                    }
+                }
+
+                EcosystemEvent::MediaControl { action, volume } => {
+                    if let Err(err) = mpris_bridge::handle_media_control(&action, volume) {
+                        eprintln!("[Ecosystem][MPRIS] control '{}' failed: {}", action, err);
+                    }
+                }
+
+                EcosystemEvent::NotificationAction { .. } | EcosystemEvent::MediaState { .. } => {
                     let _ = state.outbound_tx.send(raw_json.to_string());
                 }
 
@@ -1609,6 +1738,9 @@ async fn process_envelope_async(
                                 total_bytes,
                                 saved_path.display()
                             );
+                            if state.native_notify {
+                                desktop_notify::notify_file_received(saved_name, saved_path);
+                            }
                             return Some(
                                 WireEnvelope::new(
                                     state.device_id.clone(),

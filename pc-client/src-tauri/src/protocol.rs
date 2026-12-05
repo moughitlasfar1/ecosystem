@@ -19,8 +19,11 @@ pub const BASELINE_V10_CAPS: &[&str] = &["cast", "clipboard", "input"];
 pub const DEFAULT_PC_CAPS: &[&str] = &[
     "cast",
     "clipboard",
+    "clipboard_image",
     "files.v2",
+    "handoff",
     "input",
+    "media_control",
     "notifications",
     "tv_adb",
 ];
@@ -116,6 +119,8 @@ pub enum EcosystemEvent {
         #[serde(default = "default_mime_type")]
         mime_type: String,
         payload: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        content_hash: Option<String>,
     },
 
     #[serde(rename = "key_action")]
@@ -219,6 +224,10 @@ pub enum EcosystemEvent {
         category: String,
         #[serde(default)]
         dismissed: bool,
+        #[serde(default)]
+        can_reply: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reply_label: Option<String>,
     },
 
     #[serde(rename = "launch_app")]
@@ -270,6 +279,51 @@ pub enum EcosystemEvent {
         transfer_id: String,
         total_bytes: u64,
         sha256: String,
+    },
+
+    #[serde(rename = "handoff_activity")]
+    HandoffActivity {
+        activity_type: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default)]
+        auto_open: bool,
+    },
+
+    #[serde(rename = "notification_action")]
+    NotificationAction {
+        notification_id: String,
+        action: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reply_text: Option<String>,
+    },
+
+    #[serde(rename = "media_state")]
+    MediaState {
+        player: String,
+        status: String,
+        title: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        artist: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        album: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        volume: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        can_next: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        can_prev: Option<bool>,
+    },
+
+    #[serde(rename = "media_control")]
+    MediaControl {
+        action: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        volume: Option<f32>,
     },
 
     #[serde(rename = "error")]

@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ecosystem.local/proto/continuity.json",
+  "title": "EcosystemContinuityMessage",
+  "description": "v0.6.0 Continuity Core messages: cross-device URL/text Handoff, notification inline Quick Reply & Dismiss, and bidirectional MPRIS2 media state & controls.",
+  "type": "object",
+  "required": ["type", "device_id", "timestamp"],
+  "properties": {
+    "device_id": { "type": "string", "minLength": 1 },
+    "timestamp": { "type": "integer", "minimum": 0 },
+    "id": { "type": "string", "minLength": 1 },
+    "ref": { "type": "string", "minLength": 1 },
+    "type": {
+      "type": "string",
+      "enum": [
+        "handoff_activity",
+        "notification_action",
+        "media_state",
+        "media_control"
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "type": { "const": "handoff_activity" },
+        "activity_type": { "type": "string", "enum": ["url", "text"] },
+        "url": { "type": "string" },
+        "title": { "type": "string" },
+        "text": { "type": "string" },
+        "auto_open": { "type": "boolean", "default": false }
+      },
+      "required": ["activity_type"]
+    },
+    {
+      "properties": {
+        "type": { "const": "notification_action" },
+        "notification_id": { "type": "string", "minLength": 1 },
+        "action": { "type": "string", "enum": ["dismiss", "reply", "open"] },
+        "reply_text": { "type": "string" }
+      },
+      "required": ["notification_id", "action"]
+    },
+    {
+      "properties": {
+        "type": { "const": "media_state" },
+        "player": { "type": "string" },
+        "status": { "type": "string", "enum": ["playing", "paused", "stopped"] },
+        "title": { "type": "string" },
+        "artist": { "type": "string" },
+        "album": { "type": "string" },
+        "volume": { "type": "number", "minimum": 0, "maximum": 1 },
+        "can_next": { "type": "boolean" },
+        "can_prev": { "type": "boolean" }
+      },
+      "required": ["player", "status", "title"]
+    },
+    {
+      "properties": {
+        "type": { "const": "media_control" },
+        "action": {
+          "type": "string",
+          "enum": [
+            "play_pause",
+            "play",
+            "pause",
+            "next",
+            "previous",
+            "stop",
+            "volume_up",
+            "volume_down",
+            "volume_mute",
+            "set_volume"
+          ]
+        },
+        "volume": { "type": "number", "minimum": 0, "maximum": 1 }
+      },
+      "required": ["action"]
+    }
+  ]
+}

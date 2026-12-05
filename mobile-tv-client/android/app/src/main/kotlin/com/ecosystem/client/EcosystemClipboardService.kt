@@ -12,12 +12,16 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import androidx.core.content.FileProvider
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -25,7 +29,10 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -41,12 +48,23 @@ import java.util.concurrent.TimeUnit
 class EcosystemClipboardService : Service() {
     companion object {
         private const val CHANNEL_ID = "ecosystem_background_link"
+        private const val HANDOFF_CHANNEL_ID = "ecosystem_handoff"
         private const val NOTIFICATION_ID = 8900
+        private const val HANDOFF_NOTIFICATION_BASE_ID = 8950
+        private const val MAX_CLIPBOARD_IMAGE_B64 = 512 * 1024
         const val PREFS_NAME = "ecosystem_link_prefs"
         const val KEY_DEVICE_ID = "device_id"
 
         @Volatile
         var lastRemoteText: String? = null
+
+        @Volatile
+        var lastRemoteHash: String? = null
+
+        fun sha256Hex(bytes: ByteArray): String {
+            val md = MessageDigest.getInstance("SHA-256")
+            return md.digest(bytes).joinToString("") { "%02x".format(it) }
+        }
 
         @Volatile
         private var instance: EcosystemClipboardService? = null
@@ -234,8 +252,19 @@ class EcosystemClipboardService : Service() {
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
         val clip = clipboardManager.primaryClip ?: return@OnPrimaryClipChangedListener
         if (clip.itemCount == 0) return@OnPrimaryClipChangedListener
-        val text = clip.getItemAt(0).coerceToText(this)?.toString() ?: return@OnPrimaryClipChangedListener
+        val item = clip.getItemAt(0)
+        val uri = item.uri
+        if (uri != null) {
+            val mime = contentResolver.getType(uri) ?: ""
+            if (mime.startsWith("image/")) {
+                Thread { sendLocalClipboardImage(uri) }.start()
+                return@OnPrimaryClipChangedListener
+            }
+        }
+        val text = item.coerceToText(this)?.toString() ?: return@OnPrimaryClipChangedListener
         if (text.isEmpty() || text == lastRemoteText) return@OnPrimaryClipChangedListener
+        val hash = sha256Hex(text.toByteArray(Charsets.UTF_8))
+        if (hash == lastRemoteHash) return@OnPrimaryClipChangedListener
 
         val payload = JSONObject()
             .put("type", "clipboard_sync")
@@ -243,9 +272,59 @@ class EcosystemClipboardService : Service() {
             .put("timestamp", System.currentTimeMillis())
             .put("mime_type", "text/plain")
             .put("payload", text)
+            .put("content_hash", hash)
             .toString()
 
         broadcastToAllPeers(payload)
+    }
+
+    private fun sendLocalClipboardImage(uri: Uri) {
+        try {
+            val rawBytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return
+            val rawHash = sha256Hex(rawBytes)
+            if (rawHash == lastRemoteHash) return
+
+            val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return
+            val maxDim = 1600
+            val scaled = if (decoded.width > maxDim || decoded.height > maxDim) {
+                val scale = maxDim.toFloat() / maxOf(decoded.width, decoded.height)
+                Bitmap.createScaledBitmap(
+                    decoded,
+                    (decoded.width * scale).toInt().coerceAtLeast(1),
+                    (decoded.height * scale).toInt().coerceAtLeast(1),
+                    true
+                )
+            } else {
+                decoded
+            }
+
+            val pngOut = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.PNG, 95, pngOut)
+            var encodedBytes = pngOut.toByteArray()
+            var mime = "image/png"
+            var b64 = CryptoPrimitives.encodeBase64(encodedBytes)
+            if (b64.length > MAX_CLIPBOARD_IMAGE_B64) {
+                val jpgOut = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, 82, jpgOut)
+                encodedBytes = jpgOut.toByteArray()
+                mime = "image/jpeg"
+                b64 = CryptoPrimitives.encodeBase64(encodedBytes)
+            }
+            if (b64.length > MAX_CLIPBOARD_IMAGE_B64) return
+            val imgHash = sha256Hex(encodedBytes)
+            if (imgHash == lastRemoteHash) return
+
+            val payload = JSONObject()
+                .put("type", "clipboard_sync")
+                .put("device_id", currentDeviceId(this))
+                .put("timestamp", System.currentTimeMillis())
+                .put("mime_type", mime)
+                .put("payload", b64)
+                .put("content_hash", imgHash)
+                .toString()
+            broadcastToAllPeers(payload)
+        } catch (_: Exception) {
+        }
     }
 
     private fun isRunningOnTv(): Boolean {
@@ -472,7 +551,16 @@ class EcosystemClipboardService : Service() {
                     return
                 }
 
-                val myCaps = listOf("cast", "clipboard", "files.v2", "input", "notifications")
+                val myCaps = listOf(
+                    "cast",
+                    "clipboard",
+                    "clipboard_image",
+                    "files.v2",
+                    "handoff",
+                    "input",
+                    "media_control",
+                    "notifications"
+                )
                 val cliHelloHash = if (srvHelloHash != null) {
                     CryptoPrimitives.helloCapsHash(1, 1, myCaps)
                 } else {
@@ -489,7 +577,7 @@ class EcosystemClipboardService : Service() {
                     .put("client_nonce", CryptoPrimitives.encodeBase64(cliNonce))
                     .put("proto", JSONObject().put("major", 1).put("minor", 1))
                     .put("caps", JSONArray(myCaps))
-                    .put("app_version", "0.5.0")
+                    .put("app_version", "0.6.0")
                     .toString()
                 ws.send(kex)
 
@@ -530,14 +618,78 @@ class EcosystemClipboardService : Service() {
 
                 "clipboard_sync" -> {
                     if (!state.authenticated) return
+                    val mime = obj.optString("mime_type", "text/plain")
                     val payload = obj.optString("payload", "")
-                    if (payload.isNotEmpty() && payload != lastRemoteText) {
-                        lastRemoteText = payload
-                        mainHandler.post {
-                            clipboardManager.setPrimaryClip(
-                                ClipData.newPlainText("EcosystemSync", payload)
+                    val contentHash = obj.optString("content_hash", "")
+                    if (payload.isEmpty()) return
+
+                    if (mime.startsWith("image/")) {
+                        val raw = CryptoPrimitives.decodeBase64(payload) ?: return
+                        val computedHash = if (contentHash.isNotEmpty()) contentHash else sha256Hex(raw)
+                        if (computedHash == lastRemoteHash) return
+                        lastRemoteHash = computedHash
+                        try {
+                            val dir = File(cacheDir, "clipboard_images").apply { mkdirs() }
+                            val ext = if (mime.contains("jpeg") || mime.contains("jpg")) "jpg" else "png"
+                            val outFile = File(dir, "clip_${System.currentTimeMillis()}.$ext")
+                            FileOutputStream(outFile).use { it.write(raw) }
+                            val uri = FileProvider.getUriForFile(
+                                this,
+                                "$packageName.fileprovider",
+                                outFile
                             )
+                            mainHandler.post {
+                                clipboardManager.setPrimaryClip(
+                                    ClipData.newUri(contentResolver, "EcosystemImage", uri)
+                                )
+                            }
+                        } catch (_: Exception) {
                         }
+                    } else {
+                        val computedHash = if (contentHash.isNotEmpty()) {
+                            contentHash
+                        } else {
+                            sha256Hex(payload.toByteArray(Charsets.UTF_8))
+                        }
+                        if (payload != lastRemoteText && computedHash != lastRemoteHash) {
+                            lastRemoteText = payload
+                            lastRemoteHash = computedHash
+                            mainHandler.post {
+                                clipboardManager.setPrimaryClip(
+                                    ClipData.newPlainText("EcosystemSync", payload)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                "notification_action" -> {
+                    if (!state.authenticated) return
+                    val notifId = obj.optString("notification_id", "")
+                    val action = obj.optString("action", "")
+                    if (notifId.isEmpty()) return
+                    when (action) {
+                        "dismiss" -> EcosystemNotificationListener.dismissNotification(notifId)
+                        "reply" -> {
+                            val replyText = obj.optString("reply_text", "")
+                            if (replyText.isNotBlank()) {
+                                EcosystemNotificationListener.performRemoteReply(
+                                    this,
+                                    notifId,
+                                    replyText
+                                )
+                            }
+                        }
+                    }
+                }
+
+                "handoff_activity" -> {
+                    if (!state.authenticated) return
+                    val url = obj.optString("url", "").trim()
+                    val title = obj.optString("title", "").trim()
+                    val lower = url.lowercase()
+                    if (lower.startsWith("https://") || lower.startsWith("http://")) {
+                        postHandoffNotification(title, url)
                     }
                 }
 
@@ -564,13 +716,52 @@ class EcosystemClipboardService : Service() {
 
     private fun ensureNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = getSystemService(NotificationManager::class.java)
             val channel = NotificationChannel(
                 CHANNEL_ID,
                 "Ecosystem Persistent Mesh",
                 NotificationManager.IMPORTANCE_LOW
             )
-            val manager = getSystemService(NotificationManager::class.java)
             manager.createNotificationChannel(channel)
+
+            val handoffChannel = NotificationChannel(
+                HANDOFF_CHANNEL_ID,
+                "Ecosystem Handoff",
+                NotificationManager.IMPORTANCE_HIGH
+            )
+            manager.createNotificationChannel(handoffChannel)
+        }
+    }
+
+    private fun postHandoffNotification(title: String, url: String) {
+        mainHandler.post {
+            try {
+                val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+                val pending = PendingIntent.getActivity(
+                    this,
+                    url.hashCode(),
+                    viewIntent,
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                )
+                val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    Notification.Builder(this, HANDOFF_CHANNEL_ID)
+                } else {
+                    @Suppress("DEPRECATION")
+                    Notification.Builder(this)
+                }
+                val notif = builder
+                    .setContentTitle(if (title.isNotEmpty()) "Continue: $title" else "Continue from PC")
+                    .setContentText(url)
+                    .setSmallIcon(android.R.drawable.ic_menu_share)
+                    .setAutoCancel(true)
+                    .setContentIntent(pending)
+                    .build()
+                val manager = getSystemService(NotificationManager::class.java)
+                manager.notify(HANDOFF_NOTIFICATION_BASE_ID + (url.hashCode() and 0x1F), notif)
+            } catch (_: Exception) {
+            }
         }
     }
 

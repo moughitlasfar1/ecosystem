@@ -32,6 +32,7 @@ class MainActivity : FlutterActivity() {
 
     private var pendingPickResult: MethodChannel.Result? = null
     private val pendingSharedPaths = mutableListOf<String>()
+    private val pendingSharedTexts = mutableListOf<Map<String, String>>()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -181,6 +182,12 @@ class MainActivity : FlutterActivity() {
                     result.success(out)
                 }
 
+                "consumePendingSharedText" -> {
+                    val out = ArrayList(pendingSharedTexts)
+                    pendingSharedTexts.clear()
+                    result.success(out)
+                }
+
                 "deleteCachedShareFile" -> {
                     val path = call.argument<String>("path") ?: ""
                     val cacheRoot = File(cacheDir, "shared_inbox").canonicalPath
@@ -225,7 +232,20 @@ class MainActivity : FlutterActivity() {
             Intent.ACTION_SEND -> {
                 @Suppress("DEPRECATION")
                 val u = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
-                if (u != null) uris.add(u)
+                if (u != null) {
+                    uris.add(u)
+                } else {
+                    val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
+                    if (!sharedText.isNullOrEmpty()) {
+                        val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim() ?: ""
+                        val item = mapOf("text" to sharedText, "title" to subject)
+                        mainHandler.post {
+                            pendingSharedTexts.add(item)
+                            platformChannel?.invokeMethod("onSharedText", item)
+                        }
+                        return
+                    }
+                }
             }
             Intent.ACTION_SEND_MULTIPLE -> {
                 @Suppress("DEPRECATION")

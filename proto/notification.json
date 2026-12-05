@@ -25,7 +25,9 @@
     "title": { "type": "string" },
     "body": { "type": "string" },
     "category": { "type": "string", "default": "msg" },
-    "dismissed": { "type": "boolean", "default": false }
+    "dismissed": { "type": "boolean", "default": false },
+    "can_reply": { "type": "boolean", "default": false },
+    "reply_label": { "type": "string" }
   },
   "additionalProperties": false
 }

@@ -1,17 +1,20 @@
 package com.ecosystem.client
 
 import android.app.Notification
+import android.app.RemoteInput
 import android.content.Context
+import android.content.Intent
+import android.os.Bundle
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Captures posted and dismissed Android notifications and relays them directly over
- * `EcosystemClipboardService`'s persistent background WebSocket.
+ * Captures posted and dismissed Android notifications, parses inline `RemoteInput`
+ * quick-reply actions, and relays them over `EcosystemClipboardService`'s encrypted link.
  *
- * Privacy filter (M4): banking, authenticator, and private messaging apps are blocked
- * by default unless explicitly opted-in by the user.
+ * Also executes incoming `notification_action` (`reply` / `dismiss`) requests from PC.
  */
 class EcosystemNotificationListener : NotificationListenerService() {
     companion object {
@@ -21,9 +24,13 @@ class EcosystemNotificationListener : NotificationListenerService() {
 
         private val DEFAULT_BLOCKED_KEYWORDS = listOf(
             "bank", "wallet", "pay", "paypal", "revolut", "wise", "monzo", "chase", "wellsfargo",
-            "authenticator", "authy", "1password", "bitwarden", "keepass", "lastpass",
-            "whatsapp", "telegram", "signal", "messenger", "messaging", "mms", "sms", "viber"
+            "authenticator", "authy", "1password", "bitwarden", "keepass", "lastpass"
         )
+
+        @Volatile
+        private var instance: EcosystemNotificationListener? = null
+
+        private val replyActions = ConcurrentHashMap<String, Pair<Notification.Action, RemoteInput>>()
 
         fun isPackageAllowed(context: Context, pkg: String): Boolean {
             val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -51,6 +58,44 @@ class EcosystemNotificationListener : NotificationListenerService() {
                 .putStringSet(KEY_DENIED, denied)
                 .apply()
         }
+
+        fun performRemoteReply(context: Context, notificationId: String, replyText: String): Boolean {
+            val pair = replyActions[notificationId] ?: return false
+            val (action, remoteInput) = pair
+            val pendingIntent = action.actionIntent ?: return false
+            return try {
+                val fillIntent = Intent()
+                val bundle = Bundle().apply {
+                    putCharSequence(remoteInput.resultKey, replyText)
+                }
+                RemoteInput.addResultsToIntent(arrayOf(remoteInput), fillIntent, bundle)
+                pendingIntent.send(context, 0, fillIntent)
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        fun dismissNotification(notificationId: String): Boolean {
+            replyActions.remove(notificationId)
+            val svc = instance ?: return false
+            return try {
+                svc.cancelNotification(notificationId)
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+    }
+
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        instance = this
+    }
+
+    override fun onListenerDisconnected() {
+        if (instance === this) instance = null
+        super.onListenerDisconnected()
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
@@ -67,6 +112,25 @@ class EcosystemNotificationListener : NotificationListenerService() {
 
         if (title.isEmpty() && body.isEmpty()) return
 
+        // Inspect actions for inline RemoteInput (Quick Reply)
+        var canReply = false
+        var replyLabel: String? = null
+        val actions = sbn.notification.actions
+        if (actions != null) {
+            for (action in actions) {
+                val inputs = action.remoteInputs
+                if (inputs != null && inputs.isNotEmpty() && action.actionIntent != null) {
+                    if (replyActions.size > 100) {
+                        replyActions.clear()
+                    }
+                    replyActions[sbn.key] = Pair(action, inputs[0])
+                    canReply = true
+                    replyLabel = action.title?.toString()?.takeIf { it.isNotBlank() } ?: "Reply"
+                    break
+                }
+            }
+        }
+
         val appName = resolveAppLabel(sbn.packageName)
         val json = JSONObject()
             .put("type", "notification_mirror")
@@ -79,13 +143,17 @@ class EcosystemNotificationListener : NotificationListenerService() {
             .put("body", body)
             .put("category", sbn.notification.category ?: "msg")
             .put("dismissed", false)
-            .toString()
+            .put("can_reply", canReply)
+        if (replyLabel != null) {
+            json.put("reply_label", replyLabel)
+        }
 
-        EcosystemClipboardService.sendRawJson(json)
+        EcosystemClipboardService.sendRawJson(json.toString())
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         if (sbn == null || sbn.packageName == packageName) return
+        replyActions.remove(sbn.key)
         if (!isPackageAllowed(this, sbn.packageName)) return
         val json = JSONObject()
             .put("type", "notification_mirror")

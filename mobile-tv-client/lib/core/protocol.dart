@@ -3,15 +3,18 @@ import 'package:uuid/uuid.dart';
 
 const int kProtocolMajor = 1;
 const int kProtocolMinor = 1;
-const String kAppVersion = '0.5.0';
+const String kAppVersion = '0.6.0';
 const String kSupportedProtocolRange = '1.0..1.1';
 
 const List<String> kBaselineV10Caps = ['cast', 'clipboard', 'input'];
 const List<String> kDefaultClientCaps = [
   'cast',
   'clipboard',
+  'clipboard_image',
   'files.v2',
+  'handoff',
   'input',
+  'media_control',
   'notifications',
 ];
 
@@ -149,13 +152,74 @@ class EcosystemMessage {
     String deviceId,
     String payload, {
     String mimeType = 'text/plain',
+    String? contentHash,
   }) =>
       EcosystemMessage(
         type: 'clipboard_sync',
         deviceId: deviceId,
         timestamp: nowMs(),
         id: newId(),
-        fields: {'mime_type': mimeType, 'payload': payload},
+        fields: {
+          'mime_type': mimeType,
+          'payload': payload,
+          if (contentHash != null) 'content_hash': contentHash,
+        },
+      );
+
+  factory EcosystemMessage.handoffActivity({
+    required String deviceId,
+    required String activityType,
+    String? url,
+    String? title,
+    String? text,
+    bool autoOpen = false,
+  }) =>
+      EcosystemMessage(
+        type: 'handoff_activity',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'activity_type': activityType,
+          if (url != null) 'url': url,
+          if (title != null && title.isNotEmpty) 'title': title,
+          if (text != null) 'text': text,
+          'auto_open': autoOpen,
+        },
+      );
+
+  factory EcosystemMessage.notificationAction({
+    required String deviceId,
+    required String notificationId,
+    required String action,
+    String? replyText,
+  }) =>
+      EcosystemMessage(
+        type: 'notification_action',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'notification_id': notificationId,
+          'action': action,
+          if (replyText != null) 'reply_text': replyText,
+        },
+      );
+
+  factory EcosystemMessage.mediaControl({
+    required String deviceId,
+    required String action,
+    double? volume,
+  }) =>
+      EcosystemMessage(
+        type: 'media_control',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'action': action,
+          if (volume != null) 'volume': volume,
+        },
       );
 
   factory EcosystemMessage.keyExchange({

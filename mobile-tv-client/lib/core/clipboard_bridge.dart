@@ -12,9 +12,12 @@ class PlatformBridge {
       StreamController<EcosystemMessage>.broadcast();
   final StreamController<List<String>> _sharedFilesController =
       StreamController<List<String>>.broadcast();
+  final StreamController<Map<String, String>> _sharedTextController =
+      StreamController<Map<String, String>>.broadcast();
 
   Stream<EcosystemMessage> get localPeerMessages => _localPeerMsgController.stream;
   Stream<List<String>> get sharedFilesStream => _sharedFilesController.stream;
+  Stream<Map<String, String>> get sharedTextStream => _sharedTextController.stream;
 
   PlatformBridge() {
     _channel.setMethodCallHandler((call) async {
@@ -32,6 +35,12 @@ class PlatformBridge {
         final list = (call.arguments as List?)?.cast<String>() ?? const [];
         if (list.isNotEmpty && !_sharedFilesController.isClosed) {
           _sharedFilesController.add(list);
+        }
+      } else if (call.method == 'onSharedText') {
+        final raw = call.arguments as Map?;
+        if (raw != null && !_sharedTextController.isClosed) {
+          final map = raw.map((k, v) => MapEntry(k.toString(), v.toString()));
+          _sharedTextController.add(map);
         }
       }
     });
@@ -195,6 +204,19 @@ class PlatformBridge {
     }
   }
 
+  Future<List<Map<String, String>>> consumePendingSharedText() async {
+    try {
+      final raw = await _channel.invokeMethod<List>('consumePendingSharedText');
+      if (raw == null) return const [];
+      return raw
+          .whereType<Map>()
+          .map((m) => m.map((k, v) => MapEntry(k.toString(), v.toString())))
+          .toList();
+    } catch (_) {
+      return const [];
+    }
+  }
+
   Future<void> deleteCachedShareFile(String path) async {
     try {
       await _channel.invokeMethod('deleteCachedShareFile', {'path': path});
@@ -204,5 +226,6 @@ class PlatformBridge {
   Future<void> dispose() async {
     await _localPeerMsgController.close();
     await _sharedFilesController.close();
+    await _sharedTextController.close();
   }
 }

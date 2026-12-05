@@ -57,6 +57,28 @@ export interface MirroredNotification {
   body: string;
   category: string;
   timestamp: number;
+  can_reply?: boolean;
+  reply_label?: string;
+}
+
+export interface HandoffItem {
+  device_id: string;
+  activity_type: 'url' | 'text' | string;
+  url?: string;
+  title?: string;
+  text?: string;
+  timestamp: number;
+}
+
+export interface MediaStateInfo {
+  player: string;
+  status: 'playing' | 'paused' | 'stopped' | string;
+  title: string;
+  artist?: string;
+  album?: string;
+  volume?: number;
+  can_next: boolean;
+  can_prev: boolean;
 }
 
 export interface AdbDeviceInfo {
@@ -91,6 +113,8 @@ export interface HubStatus {
   pending_pairs: PendingPairInfo[];
   paired_peers: PairedPeer[];
   recent_notifications: MirroredNotification[];
+  recent_handoffs?: HandoffItem[];
+  current_media?: MediaStateInfo | null;
   active_transfers?: TransferSummary[];
   pending_transfers?: PendingTransferPrompt[];
 }

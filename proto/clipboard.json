@@ -10,7 +10,8 @@
     "device_id": { "type": "string", "minLength": 1 },
     "timestamp": { "type": "integer", "minimum": 0 },
     "mime_type": { "type": "string", "default": "text/plain" },
-    "payload": { "type": "string" }
+    "payload": { "type": "string" },
+    "content_hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
   },
   "additionalProperties": false
 }

@@ -34,6 +34,8 @@
   let selectedFilePath = $state('');
   let castMediaType = $state<'video' | 'audio' | 'image'>('video');
   let sendingFile = $state(false);
+  let handoffUrlInput = $state('');
+  let replyDrafts = $state<Record<string, string>>({});
 
   let qrDataUrl = $state('');
   let lastQrUri = '';
@@ -424,6 +426,57 @@
     await refreshStatus();
   }
 
+  async function sendQuickReply(notificationId: string) {
+    const text = (replyDrafts[notificationId] ?? '').trim();
+    if (!text) return;
+    try {
+      await invoke('reply_notification', { notificationId, replyText: text });
+      replyDrafts = { ...replyDrafts, [notificationId]: '' };
+      await refreshStatus();
+      showToast('Reply sent via Phone');
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  async function dismissNotif(notificationId: string) {
+    try {
+      await invoke('dismiss_notification', { notificationId });
+      await refreshStatus();
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  async function sendHandoffLink() {
+    const url = handoffUrlInput.trim();
+    if (!url) return;
+    try {
+      await invoke('send_handoff_url', { url, title: null });
+      handoffUrlInput = '';
+      showToast('Link pushed to Phone');
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  async function openHandoff(url: string) {
+    try {
+      await invoke('open_handoff_url', { url });
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  async function controlMedia(action: string) {
+    try {
+      await invoke('control_pc_media', { action, volume: null });
+      await refreshStatus();
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
   async function openFolder() {
     await invoke('open_received_folder');
   }
@@ -514,7 +567,7 @@
             </svg>
           </div>
           <div class="device-title">This PC</div>
-          <div class="device-sub">Hub · v{status?.app_version ?? '0.5.0'} · FP {formatFp(status?.fingerprint)}</div>
+          <div class="device-sub">Hub · v{status?.app_version ?? '0.6.0'} · FP {formatFp(status?.fingerprint)}</div>
           <div class="device-badge badge-indigo">
             {status?.input_ready ? 'Hosting · libei' : 'Hosting'}
           </div>
@@ -567,6 +620,52 @@
             {pairedTv() || tvDevice() ? 'Connected' : 'Standby'}
           </div>
         </button>
+      </section>
+
+      <!-- Continuity Bar: Handoff URLs + Live MPRIS2 Media -->
+      <section class="continuity-strip">
+        <div class="surface-card continuity-card">
+          <div class="card-top">
+            <h3 style="margin: 0;">Handoff & Links</h3>
+            {#if status?.recent_handoffs && status.recent_handoffs.length > 0 && status.recent_handoffs[0].url}
+              <button
+                class="btn-teal-sm"
+                onclick={() => openHandoff(status!.recent_handoffs![0].url!)}
+              >
+                Open {status.recent_handoffs[0].title || 'Link from Phone'}
+              </button>
+            {/if}
+          </div>
+          <form class="text-send-row" onsubmit={(e) => { e.preventDefault(); sendHandoffLink(); }}>
+            <input
+              type="text"
+              bind:value={handoffUrlInput}
+              placeholder="Paste https:// link to continue on Phone..."
+            />
+            <button type="submit" class="btn-primary-sm">Send to Phone</button>
+          </form>
+        </div>
+
+        {#if status?.current_media && status.current_media.status !== 'stopped'}
+          <div class="surface-card continuity-card">
+            <div class="card-top">
+              <div style="min-width: 0;">
+                <div class="eyebrow">NOW PLAYING · {status.current_media.player.toUpperCase()}</div>
+                <strong class="media-title">{status.current_media.title}</strong>
+                {#if status.current_media.artist}
+                  <div class="file-meta">{status.current_media.artist}</div>
+                {/if}
+              </div>
+              <div class="pill-row">
+                <button class="btn-soft" onclick={() => controlMedia('previous')}>⏮</button>
+                <button class="btn-primary-sm" onclick={() => controlMedia('play_pause')}>
+                  {status.current_media.status === 'playing' ? 'Pause' : 'Play'}
+                </button>
+                <button class="btn-soft" onclick={() => controlMedia('next')}>⏭</button>
+              </div>
+            </div>
+          </div>
+        {/if}
       </section>
 
       <!-- Bottom Split: Per-Device Permissions + Interactive Pairing Window -->
@@ -986,10 +1085,34 @@
                 <div class="notif-card">
                   <div class="notif-head">
                     <strong>{n.app_name}</strong>
-                    <span>{new Date(n.timestamp).toLocaleTimeString()}</span>
+                    <div class="pill-row" style="align-items: center;">
+                      <span>{new Date(n.timestamp).toLocaleTimeString()}</span>
+                      <button class="btn-dismiss-xs" onclick={() => dismissNotif(n.notification_id)}>
+                        Dismiss
+                      </button>
+                    </div>
                   </div>
                   <div class="notif-title">{n.title}</div>
                   {#if n.body}<div class="file-meta">{n.body}</div>{/if}
+                  {#if n.can_reply}
+                    <form
+                      class="reply-row"
+                      onsubmit={(e) => { e.preventDefault(); sendQuickReply(n.notification_id); }}
+                    >
+                      <input
+                        type="text"
+                        value={replyDrafts[n.notification_id] ?? ''}
+                        oninput={(e) => {
+                          replyDrafts = {
+                            ...replyDrafts,
+                            [n.notification_id]: (e.currentTarget as HTMLInputElement).value,
+                          };
+                        }}
+                        placeholder={`${n.reply_label || 'Quick reply'}...`}
+                      />
+                      <button type="submit" class="btn-primary-sm">Reply</button>
+                    </form>
+                  {/if}
                 </div>
               {/each}
             </div>
@@ -1746,6 +1869,44 @@
 
   .progress-fill.done {
     background: var(--m3-teal);
+  }
+
+  .continuity-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 16px;
+  }
+
+  .continuity-card {
+    padding: 18px 24px;
+    border-radius: 32px;
+  }
+
+  .media-title {
+    display: block;
+    font-size: 16px;
+    font-weight: 800;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .reply-row {
+    display: flex;
+    gap: 8px;
+    margin-top: 10px;
+  }
+
+  .btn-dismiss-xs {
+    height: 26px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 13px;
+    background: rgba(63, 67, 176, 0.12);
+    color: var(--m3-primary);
+    font-size: 12px;
+    font-weight: 800;
+    cursor: pointer;
   }
 
   .snackbar {

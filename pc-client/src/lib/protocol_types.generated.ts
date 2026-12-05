@@ -27,6 +27,10 @@ export type EcosystemEventType =
   | "transfer_progress" |
   | "transfer_cancel" |
   | "transfer_done" |
+  | "handoff_activity" |
+  | "notification_action" |
+  | "media_state" |
+  | "media_control" |
   | "error" |
   | "ack";
 
@@ -56,6 +60,10 @@ export const ECOSYSTEM_EVENT_TYPES: readonly EcosystemEventType[] = [
   "transfer_progress",
   "transfer_cancel",
   "transfer_done",
+  "handoff_activity",
+  "notification_action",
+  "media_state",
+  "media_control",
   "error",
   "ack",
 ] as const;
@@ -103,6 +111,10 @@ export const ECOSYSTEM_REQUIRED_FIELDS: Record<EcosystemEventType, readonly stri
   "transfer_progress": ["transfer_id", "bytes_transferred", "total_bytes"],
   "transfer_cancel": ["transfer_id"],
   "transfer_done": ["transfer_id", "total_bytes", "sha256"],
+  "handoff_activity": ["activity_type"],
+  "notification_action": ["notification_id", "action"],
+  "media_state": ["player", "status", "title"],
+  "media_control": ["action"],
   "error": ["code", "message"],
   "ack": ["ack_seq", "status"],
 } as const;

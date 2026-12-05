@@ -62,6 +62,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   String? _pendingPcPin;
   String? _pendingTvPin;
   bool _notifAccessEnabled = false;
+  Map<String, dynamic>? _pcMedia;
 
   StreamSubscription? _peersSub;
   StreamSubscription? _pcConnSub;
@@ -69,6 +70,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   StreamSubscription? _pcInSub;
   StreamSubscription? _tvInSub;
   StreamSubscription? _sharedFilesSub;
+  StreamSubscription? _sharedTextSub;
 
   @override
   void initState() {
@@ -128,9 +130,14 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
 
     _peersSub = _discovery.peersStream.listen(_onPeersDiscovered);
     _sharedFilesSub = widget.platformBridge.sharedFilesStream.listen(_onSharedFilesReceived);
+    _sharedTextSub = widget.platformBridge.sharedTextStream.listen(_onSharedTextReceived);
     final pendingShared = await widget.platformBridge.consumePendingSharedFiles();
     if (pendingShared.isNotEmpty) {
       unawaited(_onSharedFilesReceived(pendingShared));
+    }
+    final pendingTexts = await widget.platformBridge.consumePendingSharedText();
+    for (final item in pendingTexts) {
+      unawaited(_onSharedTextReceived(item));
     }
 
     _pcConnSub = _pcWs.connectionState.listen((ok) {
@@ -305,6 +312,59 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
         await widget.platformBridge.deleteCachedShareFile(path);
       }
     }
+  }
+
+  Future<void> _onSharedTextReceived(Map<String, String> item) async {
+    final text = (item['text'] ?? '').trim();
+    final title = (item['title'] ?? '').trim();
+    if (text.isEmpty) return;
+
+    for (var i = 0; i < 10; i++) {
+      if (_pcAuthenticated) break;
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      if (!mounted) return;
+    }
+
+    if (!_pcAuthenticated) {
+      _showToast('Connect & pair with PC to hand off link');
+      return;
+    }
+
+    final urlMatch = RegExp(r'https?://[^\s<>"]+').firstMatch(text);
+    if (urlMatch != null) {
+      final url = urlMatch.group(0)!;
+      _pcWs.send(
+        EcosystemMessage.handoffActivity(
+          deviceId: _deviceId,
+          activityType: 'url',
+          url: url,
+          title: title.isNotEmpty ? title : null,
+          autoOpen: true,
+        ),
+      );
+      _showToast('Opened link on ${_pcPeer?.name ?? "PC"}');
+    } else {
+      _pcWs.send(
+        EcosystemMessage.handoffActivity(
+          deviceId: _deviceId,
+          activityType: 'text',
+          text: text,
+          title: title.isNotEmpty ? title : null,
+        ),
+      );
+      _showToast('Sent text to ${_pcPeer?.name ?? "PC"} clipboard');
+    }
+  }
+
+  void _sendMediaControl(String action) {
+    if (!_pcAuthenticated) return;
+    HapticFeedback.selectionClick();
+    _pcWs.send(
+      EcosystemMessage.mediaControl(
+        deviceId: _deviceId,
+        action: action,
+      ),
+    );
   }
 
   void _showToast(String message) {
@@ -524,6 +584,12 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
         _showToast('Paired & encrypted link active');
       } else if (!accepted && reason != null && reason.isNotEmpty) {
         _showToast('Pairing failed: $reason');
+      }
+    } else if (msg.type == 'media_state' && !isTv) {
+      if (mounted) {
+        setState(() {
+          _pcMedia = Map<String, dynamic>.from(msg.fields);
+        });
       }
     } else if (msg.type == 'error') {
       final code = (msg.fields['code'] as String?) ?? 'ERROR';
@@ -1042,6 +1108,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     _pcInSub?.cancel();
     _tvInSub?.cancel();
     _sharedFilesSub?.cancel();
+    _sharedTextSub?.cancel();
     _transferService?.dispose();
     _discovery.dispose();
     _pcWs.dispose();
@@ -1186,7 +1253,14 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                   ],
                 ),
 
-                const SizedBox(height: 16),
+                const SizedBox(height: 12),
+
+                if (_pcAuthenticated &&
+                    _pcMedia != null &&
+                    (_pcMedia!['status'] as String?) != 'stopped') ...[
+                  _nowPlayingBar(_pcMedia!),
+                  const SizedBox(height: 12),
+                ],
 
                 // Main Content Viewport
                 Expanded(
@@ -1295,6 +1369,93 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
             ),
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _nowPlayingBar(Map<String, dynamic> media) {
+    final title = (media['title'] as String?) ?? 'Playing on PC';
+    final artist = (media['artist'] as String?) ?? '';
+    final player = (media['player'] as String?) ?? 'PC';
+    final playing = (media['status'] as String?) == 'playing';
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.92),
+        borderRadius: BorderRadius.circular(24),
+        boxShadow: [
+          BoxShadow(
+            color: const Color(0xFF3A0B00).withValues(alpha: 0.06),
+            blurRadius: 12,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 38,
+            height: 38,
+            decoration: BoxDecoration(
+              color: const Color(0xFFFFDBD0),
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Icon(
+              playing ? Icons.graphic_eq_rounded : Icons.music_note_rounded,
+              size: 20,
+              color: const Color(0xFFA63B1F),
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w800,
+                    color: Color(0xFF3A0B00),
+                  ),
+                ),
+                Text(
+                  artist.isNotEmpty ? '$artist · $player' : player,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: Color(0xFF6B4A3F),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            icon: const Icon(Icons.skip_previous_rounded, color: Color(0xFF3A0B00)),
+            onPressed: () => _sendMediaControl('previous'),
+          ),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            icon: Icon(
+              playing ? Icons.pause_circle_filled_rounded : Icons.play_circle_filled_rounded,
+              size: 30,
+              color: const Color(0xFFA63B1F),
+            ),
+            onPressed: () => _sendMediaControl('play_pause'),
+          ),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            icon: const Icon(Icons.skip_next_rounded, color: Color(0xFF3A0B00)),
+            onPressed: () => _sendMediaControl('next'),
+          ),
+        ],
       ),
     );
   }

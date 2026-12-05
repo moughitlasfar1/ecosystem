@@ -1,0 +1,197 @@
+use std::path::PathBuf;
+use std::process::Command;
+use tokio::sync::broadcast;
+
+use crate::protocol::{EcosystemEvent, WireEnvelope};
+
+/// Validates that a URL uses an explicit safe web scheme (`http://` or `https://`).
+pub fn is_safe_web_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.contains('\n') || trimmed.contains('\r') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+/// Opens a validated `http://` or `https://` URL in the OS default browser.
+pub fn open_url_safe(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !is_safe_web_url(trimmed) {
+        return Err("Only http:// and https:// URLs are allowed".to_string());
+    }
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(trimmed);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(trimmed);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "start", "", trimmed]);
+        c
+    };
+
+    cmd.spawn()
+        .map_err(|e| format!("Failed to open browser: {}", e))?;
+    Ok(())
+}
+
+/// Opens a local file or directory in the OS file manager / default handler.
+pub fn open_path_safe(path: &PathBuf) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    let mut cmd = Command::new("xdg-open");
+    #[cfg(target_os = "macos")]
+    let mut cmd = Command::new("open");
+    #[cfg(target_os = "windows")]
+    let mut cmd = Command::new("explorer");
+
+    cmd.arg(path)
+        .spawn()
+        .map_err(|e| format!("Failed to open path: {}", e))?;
+    Ok(())
+}
+
+/// Shows a native Linux KDE/FreeDesktop notification for a cross-device Handoff URL.
+/// If `auto_open` is true, opens in the default browser immediately and shows a brief toast.
+pub fn notify_handoff_url(title: String, url: String, auto_open: bool) {
+    if !is_safe_web_url(&url) {
+        return;
+    }
+    if auto_open {
+        let _ = open_url_safe(&url);
+    }
+
+    #[cfg(target_os = "linux")]
+    std::thread::spawn(move || {
+        let summary = if title.trim().is_empty() {
+            "Continue from Phone".to_string()
+        } else {
+            format!("Continue: {}", title.trim())
+        };
+        let mut cmd = Command::new("notify-send");
+        cmd.args(["-a", "Ecosystem", "-i", "web-browser", "-t", "12000"]);
+        if !auto_open {
+            cmd.arg("--action=open=Open in Browser");
+        }
+        cmd.arg(&summary).arg(&url);
+        if let Ok(output) = cmd.output() {
+            let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if chosen == "open" {
+                let _ = open_url_safe(&url);
+            }
+        }
+    });
+}
+
+/// Shows a native Linux KDE/FreeDesktop notification for a mirrored phone alert.
+/// Clicking "Dismiss" routes a `notification_action { action: "dismiss" }` back to the phone.
+pub fn notify_phone_alert(
+    app_name: String,
+    title: String,
+    body: String,
+    notification_id: String,
+    device_id: String,
+    outbound_tx: broadcast::Sender<String>,
+) {
+    #[cfg(target_os = "linux")]
+    std::thread::spawn(move || {
+        let app_label = format!("Ecosystem · {}", app_name);
+        let summary = if title.trim().is_empty() {
+            app_name.clone()
+        } else {
+            title
+        };
+        let output = Command::new("notify-send")
+            .args([
+                "-a",
+                &app_label,
+                "-i",
+                "phone",
+                "-t",
+                "8000",
+                "--action=dismiss=Dismiss on Phone",
+                &summary,
+                &body,
+            ])
+            .output();
+
+        if let Ok(out) = output {
+            let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if chosen == "dismiss" {
+                let env = WireEnvelope::new(
+                    device_id,
+                    EcosystemEvent::NotificationAction {
+                        notification_id,
+                        action: "dismiss".to_string(),
+                        reply_text: None,
+                    },
+                );
+                if let Ok(json) = serde_json::to_string(&env) {
+                    let _ = outbound_tx.send(json);
+                }
+            }
+        }
+    });
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (app_name, title, body, notification_id, device_id, outbound_tx);
+    }
+}
+
+/// Shows a native Linux KDE/FreeDesktop notification when an encrypted file transfer finishes.
+pub fn notify_file_received(filename: String, saved_path: PathBuf) {
+    #[cfg(target_os = "linux")]
+    std::thread::spawn(move || {
+        let output = Command::new("notify-send")
+            .args([
+                "-a",
+                "Ecosystem",
+                "-i",
+                "document-save",
+                "-t",
+                "10000",
+                "--action=open=Open File",
+                "--action=folder=Open Folder",
+                "Encrypted File Received",
+                &filename,
+            ])
+            .output();
+        if let Ok(out) = output {
+            let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if chosen == "open" {
+                let _ = open_path_safe(&saved_path);
+            } else if chosen == "folder" {
+                if let Some(parent) = saved_path.parent() {
+                    let _ = open_path_safe(&parent.to_path_buf());
+                }
+            }
+        }
+    });
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (filename, saved_path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_validation_allows_only_http_and_https() {
+        assert!(is_safe_web_url("https://example.com/path?a=1"));
+        assert!(is_safe_web_url("http://192.168.1.6:8080/test"));
+        assert!(!is_safe_web_url("file:///etc/passwd"));
+        assert!(!is_safe_web_url("javascript:alert(1)"));
+        assert!(!is_safe_web_url("https://evil.com\nrm -rf /"));
+        assert!(!is_safe_web_url(""));
+    }
+}

@@ -2,6 +2,23 @@
 
 All notable changes to Ecosystem are documented in this file.
 
+## [0.6.0] - 2026-12-05
+
+### Continuity & Handoff
+- **URL & Text Handoff (`handoff_activity`):** Share any web link from Chrome/YouTube/Android Share Sheet (`ACTION_SEND` `text/plain`) straight to your Linux PC browser (with strict `http://`/`https://` validation and native KDE toast), or paste a URL on PC to trigger an instant "Continue from PC" notification on Android.
+- **Native KDE Notifications + Inline Quick Reply & Dismiss:** Mirrored phone notifications now fire native `org.freedesktop.Notifications` popups on Linux with one-click **Dismiss on Phone**, plus inline Android `RemoteInput` **Quick Reply** directly from the PC Hub.
+
+### AirDrop-Grade Quick Share (KDE Dolphin)
+- Added `ecosystem-send` CLI binary and KDE Dolphin service menu (`tools/kde/install_dolphin_menu.sh`) exposing right-click **Send via Ecosystem → Send to Phone / Send to Android TV**.
+- Completed `files.v2` encrypted transfers now display native KDE desktop notifications with **Open File** and **Open Folder** actions.
+
+### Bidirectional MPRIS2 Media Sync
+- Added `mpris_bridge.rs` polling Linux MPRIS2 (`playerctl`) + PipeWire volume (`pactl`) and broadcasting live `media_state` to paired peers.
+- Added a live **Now Playing** control pill in both the Phone app and PC Hub sending `media_control` (`play_pause`, `next`, `previous`, volume) bidirectionally over AEAD.
+
+### Universal Rich Clipboard
+- Upgraded both PC (`clipboard_watcher.rs`) and Android (`EcosystemClipboardService.kt`) to SHA-256 content-hash echo suppression and **PNG/JPEG image clipboard synchronization** (via `arboard` + `image` on PC and Android `FileProvider` URIs on Phone).
+
 ## [0.5.0] - 2026-12-05
 
 ### Added

@@ -1,6 +1,8 @@
 pub mod clipboard_watcher;
+pub mod desktop_notify;
 pub mod discovery;
 pub mod media_server;
+pub mod mpris_bridge;
 pub mod network_listener;
 pub mod pairing;
 pub mod protocol;
@@ -20,7 +22,8 @@ use tokio::sync::broadcast;
 
 use crate::discovery::DiscoveryAdvertiser;
 use crate::media_server::{MediaRegistry, SharedFileEntry};
-use crate::network_listener::{MirroredNotification, ServiceState};
+use crate::mpris_bridge::MediaStateInfo;
+use crate::network_listener::{HandoffItem, MirroredNotification, ServiceState};
 use crate::pairing::{
     FileConsentMode, PairedPeer, PairingManager, PeerPermissions, PendingPairInfo,
     SessionTokenStore, DEFAULT_PAIRING_WINDOW_SECS,
@@ -64,6 +67,8 @@ pub struct HubStatus {
     pub pending_pairs: Vec<PendingPairInfo>,
     pub paired_peers: Vec<PairedPeer>,
     pub recent_notifications: Vec<MirroredNotification>,
+    pub recent_handoffs: Vec<HandoffItem>,
+    pub current_media: Option<MediaStateInfo>,
     pub active_transfers: Vec<TransferSummary>,
     pub pending_transfers: Vec<PendingTransferPrompt>,
 }
@@ -119,6 +124,8 @@ fn get_hub_status(ctx: State<'_, AppContext>) -> HubStatus {
         pending_pairs: ctx.pairing.list_pending_pairs(),
         paired_peers: ctx.pairing.list_peers(),
         recent_notifications: ctx.service_state.list_notifications(),
+        recent_handoffs: ctx.service_state.list_handoffs(),
+        current_media: ctx.service_state.current_media(),
         active_transfers: ctx.transfers.list_transfers(),
         pending_transfers: ctx.transfers.list_pending_prompts(),
     }
@@ -219,6 +226,86 @@ fn update_peer_permissions(
 #[tauri::command]
 fn clear_notifications(ctx: State<'_, AppContext>) {
     ctx.service_state.clear_notifications();
+}
+
+#[tauri::command]
+fn reply_notification(
+    ctx: State<'_, AppContext>,
+    notification_id: String,
+    reply_text: String,
+) -> Result<(), String> {
+    let trimmed = reply_text.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Reply text cannot be empty".to_string());
+    }
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::NotificationAction {
+            notification_id: notification_id.clone(),
+            action: "reply".to_string(),
+            reply_text: Some(trimmed),
+        },
+    );
+    let json = serde_json::to_string(&env).map_err(|e| e.to_string())?;
+    let _ = ctx.outbound_tx.send(json);
+    ctx.service_state.remove_notification(&notification_id);
+    Ok(())
+}
+
+#[tauri::command]
+fn dismiss_notification(ctx: State<'_, AppContext>, notification_id: String) -> Result<(), String> {
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::NotificationAction {
+            notification_id: notification_id.clone(),
+            action: "dismiss".to_string(),
+            reply_text: None,
+        },
+    );
+    let json = serde_json::to_string(&env).map_err(|e| e.to_string())?;
+    let _ = ctx.outbound_tx.send(json);
+    ctx.service_state.remove_notification(&notification_id);
+    Ok(())
+}
+
+#[tauri::command]
+fn send_handoff_url(
+    ctx: State<'_, AppContext>,
+    url: String,
+    title: Option<String>,
+) -> Result<(), String> {
+    let trimmed = url.trim().to_string();
+    if !desktop_notify::is_safe_web_url(&trimmed) {
+        return Err("Enter a valid http:// or https:// URL".to_string());
+    }
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::HandoffActivity {
+            activity_type: "url".to_string(),
+            url: Some(trimmed),
+            title,
+            text: None,
+            auto_open: false,
+        },
+    );
+    let json = serde_json::to_string(&env).map_err(|e| e.to_string())?;
+    let _ = ctx.outbound_tx.send(json);
+    Ok(())
+}
+
+#[tauri::command]
+fn open_handoff_url(url: String) -> Result<(), String> {
+    desktop_notify::open_url_safe(&url)
+}
+
+#[tauri::command]
+fn clear_handoffs(ctx: State<'_, AppContext>) {
+    ctx.service_state.clear_handoffs();
+}
+
+#[tauri::command]
+fn control_pc_media(action: String, volume: Option<f32>) -> Result<(), String> {
+    mpris_bridge::handle_media_control(&action, volume)
 }
 
 #[tauri::command]
@@ -465,6 +552,12 @@ pub fn run() {
             revoke_peer,
             update_peer_permissions,
             clear_notifications,
+            reply_notification,
+            dismiss_notification,
+            send_handoff_url,
+            open_handoff_url,
+            clear_handoffs,
+            control_pc_media,
             cast_local_file,
             list_adb_targets,
             send_device_key,
@@ -504,6 +597,13 @@ pub fn run() {
                 if let Err(e) = media_server::start_media_server(MEDIA_PORT, media_reg).await {
                     eprintln!("[Ecosystem][Media] Fatal server error: {}", e);
                 }
+            });
+
+            let mpris_device = device_id.clone();
+            let mpris_state = Arc::clone(&service_state.current_media);
+            let mpris_tx = outbound_tx.clone();
+            tauri::async_runtime::spawn(async move {
+                mpris_bridge::start_mpris_watcher(mpris_device, mpris_state, mpris_tx).await;
             });
 
             Ok(())
