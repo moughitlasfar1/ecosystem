@@ -83,6 +83,9 @@ jobs:
           channel: stable
           cache: true
 
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Run Flutter static analysis & unit tests
         working-directory: mobile-tv-client
         run: |
@@ -110,7 +113,9 @@ jobs:
           tool: cargo-audit
 
       - name: Run cargo audit on PC Hub lockfile
-        run: cargo audit --file pc-client/src-tauri/Cargo.lock
+        # RUSTSEC-2026-0620 affects only the optional AVX-512 SIMD backend of curve25519-dalek 4.x,
+        # which is not enabled in our stable Rust build; tracked until ed25519/x25519-dalek move to 5.x.
+        run: cargo audit --file pc-client/src-tauri/Cargo.lock --ignore RUSTSEC-2026-0620
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -143,6 +148,9 @@ jobs:
         with:
           channel: stable
           cache: true
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
 
       - name: Decode Android release keystore (fail tagged releases if missing)
         env:
