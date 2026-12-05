@@ -1,0 +1,227 @@
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use serde::Serialize;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CameraStatus {
+    pub active: bool,
+    pub facing: String,
+    pub v4l2_device: Option<String>,
+    pub v4l2_ready: bool,
+    pub frames_received: u64,
+}
+
+/// Detects an existing Linux `v4l2loopback` virtual video device under `/sys/devices/virtual/video4linux`.
+pub fn detect_v4l2loopback_device() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let root = Path::new("/sys/devices/virtual/video4linux");
+        if let Ok(entries) = std::fs::read_dir(root) {
+            let mut found: Vec<String> = entries
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|name| name.starts_with("video"))
+                .collect();
+            found.sort();
+            for name in found {
+                let dev = format!("/dev/{}", name);
+                if Path::new(&dev).exists() {
+                    return Some(dev);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Receives AEAD-decrypted MJPEG frames from Continuity Camera (Phone) and feeds them
+/// into a Linux `v4l2loopback` virtual webcam via `ffmpeg`, while keeping the latest frame
+/// for live preview in the PC Hub UI.
+pub struct CameraBridgeManager {
+    active: AtomicBool,
+    facing: Mutex<String>,
+    v4l2_device: Mutex<Option<String>>,
+    frames_received: AtomicU64,
+    ffmpeg_stdin: Mutex<Option<ChildStdin>>,
+    ffmpeg_child: Mutex<Option<Child>>,
+    latest_jpeg: Mutex<Option<Vec<u8>>>,
+}
+
+impl Default for CameraBridgeManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CameraBridgeManager {
+    pub fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            facing: Mutex::new("back".to_string()),
+            v4l2_device: Mutex::new(detect_v4l2loopback_device()),
+            frames_received: AtomicU64::new(0),
+            ffmpeg_stdin: Mutex::new(None),
+            ffmpeg_child: Mutex::new(None),
+            latest_jpeg: Mutex::new(None),
+        }
+    }
+
+    pub fn set_facing(&self, facing: String) {
+        if let Ok(mut g) = self.facing.lock() {
+            *g = facing;
+        }
+    }
+
+    pub fn current_facing(&self) -> String {
+        self.facing
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "back".to_string())
+    }
+
+    pub fn status(&self) -> CameraStatus {
+        let dev = detect_v4l2loopback_device().or_else(|| {
+            self.v4l2_device.lock().ok().and_then(|g| g.clone())
+        });
+        if let Ok(mut g) = self.v4l2_device.lock() {
+            *g = dev.clone();
+        }
+        CameraStatus {
+            active: self.active.load(Ordering::SeqCst),
+            facing: self.current_facing(),
+            v4l2_ready: dev.is_some(),
+            v4l2_device: dev,
+            frames_received: self.frames_received.load(Ordering::SeqCst),
+        }
+    }
+
+    pub fn begin_incoming_stream(&self, width: u32, height: u32, fps: u32) {
+        self.end_incoming_stream();
+        self.frames_received.store(0, Ordering::SeqCst);
+        self.active.store(true, Ordering::SeqCst);
+
+        let dev = detect_v4l2loopback_device();
+        if let Ok(mut g) = self.v4l2_device.lock() {
+            *g = dev.clone();
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(v4l2_dev) = dev {
+            let size_arg = format!("{}x{}", width.clamp(160, 1920), height.clamp(120, 1080));
+            let fps_arg = fps.clamp(5, 60).to_string();
+            match Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "mjpeg",
+                    "-r",
+                    &fps_arg,
+                    "-i",
+                    "pipe:0",
+                    "-s",
+                    &size_arg,
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-f",
+                    "v4l2",
+                    &v4l2_dev,
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    let stdin = child.stdin.take();
+                    if let Ok(mut g) = self.ffmpeg_stdin.lock() {
+                        *g = stdin;
+                    }
+                    if let Ok(mut g) = self.ffmpeg_child.lock() {
+                        *g = Some(child);
+                    }
+                    println!(
+                        "[Ecosystem][Camera] Streaming Continuity Camera into virtual webcam {} ({} @ {}fps)",
+                        v4l2_dev, size_arg, fps_arg
+                    );
+                }
+                Err(err) => {
+                    eprintln!("[Ecosystem][Camera] Failed to spawn ffmpeg v4l2 bridge: {}", err);
+                }
+            }
+        } else {
+            println!(
+                "[Ecosystem][Camera] Preview mode active (load v4l2loopback via tools/linux/setup_v4l2loopback.sh for /dev/video10)"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (width, height, fps);
+        }
+    }
+
+    pub fn push_jpeg_frame(&self, jpeg: &[u8]) {
+        // Basic JPEG SOI check (0xFF 0xD8)
+        if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+            return;
+        }
+        self.frames_received.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut g) = self.latest_jpeg.lock() {
+            *g = Some(jpeg.to_vec());
+        }
+        if let Ok(mut g) = self.ffmpeg_stdin.lock() {
+            if let Some(ref mut stdin) = *g {
+                if stdin.write_all(jpeg).is_err() {
+                    *g = None;
+                }
+            }
+        }
+    }
+
+    pub fn end_incoming_stream(&self) {
+        self.active.store(false, Ordering::SeqCst);
+        if let Ok(mut g) = self.ffmpeg_stdin.lock() {
+            g.take();
+        }
+        if let Ok(mut g) = self.ffmpeg_child.lock() {
+            if let Some(mut child) = g.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    pub fn latest_preview_data_url(&self) -> Option<String> {
+        let bytes = self.latest_jpeg.lock().ok()?.clone()?;
+        Some(format!("data:image/jpeg;base64,{}", BASE64.encode(bytes)))
+    }
+}
+
+impl Drop for CameraBridgeManager {
+    fn drop(&mut self) {
+        self.end_incoming_stream();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_jpeg_and_caches_valid_jpeg_preview() {
+        let mgr = CameraBridgeManager::new();
+        mgr.push_jpeg_frame(b"not a jpeg");
+        assert_eq!(mgr.status().frames_received, 0);
+        assert!(mgr.latest_preview_data_url().is_none());
+
+        mgr.push_jpeg_frame(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]);
+        assert_eq!(mgr.status().frames_received, 1);
+        let url = mgr.latest_preview_data_url().expect("preview url");
+        assert!(url.starts_with("data:image/jpeg;base64,"));
+    }
+}

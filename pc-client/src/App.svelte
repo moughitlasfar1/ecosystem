@@ -13,7 +13,7 @@
     TransferSummary,
   } from './lib/types';
 
-  type TabId = 'hub' | 'control' | 'files' | 'security';
+  type TabId = 'hub' | 'control' | 'studio' | 'files' | 'security';
 
   let activeTab = $state<TabId>('hub');
   let status: HubStatus | null = $state(null);
@@ -36,6 +36,11 @@
   let sendingFile = $state(false);
   let handoffUrlInput = $state('');
   let replyDrafts = $state<Record<string, string>>({});
+  let audioTarget = $state<'phone' | 'tv'>('phone');
+  let cameraPreview = $state('');
+  let ucTarget = $state<'phone' | 'tv'>('phone');
+  let ucEdge = $state<'right' | 'left'>('right');
+  let ucPointerLocked = $state(false);
 
   let qrDataUrl = $state('');
   let lastQrUri = '';
@@ -152,6 +157,10 @@
       adbTargets = targets;
       receivedFiles = files;
       await updateQr(next.pairing_uri);
+      if (next.camera?.active && activeTab === 'studio') {
+        const snap = await invoke<string | null>('get_camera_preview');
+        if (snap) cameraPreview = snap;
+      }
     } catch {
       // Ignore transient errors
     }
@@ -477,6 +486,110 @@
     }
   }
 
+  async function toggleAudioSink() {
+    try {
+      if (status?.audio_sink?.active) {
+        await invoke('stop_audio_sink');
+        showToast('PipeWire audio sink stopped');
+      } else {
+        await invoke('start_audio_sink', { target: audioTarget });
+        showToast(`Created "Ecosystem_Audio" sink -> ${audioTarget === 'tv' ? 'Android TV' : 'Phone'}`);
+      }
+      await refreshStatus();
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  async function toggleCamera() {
+    try {
+      if (status?.camera?.active) {
+        await invoke('stop_continuity_camera');
+        cameraPreview = '';
+        showToast('Continuity Camera stopped');
+      } else {
+        await invoke('start_continuity_camera', { facing: status?.camera?.facing ?? 'back' });
+        showToast('Requested Continuity Camera from Phone');
+      }
+      await refreshStatus();
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  async function flipCameraLens() {
+    await invoke('switch_camera_lens');
+    await refreshStatus();
+  }
+
+  async function toggleSidecarDisplay() {
+    if (status?.display_stream?.active) {
+      await invoke('stop_display_stream');
+      showToast('Sidecar display stream stopped');
+    } else {
+      await invoke('start_display_stream', { fps: 10, quality: 72 });
+      showToast('Sidecar display streaming — open Sidecar Display on Phone');
+    }
+    await refreshStatus();
+  }
+
+  async function engageUniversalControl(el: HTMLElement) {
+    await invoke('set_universal_control', { active: true, target: ucTarget, edge: ucEdge });
+    try {
+      await el.requestPointerLock?.();
+      ucPointerLocked = true;
+    } catch {
+      ucPointerLocked = true;
+    }
+    await refreshStatus();
+  }
+
+  async function releaseUniversalControl() {
+    if (document.pointerLockElement) {
+      document.exitPointerLock();
+    }
+    ucPointerLocked = false;
+    await invoke('set_universal_control', { active: false, target: ucTarget, edge: ucEdge });
+    await refreshStatus();
+  }
+
+  async function onUcMouseMove(e: MouseEvent) {
+    if (!ucPointerLocked) return;
+    const dev = adbTargets.find((d) => d.target === ucTarget);
+    const w = dev?.width ?? (ucTarget === 'tv' ? 1920 : 1080);
+    const h = dev?.height ?? (ucTarget === 'tv' ? 1080 : 2400);
+    await invoke('universal_control_move', {
+      dx: e.movementX * 2.0,
+      dy: e.movementY * 2.0,
+      width: w,
+      height: h,
+    });
+  }
+
+  async function onUcMouseDown() {
+    if (!ucPointerLocked) return;
+    const dev = adbTargets.find((d) => d.target === ucTarget);
+    const w = dev?.width ?? (ucTarget === 'tv' ? 1920 : 1080);
+    const h = dev?.height ?? (ucTarget === 'tv' ? 1080 : 2400);
+    await invoke('universal_control_click', { width: w, height: h });
+  }
+
+  async function onUcKeyDown(e: KeyboardEvent) {
+    if (!ucPointerLocked) return;
+    if (e.key === 'Escape') {
+      await releaseUniversalControl();
+      return;
+    }
+    e.preventDefault();
+    if (e.key === 'Enter') {
+      await invoke('send_device_key', { target: ucTarget, key: 'DpadCenter' });
+    } else if (e.key === 'Backspace') {
+      await invoke('send_device_key', { target: ucTarget, key: 'Back' });
+    } else if (e.key.length === 1) {
+      await invoke('send_device_text', { target: ucTarget, text: e.key });
+    }
+  }
+
   async function openFolder() {
     await invoke('open_received_folder');
   }
@@ -508,6 +621,16 @@
         </svg>
       </span>
       <span>Control</span>
+    </button>
+
+    <button class="rail-item" class:active={activeTab === 'studio'} onclick={() => (activeTab = 'studio')}>
+      <span class="rail-pill">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M15 10l4.553-2.276A1 1 0 0 1 21 8.618v6.764a1 1 0 0 1-1.447.894L15 14v-4z" />
+          <rect x="3" y="6" width="12" height="12" rx="2.5" />
+        </svg>
+      </span>
+      <span>Studio</span>
     </button>
 
     <button class="rail-item" class:active={activeTab === 'files'} onclick={() => (activeTab = 'files')}>
@@ -567,7 +690,7 @@
             </svg>
           </div>
           <div class="device-title">This PC</div>
-          <div class="device-sub">Hub · v{status?.app_version ?? '0.6.0'} · FP {formatFp(status?.fingerprint)}</div>
+          <div class="device-sub">Hub · v{status?.app_version ?? '0.7.0'} · FP {formatFp(status?.fingerprint)}</div>
           <div class="device-badge badge-indigo">
             {status?.input_ready ? 'Hosting · libei' : 'Hosting'}
           </div>
@@ -911,6 +1034,138 @@
             {:else}
               <p class="muted-copy">Click Refresh Screen to tap/swipe directly, or launch 60fps Live Mirror.</p>
             {/if}
+          </div>
+        </div>
+      </div>
+
+    {:else if activeTab === 'studio'}
+      <header class="sub-header">
+        <div>
+          <div class="eyebrow">AUDIO, CAMERA & SIDECAR</div>
+          <h2>Continuity Studio</h2>
+        </div>
+      </header>
+
+      <div class="control-layout">
+        <!-- PipeWire Virtual Audio Sink -->
+        <div class="surface-card">
+          <div class="card-top">
+            <h3>PipeWire Audio Sink</h3>
+            <span class="device-badge badge-indigo">
+              {status?.audio_sink?.active ? 'Live · 48kHz PCM' : 'Idle'}
+            </span>
+          </div>
+          <p class="muted-copy">
+            Creates an <strong>Ecosystem_Audio</strong> output in KDE Plasma Sound settings and streams encrypted low-latency audio to your Phone or TV.
+          </p>
+          <div class="pill-row" style="margin-top: 8px; align-items: center;">
+            <div class="mode-seg">
+              <button class="mode-btn" class:active={audioTarget === 'phone'} onclick={() => (audioTarget = 'phone')}>Phone</button>
+              <button class="mode-btn" class:active={audioTarget === 'tv'} onclick={() => (audioTarget = 'tv')}>Android TV</button>
+            </div>
+            <button
+              class={status?.audio_sink?.active ? 'btn-coral-sm' : 'btn-primary-sm'}
+              onclick={toggleAudioSink}
+            >
+              {status?.audio_sink?.active ? 'Stop Audio Sink' : 'Start Audio Sink'}
+            </button>
+          </div>
+        </div>
+
+        <!-- Continuity Camera (v4l2loopback) -->
+        <div class="surface-card">
+          <div class="card-top">
+            <h3>Continuity Camera</h3>
+            <span class="device-badge badge-indigo">
+              {status?.camera?.v4l2_ready ? status.camera.v4l2_device : 'Preview only'}
+            </span>
+          </div>
+          <p class="muted-copy">
+            {#if status?.camera?.v4l2_ready}
+              Virtual webcam <strong>{status.camera.v4l2_device}</strong> ready for OBS, Zoom, and browsers ({status.camera.frames_received} frames).
+            {:else}
+              Run <code>bash tools/linux/setup_v4l2loopback.sh</code> once to expose <code>/dev/video10</code> to OBS/Zoom/Browser.
+            {/if}
+          </p>
+          <div class="pill-row" style="margin-top: 8px;">
+            <button
+              class={status?.camera?.active ? 'btn-coral-sm' : 'btn-primary-sm'}
+              onclick={toggleCamera}
+            >
+              {status?.camera?.active ? 'Stop Webcam' : 'Start Phone Webcam'}
+            </button>
+            <button class="btn-soft" onclick={flipCameraLens}>
+              Flip Lens ({status?.camera?.facing ?? 'back'})
+            </button>
+          </div>
+          {#if cameraPreview}
+            <img src={cameraPreview} alt="Continuity Camera Live" class="preview-img" style="margin-top: 10px;" />
+          {/if}
+        </div>
+
+        <!-- Universal Control (Edge-Hopping Cursor) -->
+        <div class="surface-card">
+          <div class="card-top">
+            <h3>Universal Control</h3>
+            <span class="device-badge badge-indigo">
+              {ucPointerLocked ? `Controlling ${ucTarget.toUpperCase()}` : 'Ready'}
+            </span>
+          </div>
+          <p class="muted-copy">
+            Capture your PC mouse & keyboard to drive your Phone or Android TV seamlessly. Press <strong>Esc</strong> to return to PC.
+          </p>
+          <div class="pill-row" style="margin-top: 6px; align-items: center;">
+            <div class="mode-seg">
+              <button class="mode-btn" class:active={ucTarget === 'phone'} onclick={() => (ucTarget = 'phone')}>Phone</button>
+              <button class="mode-btn" class:active={ucTarget === 'tv'} onclick={() => (ucTarget = 'tv')}>TV</button>
+            </div>
+            <div class="mode-seg">
+              <button class="mode-btn" class:active={ucEdge === 'left'} onclick={() => (ucEdge = 'left')}>Left Edge</button>
+              <button class="mode-btn" class:active={ucEdge === 'right'} onclick={() => (ucEdge = 'right')}>Right Edge</button>
+            </div>
+          </div>
+          <!-- svelte-ignore a11y_no_noninteractive_tabindex a11y_no_noninteractive_element_interactions -->
+          <div
+            class="uc-pad"
+            class:locked={ucPointerLocked}
+            tabindex="0"
+            role="application"
+            aria-label="Universal Control Capture Pad"
+            onclick={(e) => {
+              if (!ucPointerLocked) engageUniversalControl(e.currentTarget as HTMLElement);
+            }}
+            onmousemove={onUcMouseMove}
+            onmousedown={onUcMouseDown}
+            onkeydown={onUcKeyDown}
+          >
+            {#if ucPointerLocked}
+              <strong>Cursor Active on {ucTarget === 'tv' ? 'Android TV' : 'Phone'}</strong>
+              <span>Move mouse, click to tap, type directly · Press Esc to release</span>
+            {:else}
+              <strong>Click here to hop cursor to {ucTarget === 'tv' ? 'Android TV' : 'Phone'}</strong>
+              <span>Configured on {ucEdge} display edge</span>
+            {/if}
+          </div>
+        </div>
+
+        <!-- Sidecar / Second Screen Display Mirror -->
+        <div class="surface-card">
+          <div class="card-top">
+            <h3>Sidecar Display</h3>
+            <span class="device-badge badge-indigo">
+              {status?.display_stream?.active ? `Live · ${status.display_stream.fps} fps` : 'Standby'}
+            </span>
+          </div>
+          <p class="muted-copy">
+            Stream your KDE Plasma desktop over the encrypted LAN channel to your Phone and control it with direct touch gestures.
+          </p>
+          <div class="pill-row" style="margin-top: 10px;">
+            <button
+              class={status?.display_stream?.active ? 'btn-coral-sm' : 'btn-teal-sm'}
+              onclick={toggleSidecarDisplay}
+            >
+              {status?.display_stream?.active ? 'Stop Sidecar Stream' : 'Start Sidecar Stream'}
+            </button>
           </div>
         </div>
       </div>
@@ -1907,6 +2162,36 @@
     font-size: 12px;
     font-weight: 800;
     cursor: pointer;
+  }
+
+  .uc-pad {
+    margin-top: 10px;
+    min-height: 112px;
+    border-radius: 26px;
+    border: 2px dashed var(--m3-outline);
+    background: var(--m3-surface-soft);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    text-align: center;
+    padding: 16px;
+    cursor: pointer;
+    color: var(--m3-ink);
+  }
+
+  .uc-pad.locked {
+    border-style: solid;
+    border-color: var(--m3-primary);
+    background: var(--m3-primary-container);
+    color: var(--m3-on-primary-container);
+  }
+
+  .uc-pad span {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--m3-ink-muted);
   }
 
   .snackbar {

@@ -31,6 +31,11 @@ export type EcosystemEventType =
   | "notification_action" |
   | "media_state" |
   | "media_control" |
+  | "audio_stream_control" |
+  | "camera_stream_control" |
+  | "display_stream_control" |
+  | "stream_open" |
+  | "universal_control_state" |
   | "error" |
   | "ack";
 
@@ -64,6 +69,11 @@ export const ECOSYSTEM_EVENT_TYPES: readonly EcosystemEventType[] = [
   "notification_action",
   "media_state",
   "media_control",
+  "audio_stream_control",
+  "camera_stream_control",
+  "display_stream_control",
+  "stream_open",
+  "universal_control_state",
   "error",
   "ack",
 ] as const;
@@ -115,6 +125,11 @@ export const ECOSYSTEM_REQUIRED_FIELDS: Record<EcosystemEventType, readonly stri
   "notification_action": ["notification_id", "action"],
   "media_state": ["player", "status", "title"],
   "media_control": ["action"],
+  "audio_stream_control": ["action"],
+  "camera_stream_control": ["action"],
+  "display_stream_control": ["action"],
+  "stream_open": ["stream_kind"],
+  "universal_control_state": ["active"],
   "error": ["code", "message"],
   "ack": ["ack_seq", "status"],
 } as const;

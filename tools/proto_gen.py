@@ -147,6 +147,11 @@ def check_sync(
         "handoff_activity",
         "notification_action",
         "media_control",
+        "audio_stream_control",
+        "camera_stream_control",
+        "display_stream_control",
+        "stream_open",
+        "universal_control_state",
         "error",
     }
     dart_events = set(re.findall(r"type:\s*'([a-z_]+)'", dart_src))

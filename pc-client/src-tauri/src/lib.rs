@@ -1,3 +1,5 @@
+pub mod audio_bridge;
+pub mod camera_bridge;
 pub mod clipboard_watcher;
 pub mod desktop_notify;
 pub mod discovery;
@@ -6,10 +8,12 @@ pub mod mpris_bridge;
 pub mod network_listener;
 pub mod pairing;
 pub mod protocol;
+pub mod screen_bridge;
 pub mod secure_channel;
 pub mod transfer;
 pub mod tray;
 pub mod tv_adb_bridge;
+pub mod universal_control;
 #[cfg(target_os = "linux")]
 pub mod wayland_ei;
 
@@ -20,6 +24,8 @@ use serde::Serialize;
 use tauri::State;
 use tokio::sync::broadcast;
 
+use crate::audio_bridge::AudioSinkStatus;
+use crate::camera_bridge::CameraStatus;
 use crate::discovery::DiscoveryAdvertiser;
 use crate::media_server::{MediaRegistry, SharedFileEntry};
 use crate::mpris_bridge::MediaStateInfo;
@@ -29,10 +35,12 @@ use crate::pairing::{
     SessionTokenStore, DEFAULT_PAIRING_WINDOW_SECS,
 };
 use crate::protocol::{EcosystemEvent, WireEnvelope};
+use crate::screen_bridge::DisplayStreamStatus;
 use crate::transfer::{
     PendingTransferPrompt, TransferManager, TransferSummary, DEFAULT_MAX_TRANSFER_BYTES,
 };
 use crate::tv_adb_bridge::{AdbDeviceInfo, DeviceCommand, DeviceTarget};
+use crate::universal_control::UniversalControlInfo;
 
 pub const WS_PORT: u16 = 8900;
 pub const MEDIA_PORT: u16 = 8901;
@@ -69,6 +77,10 @@ pub struct HubStatus {
     pub recent_notifications: Vec<MirroredNotification>,
     pub recent_handoffs: Vec<HandoffItem>,
     pub current_media: Option<MediaStateInfo>,
+    pub audio_sink: AudioSinkStatus,
+    pub camera: CameraStatus,
+    pub display_stream: DisplayStreamStatus,
+    pub universal_control: UniversalControlInfo,
     pub active_transfers: Vec<TransferSummary>,
     pub pending_transfers: Vec<PendingTransferPrompt>,
 }
@@ -126,6 +138,10 @@ fn get_hub_status(ctx: State<'_, AppContext>) -> HubStatus {
         recent_notifications: ctx.service_state.list_notifications(),
         recent_handoffs: ctx.service_state.list_handoffs(),
         current_media: ctx.service_state.current_media(),
+        audio_sink: ctx.service_state.audio.status(),
+        camera: ctx.service_state.camera.status(),
+        display_stream: ctx.service_state.screen.status(),
+        universal_control: ctx.service_state.universal_control.status(),
         active_transfers: ctx.transfers.list_transfers(),
         pending_transfers: ctx.transfers.list_pending_prompts(),
     }
@@ -306,6 +322,226 @@ fn clear_handoffs(ctx: State<'_, AppContext>) {
 #[tauri::command]
 fn control_pc_media(action: String, volume: Option<f32>) -> Result<(), String> {
     mpris_bridge::handle_media_control(&action, volume)
+}
+
+#[tauri::command]
+fn start_audio_sink(ctx: State<'_, AppContext>, target: Option<String>) -> Result<AudioSinkStatus, String> {
+    let status = ctx.service_state.audio.start(target.clone())?;
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::AudioStreamControl {
+            action: "start".to_string(),
+            sample_rate: audio_bridge::AUDIO_SAMPLE_RATE,
+            channels: audio_bridge::AUDIO_CHANNELS,
+            encoding: "pcm_s16le".to_string(),
+            target,
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&env) {
+        let _ = ctx.outbound_tx.send(json);
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+fn stop_audio_sink(ctx: State<'_, AppContext>) -> AudioSinkStatus {
+    ctx.service_state.audio.stop();
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::AudioStreamControl {
+            action: "stop".to_string(),
+            sample_rate: audio_bridge::AUDIO_SAMPLE_RATE,
+            channels: audio_bridge::AUDIO_CHANNELS,
+            encoding: "pcm_s16le".to_string(),
+            target: None,
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&env) {
+        let _ = ctx.outbound_tx.send(json);
+    }
+    ctx.service_state.audio.status()
+}
+
+#[tauri::command]
+fn start_continuity_camera(
+    ctx: State<'_, AppContext>,
+    facing: Option<String>,
+) -> CameraStatus {
+    let face = facing.unwrap_or_else(|| ctx.service_state.camera.current_facing());
+    ctx.service_state.camera.set_facing(face.clone());
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::CameraStreamControl {
+            action: "start".to_string(),
+            width: 1280,
+            height: 720,
+            fps: 30,
+            facing: face,
+            encoding: "mjpeg".to_string(),
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&env) {
+        let _ = ctx.outbound_tx.send(json);
+    }
+    ctx.service_state.camera.status()
+}
+
+#[tauri::command]
+fn stop_continuity_camera(ctx: State<'_, AppContext>) -> CameraStatus {
+    ctx.service_state.camera.end_incoming_stream();
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::CameraStreamControl {
+            action: "stop".to_string(),
+            width: 1280,
+            height: 720,
+            fps: 30,
+            facing: ctx.service_state.camera.current_facing(),
+            encoding: "mjpeg".to_string(),
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&env) {
+        let _ = ctx.outbound_tx.send(json);
+    }
+    ctx.service_state.camera.status()
+}
+
+#[tauri::command]
+fn switch_camera_lens(ctx: State<'_, AppContext>) -> CameraStatus {
+    let next = if ctx.service_state.camera.current_facing() == "front" {
+        "back".to_string()
+    } else {
+        "front".to_string()
+    };
+    ctx.service_state.camera.set_facing(next.clone());
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::CameraStreamControl {
+            action: "switch_lens".to_string(),
+            width: 1280,
+            height: 720,
+            fps: 30,
+            facing: next,
+            encoding: "mjpeg".to_string(),
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&env) {
+        let _ = ctx.outbound_tx.send(json);
+    }
+    ctx.service_state.camera.status()
+}
+
+#[tauri::command]
+fn get_camera_preview(ctx: State<'_, AppContext>) -> Option<String> {
+    ctx.service_state.camera.latest_preview_data_url()
+}
+
+#[tauri::command]
+fn start_display_stream(
+    ctx: State<'_, AppContext>,
+    fps: Option<u32>,
+    quality: Option<u32>,
+) -> DisplayStreamStatus {
+    let f = fps.unwrap_or(8);
+    let q = quality.unwrap_or(72);
+    let status = ctx.service_state.screen.start(f, q);
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::DisplayStreamControl {
+            action: "start".to_string(),
+            fps: f,
+            quality: q,
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&env) {
+        let _ = ctx.outbound_tx.send(json);
+    }
+    status
+}
+
+#[tauri::command]
+fn stop_display_stream(ctx: State<'_, AppContext>) -> DisplayStreamStatus {
+    ctx.service_state.screen.stop();
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::DisplayStreamControl {
+            action: "stop".to_string(),
+            fps: 8,
+            quality: 72,
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&env) {
+        let _ = ctx.outbound_tx.send(json);
+    }
+    ctx.service_state.screen.status()
+}
+
+#[tauri::command]
+fn set_universal_control(
+    ctx: State<'_, AppContext>,
+    active: bool,
+    target: Option<String>,
+    edge: Option<String>,
+) -> UniversalControlInfo {
+    let info = ctx
+        .service_state
+        .universal_control
+        .set_state(active, target, edge);
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::UniversalControlState {
+            active: info.active,
+            edge: Some(info.edge.clone()),
+            target: Some(info.target.clone()),
+            cursor_x: Some(info.cursor_x),
+            cursor_y: Some(info.cursor_y),
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&env) {
+        let _ = ctx.outbound_tx.send(json);
+    }
+    info
+}
+
+#[tauri::command]
+fn universal_control_move(
+    ctx: State<'_, AppContext>,
+    dx: f32,
+    dy: f32,
+    width: u32,
+    height: u32,
+) -> UniversalControlInfo {
+    let (nx, ny, _, _) = ctx
+        .service_state
+        .universal_control
+        .move_delta(dx, dy, width, height);
+    let info = ctx.service_state.universal_control.status();
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::UniversalControlState {
+            active: info.active,
+            edge: Some(info.edge.clone()),
+            target: Some(info.target.clone()),
+            cursor_x: Some(nx),
+            cursor_y: Some(ny),
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&env) {
+        let _ = ctx.outbound_tx.send(json);
+    }
+    info
+}
+
+#[tauri::command]
+fn universal_control_click(ctx: State<'_, AppContext>, width: u32, height: u32) {
+    let info = ctx.service_state.universal_control.status();
+    let dev = DeviceTarget::from_str(&info.target);
+    let px = (info.cursor_x * width.max(1) as f32).round() as i32;
+    let py = (info.cursor_y * height.max(1) as f32).round() as i32;
+    let _ = ctx
+        .service_state
+        .adb_tx
+        .send(DeviceCommand::Tap { target: dev, x: px, y: py });
 }
 
 #[tauri::command]
@@ -558,6 +794,17 @@ pub fn run() {
             open_handoff_url,
             clear_handoffs,
             control_pc_media,
+            start_audio_sink,
+            stop_audio_sink,
+            start_continuity_camera,
+            stop_continuity_camera,
+            switch_camera_lens,
+            get_camera_preview,
+            start_display_stream,
+            stop_display_stream,
+            set_universal_control,
+            universal_control_move,
+            universal_control_click,
             cast_local_file,
             list_adb_targets,
             send_device_key,

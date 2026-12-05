@@ -73,6 +73,26 @@ class EcosystemClipboardService : Service() {
             return instance?.broadcastToAllPeers(json) ?: false
         }
 
+        fun startAudioReceive(): Boolean {
+            return instance?.startAudioStream(48000, 2) ?: false
+        }
+
+        fun stopAudioReceive() {
+            instance?.stopAudioStream()
+        }
+
+        fun startCameraStream(facing: String = "back"): Boolean {
+            return instance?.startContinuityCamera(1280, 720, 25, facing) ?: false
+        }
+
+        fun stopCameraStream() {
+            instance?.stopContinuityCamera()
+        }
+
+        fun switchCameraLens() {
+            instance?.cameraStreamer?.switchLens()
+        }
+
         fun currentDeviceId(context: Context): String {
             return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .getString(KEY_DEVICE_ID, "android-peer") ?: "android-peer"
@@ -194,6 +214,8 @@ class EcosystemClipboardService : Service() {
 
     private val peers = ConcurrentHashMap<String, PeerSocketState>()
     private var localServer: LocalPeerServer? = null
+    private var audioPlayer: AudioStreamPlayer? = null
+    private var cameraStreamer: ContinuityCameraStreamer? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -390,6 +412,8 @@ class EcosystemClipboardService : Service() {
     override fun onDestroy() {
         mainHandler.removeCallbacks(wakeRenewRunnable)
         releaseNetworkLocks()
+        stopAudioStream()
+        stopContinuityCamera()
         localServer?.stop()
         localServer = null
         clipboardManager.removePrimaryClipChangedListener(clipListener)
@@ -552,14 +576,18 @@ class EcosystemClipboardService : Service() {
                 }
 
                 val myCaps = listOf(
+                    "audio_stream",
+                    "camera_stream",
                     "cast",
                     "clipboard",
                     "clipboard_image",
+                    "display_stream",
                     "files.v2",
                     "handoff",
                     "input",
                     "media_control",
-                    "notifications"
+                    "notifications",
+                    "universal_control"
                 )
                 val cliHelloHash = if (srvHelloHash != null) {
                     CryptoPrimitives.helloCapsHash(1, 1, myCaps)
@@ -577,7 +605,7 @@ class EcosystemClipboardService : Service() {
                     .put("client_nonce", CryptoPrimitives.encodeBase64(cliNonce))
                     .put("proto", JSONObject().put("major", 1).put("minor", 1))
                     .put("caps", JSONArray(myCaps))
-                    .put("app_version", "0.6.0")
+                    .put("app_version", "0.7.0")
                     .toString()
                 ws.send(kex)
 
@@ -693,6 +721,37 @@ class EcosystemClipboardService : Service() {
                     }
                 }
 
+                "audio_stream_control" -> {
+                    if (!state.authenticated) return
+                    val action = obj.optString("action", "")
+                    val target = obj.optString("target", "")
+                    val myRole = if (isRunningOnTv()) "tv" else "phone"
+                    if (action == "start") {
+                        if (target.isEmpty() || target == myRole) {
+                            val sr = obj.optInt("sample_rate", 48000)
+                            val chs = obj.optInt("channels", 2)
+                            startAudioStream(sr, chs)
+                        }
+                    } else if (action == "stop") {
+                        stopAudioStream()
+                    }
+                }
+
+                "camera_stream_control" -> {
+                    if (!state.authenticated || isRunningOnTv()) return
+                    when (obj.optString("action", "")) {
+                        "start" -> {
+                            val w = obj.optInt("width", 1280)
+                            val h = obj.optInt("height", 720)
+                            val fps = obj.optInt("fps", 25)
+                            val face = obj.optString("facing", "back")
+                            startContinuityCamera(w, h, fps, face)
+                        }
+                        "switch_lens" -> cameraStreamer?.switchLens()
+                        "stop" -> stopContinuityCamera()
+                    }
+                }
+
                 "launch_app" -> {
                     if (!state.authenticated) return
                     val pkg = obj.optString("package_name", "")
@@ -712,6 +771,56 @@ class EcosystemClipboardService : Service() {
             }
         } catch (_: Exception) {
         }
+    }
+
+    private fun startAudioStream(sampleRate: Int, channels: Int): Boolean {
+        val pcUrl = peers["pc"]?.currentUrl
+            ?: getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString("pc_ws_url", null)
+            ?: return false
+        stopAudioStream()
+        val player = AudioStreamPlayer(
+            context = this,
+            wsUrl = pcUrl,
+            deviceId = currentDeviceId(this),
+            securityStore = securityStore,
+            sampleRate = sampleRate,
+            channels = channels
+        )
+        audioPlayer = player
+        player.start()
+        return true
+    }
+
+    private fun stopAudioStream() {
+        audioPlayer?.stop()
+        audioPlayer = null
+    }
+
+    private fun startContinuityCamera(width: Int, height: Int, fps: Int, facing: String): Boolean {
+        val pcUrl = peers["pc"]?.currentUrl
+            ?: getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString("pc_ws_url", null)
+            ?: return false
+        stopContinuityCamera()
+        val streamer = ContinuityCameraStreamer(
+            context = this,
+            wsUrl = pcUrl,
+            deviceId = currentDeviceId(this),
+            securityStore = securityStore,
+            width = width,
+            height = height,
+            fps = fps,
+            initialFacing = facing
+        )
+        val ok = streamer.start()
+        if (ok) {
+            cameraStreamer = streamer
+        }
+        return ok
+    }
+
+    private fun stopContinuityCamera() {
+        cameraStreamer?.stop()
+        cameraStreamer = null
     }
 
     private fun ensureNotificationChannel() {

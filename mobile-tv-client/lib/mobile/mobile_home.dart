@@ -12,6 +12,7 @@ import '../core/transfer_service.dart';
 import '../core/ws_client.dart';
 import 'files_screen.dart';
 import 'remote_screen.dart';
+import 'sidecar_screen.dart';
 import 'touchpad_screen.dart';
 
 /// Material 3 Expressive Phone shell matching Phone.dc.html:
@@ -62,6 +63,8 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   String? _pendingPcPin;
   String? _pendingTvPin;
   bool _notifAccessEnabled = false;
+  bool _cameraStreaming = false;
+  bool _audioReceiving = false;
   Map<String, dynamic>? _pcMedia;
 
   StreamSubscription? _peersSub;
@@ -982,6 +985,127 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                       widget.platformBridge.requestIgnoreBatteryOptimizations();
                     },
                   ),
+                  ActionChip(
+                    backgroundColor: const Color(0xFFE9E8FF),
+                    side: BorderSide.none,
+                    avatar: Icon(
+                      _cameraStreaming
+                          ? Icons.videocam_rounded
+                          : Icons.videocam_outlined,
+                      size: 18,
+                      color: const Color(0xFF3F43B0),
+                    ),
+                    label: Text(
+                      _cameraStreaming ? 'Stop Webcam' : 'Continuity Camera',
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFF0A0C6B),
+                      ),
+                    ),
+                    onPressed: () async {
+                      Navigator.pop(ctx);
+                      if (_cameraStreaming) {
+                        await widget.platformBridge.stopContinuityCamera();
+                        setState(() => _cameraStreaming = false);
+                        _showToast('Continuity Camera stopped');
+                      } else {
+                        final ok =
+                            await widget.platformBridge.startContinuityCamera();
+                        if (ok) {
+                          setState(() => _cameraStreaming = true);
+                          _showToast('Streaming camera to PC webcam');
+                        } else {
+                          _showToast('Grant Camera permission & tap again');
+                        }
+                      }
+                    },
+                  ),
+                  if (_cameraStreaming)
+                    ActionChip(
+                      backgroundColor: Colors.white,
+                      side: BorderSide.none,
+                      avatar: const Icon(
+                        Icons.cameraswitch_rounded,
+                        size: 18,
+                        color: Color(0xFF3F43B0),
+                      ),
+                      label: const Text(
+                        'Flip Lens',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF0A0C6B),
+                        ),
+                      ),
+                      onPressed: () {
+                        Navigator.pop(ctx);
+                        widget.platformBridge.switchCameraLens();
+                      },
+                    ),
+                  ActionChip(
+                    backgroundColor: const Color(0xFFD6F5E3),
+                    side: BorderSide.none,
+                    avatar: Icon(
+                      _audioReceiving
+                          ? Icons.headphones_rounded
+                          : Icons.headphones_outlined,
+                      size: 18,
+                      color: const Color(0xFF0A3320),
+                    ),
+                    label: Text(
+                      _audioReceiving ? 'Stop PC Audio' : 'PC Audio Sink',
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFF0A3320),
+                      ),
+                    ),
+                    onPressed: () async {
+                      Navigator.pop(ctx);
+                      if (_audioReceiving) {
+                        await widget.platformBridge.stopAudioReceive();
+                        setState(() => _audioReceiving = false);
+                        _showToast('PC audio stream stopped');
+                      } else {
+                        final ok =
+                            await widget.platformBridge.startAudioReceive();
+                        if (ok) {
+                          setState(() => _audioReceiving = true);
+                          _showToast('Receiving encrypted PC audio');
+                        } else {
+                          _showToast('Connect to PC first');
+                        }
+                      }
+                    },
+                  ),
+                  if (_pcAuthenticated && _pcPeer != null)
+                    ActionChip(
+                      backgroundColor: const Color(0xFFFFE8C8),
+                      side: BorderSide.none,
+                      avatar: const Icon(
+                        Icons.desktop_windows_rounded,
+                        size: 18,
+                        color: Color(0xFF422600),
+                      ),
+                      label: const Text(
+                        'Sidecar Display',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF422600),
+                        ),
+                      ),
+                      onPressed: () {
+                        Navigator.pop(ctx);
+                        Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => SidecarScreen(
+                              deviceId: _deviceId,
+                              pcPeer: _pcPeer!,
+                              pairing: _pairing,
+                              controlWs: _pcWs,
+                            ),
+                          ),
+                        );
+                      },
+                    ),
                   ActionChip(
                     backgroundColor: const Color(0xFFBDF0F1),
                     side: BorderSide.none,

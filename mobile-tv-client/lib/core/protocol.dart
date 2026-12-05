@@ -3,19 +3,23 @@ import 'package:uuid/uuid.dart';
 
 const int kProtocolMajor = 1;
 const int kProtocolMinor = 1;
-const String kAppVersion = '0.6.0';
+const String kAppVersion = '0.7.0';
 const String kSupportedProtocolRange = '1.0..1.1';
 
 const List<String> kBaselineV10Caps = ['cast', 'clipboard', 'input'];
 const List<String> kDefaultClientCaps = [
+  'audio_stream',
+  'camera_stream',
   'cast',
   'clipboard',
   'clipboard_image',
+  'display_stream',
   'files.v2',
   'handoff',
   'input',
   'media_control',
   'notifications',
+  'universal_control',
 ];
 
 class EcosystemErrorCodes {
@@ -219,6 +223,114 @@ class EcosystemMessage {
         fields: {
           'action': action,
           if (volume != null) 'volume': volume,
+        },
+      );
+
+  factory EcosystemMessage.audioStreamControl({
+    required String deviceId,
+    required String action,
+    int sampleRate = 48000,
+    int channels = 2,
+    String? target,
+  }) =>
+      EcosystemMessage(
+        type: 'audio_stream_control',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'action': action,
+          'sample_rate': sampleRate,
+          'channels': channels,
+          'encoding': 'pcm_s16le',
+          if (target != null) 'target': target,
+        },
+      );
+
+  factory EcosystemMessage.cameraStreamControl({
+    required String deviceId,
+    required String action,
+    int width = 1280,
+    int height = 720,
+    int fps = 30,
+    String facing = 'back',
+  }) =>
+      EcosystemMessage(
+        type: 'camera_stream_control',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'action': action,
+          'width': width,
+          'height': height,
+          'fps': fps,
+          'facing': facing,
+          'encoding': 'mjpeg',
+        },
+      );
+
+  factory EcosystemMessage.displayStreamControl({
+    required String deviceId,
+    required String action,
+    int fps = 10,
+    int quality = 72,
+  }) =>
+      EcosystemMessage(
+        type: 'display_stream_control',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'action': action,
+          'fps': fps,
+          'quality': quality,
+        },
+      );
+
+  factory EcosystemMessage.streamOpen({
+    required String deviceId,
+    required String streamKind,
+    int? sampleRate,
+    int? channels,
+    int? width,
+    int? height,
+    int? fps,
+  }) =>
+      EcosystemMessage(
+        type: 'stream_open',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'stream_kind': streamKind,
+          if (sampleRate != null) 'sample_rate': sampleRate,
+          if (channels != null) 'channels': channels,
+          if (width != null) 'width': width,
+          if (height != null) 'height': height,
+          if (fps != null) 'fps': fps,
+        },
+      );
+
+  factory EcosystemMessage.universalControlState({
+    required String deviceId,
+    required bool active,
+    String? edge,
+    String? target,
+    double? cursorX,
+    double? cursorY,
+  }) =>
+      EcosystemMessage(
+        type: 'universal_control_state',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'active': active,
+          if (edge != null) 'edge': edge,
+          if (target != null) 'target': target,
+          if (cursorX != null) 'cursor_x': cursorX,
+          if (cursorY != null) 'cursor_y': cursorY,
         },
       );
 

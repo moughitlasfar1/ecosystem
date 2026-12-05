@@ -223,6 +223,44 @@ class PlatformBridge {
     } catch (_) {}
   }
 
+  Future<bool> startContinuityCamera({String facing = 'back'}) async {
+    try {
+      return await _channel.invokeMethod<bool>(
+            'startContinuityCamera',
+            {'facing': facing},
+          ) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> stopContinuityCamera() async {
+    try {
+      await _channel.invokeMethod('stopContinuityCamera');
+    } catch (_) {}
+  }
+
+  Future<void> switchCameraLens() async {
+    try {
+      await _channel.invokeMethod('switchCameraLens');
+    } catch (_) {}
+  }
+
+  Future<bool> startAudioReceive() async {
+    try {
+      return await _channel.invokeMethod<bool>('startAudioReceive') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> stopAudioReceive() async {
+    try {
+      await _channel.invokeMethod('stopAudioReceive');
+    } catch (_) {}
+  }
+
   Future<void> dispose() async {
     await _localPeerMsgController.close();
     await _sharedFilesController.close();

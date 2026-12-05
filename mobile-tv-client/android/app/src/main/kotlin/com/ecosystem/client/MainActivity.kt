@@ -1,5 +1,6 @@
 package com.ecosystem.client
 
+import android.Manifest
 import android.app.Activity
 import android.app.UiModeManager
 import android.content.ClipData
@@ -15,6 +16,8 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.OpenableColumns
 import android.provider.Settings
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -198,6 +201,58 @@ class MainActivity : FlutterActivity() {
                         false
                     }
                     result.success(deleted)
+                }
+
+                "requestCameraPermission" -> {
+                    val granted = ContextCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.CAMERA
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (!granted) {
+                        ActivityCompat.requestPermissions(
+                            this,
+                            arrayOf(Manifest.permission.CAMERA),
+                            8902
+                        )
+                    }
+                    result.success(granted)
+                }
+
+                "startContinuityCamera" -> {
+                    val facing = call.argument<String>("facing") ?: "back"
+                    val granted = ContextCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.CAMERA
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (!granted) {
+                        ActivityCompat.requestPermissions(
+                            this,
+                            arrayOf(Manifest.permission.CAMERA),
+                            8902
+                        )
+                        result.success(false)
+                    } else {
+                        result.success(EcosystemClipboardService.startCameraStream(facing))
+                    }
+                }
+
+                "stopContinuityCamera" -> {
+                    EcosystemClipboardService.stopCameraStream()
+                    result.success(true)
+                }
+
+                "switchCameraLens" -> {
+                    EcosystemClipboardService.switchCameraLens()
+                    result.success(true)
+                }
+
+                "startAudioReceive" -> {
+                    result.success(EcosystemClipboardService.startAudioReceive())
+                }
+
+                "stopAudioReceive" -> {
+                    EcosystemClipboardService.stopAudioReceive()
+                    result.success(true)
                 }
 
                 else -> result.notImplemented()

@@ -2,6 +2,21 @@
 
 All notable changes to Ecosystem are documented in this file.
 
+## [0.7.0] - 2026-12-05
+
+### PipeWire Virtual Audio Sink (AirPlay-Style Routing)
+- Added `audio_bridge.rs` creating a named PipeWire null sink (`Ecosystem_Audio`) and streaming 20 ms 48 kHz stereo PCM chunks over dedicated AEAD-encrypted binary WebSockets (`stream_open { stream_kind: "audio_out" }`).
+- Added `AudioStreamPlayer.kt` on Android Phone & Android TV playing encrypted PCM directly via low-latency `AudioTrack`.
+
+### Continuity Camera & Virtual Webcam (`v4l2loopback`)
+- Added `ContinuityCameraStreamer.kt` (Android Camera2 YUV_420_888 → AEAD-encrypted MJPEG stream with live front/back lens flip) and `camera_bridge.rs` piping frames into `/dev/video10` (`v4l2loopback` via `ffmpeg`) + live PC Hub preview.
+- Added `tools/linux/setup_v4l2loopback.sh` for one-step Linux virtual webcam module loading.
+
+### Universal Control & Sidecar Display
+- Added `universal_control.rs` + PC Hub pointer-lock capture pad to hop mouse and keyboard control onto Phone or Android TV and release with `Esc`.
+- Added `screen_bridge.rs` (KDE Wayland `spectacle` encrypted JPEG stream) and Flutter `SidecarScreen` (`sidecar_screen.dart`) for live desktop mirroring with direct touch-to-mouse control.
+- Added dedicated **Continuity Studio** tab in the PC Hub UI and quick-launch chips in the Phone Mesh sheet.
+
 ## [0.6.0] - 2026-12-05
 
 ### Continuity & Handoff

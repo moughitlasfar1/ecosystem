@@ -18,6 +18,8 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::audio_bridge::AudioSinkManager;
+use crate::camera_bridge::CameraBridgeManager;
 use crate::clipboard_watcher;
 use crate::desktop_notify;
 use crate::media_server::MediaRegistry;
@@ -30,9 +32,11 @@ use crate::protocol::{
     ProtocolVersion, WireEnvelope, E_BAD_REQUEST, E_BUSY, E_FORBIDDEN, E_PROTOCOL_VERSION,
     E_UNSUPPORTED_TYPE, SUPPORTED_PROTOCOL_RANGE,
 };
+use crate::screen_bridge::ScreenStreamManager;
 use crate::secure_channel::{EphemeralKeypair, SecureChannel};
 use crate::transfer::TransferManager;
 use crate::tv_adb_bridge::{self, DeviceCommand, DeviceTarget};
+use crate::universal_control::UniversalControlManager;
 #[cfg(target_os = "linux")]
 use crate::wayland_ei::{self, WaylandEiDriver};
 
@@ -104,6 +108,10 @@ pub struct ServiceState {
     pub notifications: Mutex<VecDeque<MirroredNotification>>,
     pub handoffs: Mutex<VecDeque<HandoffItem>>,
     pub current_media: Arc<Mutex<Option<MediaStateInfo>>>,
+    pub audio: Arc<AudioSinkManager>,
+    pub camera: Arc<CameraBridgeManager>,
+    pub screen: Arc<ScreenStreamManager>,
+    pub universal_control: Arc<UniversalControlManager>,
     pub native_notify: bool,
 }
 
@@ -354,6 +362,10 @@ impl ServiceState {
             notifications: Mutex::new(VecDeque::with_capacity(MAX_RECENT_NOTIFICATIONS)),
             handoffs: Mutex::new(VecDeque::with_capacity(MAX_RECENT_HANDOFFS)),
             current_media: Arc::new(Mutex::new(None)),
+            audio: Arc::new(AudioSinkManager::new()),
+            camera: Arc::new(CameraBridgeManager::new()),
+            screen: Arc::new(ScreenStreamManager::new()),
+            universal_control: Arc::new(UniversalControlManager::new()),
             native_notify: true,
         }
     }
@@ -393,6 +405,10 @@ impl ServiceState {
             notifications: Mutex::new(VecDeque::with_capacity(MAX_RECENT_NOTIFICATIONS)),
             handoffs: Mutex::new(VecDeque::with_capacity(MAX_RECENT_HANDOFFS)),
             current_media: Arc::new(Mutex::new(None)),
+            audio: Arc::new(AudioSinkManager::new()),
+            camera: Arc::new(CameraBridgeManager::new()),
+            screen: Arc::new(ScreenStreamManager::new()),
+            universal_control: Arc::new(UniversalControlManager::new()),
             native_notify: false,
         }
     }
@@ -433,6 +449,10 @@ impl ServiceState {
             notifications: Mutex::new(VecDeque::with_capacity(MAX_RECENT_NOTIFICATIONS)),
             handoffs: Mutex::new(VecDeque::with_capacity(MAX_RECENT_HANDOFFS)),
             current_media: Arc::new(Mutex::new(None)),
+            audio: Arc::new(AudioSinkManager::new()),
+            camera: Arc::new(CameraBridgeManager::new()),
+            screen: Arc::new(ScreenStreamManager::new()),
+            universal_control: Arc::new(UniversalControlManager::new()),
             native_notify: false,
         };
         (state, input_rx, adb_rx)
@@ -538,6 +558,7 @@ struct ConnectionAuth {
     session_token: Option<String>,
     pre_auth_permit: Option<OwnedSemaphorePermit>,
     bulk_upload: Option<ActiveBulkUpload>,
+    camera_in_active: bool,
 }
 
 impl ConnectionAuth {
@@ -566,6 +587,7 @@ impl ConnectionAuth {
                 session_token: None,
                 pre_auth_permit,
                 bulk_upload: None,
+                camera_in_active: false,
             },
             eph_pub_bytes,
             eph_pub_b64,
@@ -697,28 +719,40 @@ async fn handle_connection(
                         }
                         Message::Close(_) => break,
                         Message::Binary(bin) => {
-                            // Bulk encrypted upload frame: [u32 chunk_index (BE)][AEAD ciphertext]
+                            // Encrypted binary frame: [u32 counter (BE)][AEAD ciphertext]
                             let Some(ch) = auth.channel.as_mut() else {
                                 break;
                             };
-                            let Some(upload) = auth.bulk_upload.as_mut() else {
-                                eprintln!("[Ecosystem][Security] Unexpected binary frame outside bulk transfer");
-                                break;
-                            };
                             if bin.len() < 4 + 16 {
-                                eprintln!("[Ecosystem][Security] Truncated bulk binary frame");
+                                eprintln!("[Ecosystem][Security] Truncated binary AEAD frame");
                                 break;
                             }
-                            let chunk_idx = u32::from_be_bytes([bin[0], bin[1], bin[2], bin[3]]);
-                            if chunk_idx != upload.expected_chunk_index {
+                            let frame_counter = u32::from_be_bytes([bin[0], bin[1], bin[2], bin[3]]);
+                            let ct = &bin[4..];
+
+                            if auth.camera_in_active {
+                                match ch.open_bytes(frame_counter as u64, ct) {
+                                    Ok(jpeg) => state.camera.push_jpeg_frame(&jpeg),
+                                    Err(err) => {
+                                        eprintln!("[Ecosystem][Camera] AEAD decrypt failed: {}", err);
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
+
+                            let Some(upload) = auth.bulk_upload.as_mut() else {
+                                eprintln!("[Ecosystem][Security] Unexpected binary frame outside bulk transfer/stream");
+                                break;
+                            };
+                            if frame_counter != upload.expected_chunk_index {
                                 eprintln!(
                                     "[Ecosystem][Security] Out-of-order/replayed bulk chunk (expected {}, got {})",
-                                    upload.expected_chunk_index, chunk_idx
+                                    upload.expected_chunk_index, frame_counter
                                 );
                                 break;
                             }
-                            let ct = &bin[4..];
-                            let plaintext = match ch.open_bytes(chunk_idx as u64, ct) {
+                            let plaintext = match ch.open_bytes(frame_counter as u64, ct) {
                                 Ok(pt) => pt,
                                 Err(err) => {
                                     eprintln!("[Ecosystem][Security] Bulk chunk AEAD verify failed: {}", err);
@@ -1062,6 +1096,153 @@ async fn handle_connection(
                                         }
                                     }
 
+                                    // Dedicated v0.7.0 encrypted real-time binary streams (`audio_out`, `camera_in`, `screen_out`)
+                                    if let EcosystemEvent::StreamOpen {
+                                        ref stream_kind,
+                                        width,
+                                        height,
+                                        fps,
+                                        ..
+                                    } = inner_env.event
+                                    {
+                                        let Some(authed_id) = auth.authenticated_device_id.clone() else {
+                                            break;
+                                        };
+                                        if authed_id != inner_env.device_id || !state.pairing.is_trusted(&authed_id) {
+                                            break;
+                                        }
+
+                                        if stream_kind == "camera_in" {
+                                            auth.camera_in_active = true;
+                                            state.camera.begin_incoming_stream(
+                                                width.unwrap_or(1280),
+                                                height.unwrap_or(720),
+                                                fps.unwrap_or(30),
+                                            );
+                                            let ack = WireEnvelope::new(
+                                                state.device_id.clone(),
+                                                EcosystemEvent::Ack {
+                                                    ack_seq: inner_env.seq.unwrap_or(0),
+                                                    status: "ok".to_string(),
+                                                    error: None,
+                                                },
+                                            )
+                                            .with_ref(inner_env.id.clone());
+                                            if let Ok(aj) = serde_json::to_string(&ack) {
+                                                let ch = auth.channel.as_mut().unwrap();
+                                                if let Ok(w) = wrap_encrypted_envelope(&state.device_id, ch, &aj) {
+                                                    ws_write.send(Message::Text(w)).await?;
+                                                }
+                                            }
+                                            continue;
+                                        }
+
+                                        if stream_kind == "audio_out" {
+                                            let mut rx = state.audio.subscribe();
+                                            let ch = auth.channel.as_mut().unwrap();
+                                            let ack = WireEnvelope::new(
+                                                state.device_id.clone(),
+                                                EcosystemEvent::Ack {
+                                                    ack_seq: inner_env.seq.unwrap_or(0),
+                                                    status: "ok".to_string(),
+                                                    error: None,
+                                                },
+                                            )
+                                            .with_ref(inner_env.id.clone());
+                                            if let Ok(aj) = serde_json::to_string(&ack) {
+                                                if let Ok(w) = wrap_encrypted_envelope(&state.device_id, ch, &aj) {
+                                                    ws_write.send(Message::Text(w)).await?;
+                                                }
+                                            }
+                                            loop {
+                                                tokio::select! {
+                                                    chunk = rx.recv() => {
+                                                        match chunk {
+                                                            Ok(pcm) => {
+                                                                let (c, ct) = match ch.seal_bytes(&pcm) {
+                                                                    Ok(v) => v,
+                                                                    Err(_) => break,
+                                                                };
+                                                                let mut frame = Vec::with_capacity(4 + ct.len());
+                                                                frame.extend_from_slice(&(c as u32).to_be_bytes());
+                                                                frame.extend_from_slice(&ct);
+                                                                if ws_write.send(Message::Binary(frame)).await.is_err() {
+                                                                    break;
+                                                                }
+                                                            }
+                                                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                                            Err(_) => break,
+                                                        }
+                                                    }
+                                                    inc = ws_read.next() => {
+                                                        match inc {
+                                                            Some(Ok(Message::Close(_))) | None => break,
+                                                            Some(Ok(Message::Ping(p))) => {
+                                                                let _ = ws_write.send(Message::Pong(p)).await;
+                                                            }
+                                                            _ => {}
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            break;
+                                        }
+
+                                        if stream_kind == "screen_out" {
+                                            if !state.screen.is_active() {
+                                                state.screen.start(fps.unwrap_or(8), 72);
+                                            }
+                                            let mut rx = state.screen.subscribe();
+                                            let ch = auth.channel.as_mut().unwrap();
+                                            let ack = WireEnvelope::new(
+                                                state.device_id.clone(),
+                                                EcosystemEvent::Ack {
+                                                    ack_seq: inner_env.seq.unwrap_or(0),
+                                                    status: "ok".to_string(),
+                                                    error: None,
+                                                },
+                                            )
+                                            .with_ref(inner_env.id.clone());
+                                            if let Ok(aj) = serde_json::to_string(&ack) {
+                                                if let Ok(w) = wrap_encrypted_envelope(&state.device_id, ch, &aj) {
+                                                    ws_write.send(Message::Text(w)).await?;
+                                                }
+                                            }
+                                            loop {
+                                                tokio::select! {
+                                                    frame_res = rx.recv() => {
+                                                        match frame_res {
+                                                            Ok(jpeg) => {
+                                                                let (c, ct) = match ch.seal_bytes(&jpeg) {
+                                                                    Ok(v) => v,
+                                                                    Err(_) => break,
+                                                                };
+                                                                let mut frame = Vec::with_capacity(4 + ct.len());
+                                                                frame.extend_from_slice(&(c as u32).to_be_bytes());
+                                                                frame.extend_from_slice(&ct);
+                                                                if ws_write.send(Message::Binary(frame)).await.is_err() {
+                                                                    break;
+                                                                }
+                                                            }
+                                                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                                            Err(_) => break,
+                                                        }
+                                                    }
+                                                    inc = ws_read.next() => {
+                                                        match inc {
+                                                            Some(Ok(Message::Close(_))) | None => break,
+                                                            Some(Ok(Message::Ping(p))) => {
+                                                                let _ = ws_write.send(Message::Pong(p)).await;
+                                                            }
+                                                            _ => {}
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            break;
+                                        }
+                                    }
+
                                     // Flush active bulk upload file before finalizing if `transfer_done` arrives on bulk socket
                                     if matches!(inner_env.event, EcosystemEvent::TransferDone { .. }) {
                                         if let Some(mut up) = auth.bulk_upload.take() {
@@ -1127,7 +1308,7 @@ async fn handle_connection(
                         _ => {}
                     }
                 }
-                outbound = outbound_rx.recv(), if auth.bulk_upload.is_none() => {
+                outbound = outbound_rx.recv(), if auth.bulk_upload.is_none() && !auth.camera_in_active => {
                     if let Some(authed_id) = auth.authenticated_device_id.as_deref() {
                         if !state.pairing.is_trusted(authed_id) {
                             break;
@@ -1162,6 +1343,9 @@ async fn handle_connection(
     }
     .await;
 
+    if auth.camera_in_active {
+        state.camera.end_incoming_stream();
+    }
     if let Some(mut up) = auth.bulk_upload.take() {
         let _ = up.file.flush();
     }
@@ -1633,8 +1817,20 @@ async fn process_envelope_async(
                     }
                 }
 
-                EcosystemEvent::NotificationAction { .. } | EcosystemEvent::MediaState { .. } => {
+                EcosystemEvent::NotificationAction { .. }
+                | EcosystemEvent::MediaState { .. }
+                | EcosystemEvent::AudioStreamControl { .. }
+                | EcosystemEvent::CameraStreamControl { .. }
+                | EcosystemEvent::UniversalControlState { .. } => {
                     let _ = state.outbound_tx.send(raw_json.to_string());
+                }
+
+                EcosystemEvent::DisplayStreamControl { action, fps, quality } => {
+                    if action == "start" {
+                        state.screen.start(fps, quality);
+                    } else {
+                        state.screen.stop();
+                    }
                 }
 
                 EcosystemEvent::CastIntent { action, .. } => {

@@ -81,6 +81,36 @@ export interface MediaStateInfo {
   can_prev: boolean;
 }
 
+export interface AudioSinkStatus {
+  active: boolean;
+  sink_name: string;
+  target?: string | null;
+  sample_rate: number;
+  channels: number;
+}
+
+export interface CameraStatus {
+  active: boolean;
+  facing: string;
+  v4l2_device?: string | null;
+  v4l2_ready: boolean;
+  frames_received: number;
+}
+
+export interface DisplayStreamStatus {
+  active: boolean;
+  fps: number;
+  quality: number;
+}
+
+export interface UniversalControlInfo {
+  active: boolean;
+  target: string;
+  edge: string;
+  cursor_x: number;
+  cursor_y: number;
+}
+
 export interface AdbDeviceInfo {
   target: 'tv' | 'phone';
   serial: string;
@@ -115,6 +145,10 @@ export interface HubStatus {
   recent_notifications: MirroredNotification[];
   recent_handoffs?: HandoffItem[];
   current_media?: MediaStateInfo | null;
+  audio_sink?: AudioSinkStatus;
+  camera?: CameraStatus;
+  display_stream?: DisplayStreamStatus;
+  universal_control?: UniversalControlInfo;
   active_transfers?: TransferSummary[];
   pending_transfers?: PendingTransferPrompt[];
 }

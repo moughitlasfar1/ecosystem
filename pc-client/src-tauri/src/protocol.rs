@@ -17,15 +17,19 @@ pub const E_TOO_LARGE: &str = "E_TOO_LARGE";
 
 pub const BASELINE_V10_CAPS: &[&str] = &["cast", "clipboard", "input"];
 pub const DEFAULT_PC_CAPS: &[&str] = &[
+    "audio_stream",
+    "camera_stream",
     "cast",
     "clipboard",
     "clipboard_image",
+    "display_stream",
     "files.v2",
     "handoff",
     "input",
     "media_control",
     "notifications",
     "tv_adb",
+    "universal_control",
 ];
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -326,6 +330,71 @@ pub enum EcosystemEvent {
         volume: Option<f32>,
     },
 
+    #[serde(rename = "audio_stream_control")]
+    AudioStreamControl {
+        action: String,
+        #[serde(default = "default_audio_sample_rate")]
+        sample_rate: u32,
+        #[serde(default = "default_audio_channels")]
+        channels: u16,
+        #[serde(default = "default_audio_encoding")]
+        encoding: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+    },
+
+    #[serde(rename = "camera_stream_control")]
+    CameraStreamControl {
+        action: String,
+        #[serde(default = "default_camera_width")]
+        width: u32,
+        #[serde(default = "default_camera_height")]
+        height: u32,
+        #[serde(default = "default_camera_fps")]
+        fps: u32,
+        #[serde(default = "default_camera_facing")]
+        facing: String,
+        #[serde(default = "default_camera_encoding")]
+        encoding: String,
+    },
+
+    #[serde(rename = "display_stream_control")]
+    DisplayStreamControl {
+        action: String,
+        #[serde(default = "default_display_fps")]
+        fps: u32,
+        #[serde(default = "default_display_quality")]
+        quality: u32,
+    },
+
+    #[serde(rename = "stream_open")]
+    StreamOpen {
+        stream_kind: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sample_rate: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        channels: Option<u16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        height: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fps: Option<u32>,
+    },
+
+    #[serde(rename = "universal_control_state")]
+    UniversalControlState {
+        active: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        edge: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cursor_x: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cursor_y: Option<f32>,
+    },
+
     #[serde(rename = "error")]
     Error {
         code: String,
@@ -355,6 +424,46 @@ fn default_notification_category() -> String {
 
 fn default_transfer_direction() -> String {
     "upload".to_string()
+}
+
+fn default_audio_sample_rate() -> u32 {
+    48_000
+}
+
+fn default_audio_channels() -> u16 {
+    2
+}
+
+fn default_audio_encoding() -> String {
+    "pcm_s16le".to_string()
+}
+
+fn default_camera_width() -> u32 {
+    1280
+}
+
+fn default_camera_height() -> u32 {
+    720
+}
+
+fn default_camera_fps() -> u32 {
+    30
+}
+
+fn default_camera_facing() -> String {
+    "back".to_string()
+}
+
+fn default_camera_encoding() -> String {
+    "mjpeg".to_string()
+}
+
+fn default_display_fps() -> u32 {
+    12
+}
+
+fn default_display_quality() -> u32 {
+    75
 }
 
 pub fn now_millis() -> u64 {
