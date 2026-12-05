@@ -84,7 +84,7 @@ flutter {
 }
 
 dependencies {
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.squareup.okhttp3:okhttp:5.5.1")
     implementation("org.bouncycastle:bcprov-jdk15to18:1.78.1")
     testImplementation("junit:junit:4.13.2")
 }
