@@ -24,7 +24,7 @@ arboard = "3.4"
 # Zero-config LAN discovery (_ecosystem._tcp.local.)
 mdns-sd = "0.11"
 # Ed25519 mutual auth, X25519 ephemeral ECDH, HKDF-SHA256, ChaCha20-Poly1305 AEAD, constant-time PIN
-ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+ed25519-dalek = { version = "3.0", features = ["rand_core"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 chacha20poly1305 = "0.10"
 hkdf = "0.12"
