@@ -44,6 +44,10 @@
   let ucTarget = $state<'phone' | 'tv'>('phone');
   let ucEdge = $state<'right' | 'left'>('right');
   let ucPointerLocked = $state(false);
+  let ucCursorX = $state(0.5);
+  let ucCursorY = $state(0.5);
+  let ucDragStart: { x: number; y: number; clientX: number; clientY: number } | null = null;
+  let ucLastMoveMs = 0;
   let dragHovering = $state(false);
   let droppedPaths = $state<string[]>([]);
   let ringingTarget = $state<'phone' | 'tv' | null>(null);
@@ -578,45 +582,106 @@
     await refreshStatus();
   }
 
-  async function engageUniversalControl(el: HTMLElement) {
+  async function engageUniversalControl(el?: HTMLElement) {
+    ucPointerLocked = true;
+    el?.focus();
     await invoke('set_universal_control', { active: true, target: ucTarget, edge: ucEdge });
-    try {
-      await el.requestPointerLock?.();
-      ucPointerLocked = true;
-    } catch {
-      ucPointerLocked = true;
-    }
+    await invoke('universal_control_set_pos', { x: ucCursorX, y: ucCursorY });
     await refreshStatus();
   }
 
   async function releaseUniversalControl() {
-    if (document.pointerLockElement) {
-      document.exitPointerLock();
-    }
     ucPointerLocked = false;
+    ucDragStart = null;
     await invoke('set_universal_control', { active: false, target: ucTarget, edge: ucEdge });
     await refreshStatus();
   }
 
-  async function onUcMouseMove(e: MouseEvent) {
+  function mapUcCoords(e: MouseEvent): { x: number; y: number } {
+    const el = e.currentTarget as HTMLElement;
+    const rect = el.getBoundingClientRect();
+    const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+    return { x, y };
+  }
+
+  function onUcMouseMove(e: MouseEvent) {
     if (!ucPointerLocked) return;
+    const { x, y } = mapUcCoords(e);
+    ucCursorX = x;
+    ucCursorY = y;
+    const now = performance.now();
+    if (now - ucLastMoveMs < 16) return; // 60 Hz smooth throttle
+    ucLastMoveMs = now;
+    invoke('universal_control_set_pos', { x, y }).catch(() => {});
+  }
+
+  async function onUcMouseDown(e: MouseEvent) {
+    const el = e.currentTarget as HTMLElement;
+    if (!ucPointerLocked) {
+      const { x, y } = mapUcCoords(e);
+      ucCursorX = x;
+      ucCursorY = y;
+      await engageUniversalControl(el);
+      return;
+    }
+    e.preventDefault();
+    el.focus();
+    if (e.button === 2) {
+      await invoke('send_device_key', { target: ucTarget, key: 'Back' });
+      return;
+    }
+    const { x, y } = mapUcCoords(e);
+    ucCursorX = x;
+    ucCursorY = y;
+    ucDragStart = { x, y, clientX: e.clientX, clientY: e.clientY };
+    await invoke('universal_control_set_pos', { x, y });
+  }
+
+  async function onUcMouseUp(e: MouseEvent) {
+    if (!ucPointerLocked || !ucDragStart) return;
+    const start = ucDragStart;
+    ucDragStart = null;
+    const { x, y } = mapUcCoords(e);
+    ucCursorX = x;
+    ucCursorY = y;
+    const dist = Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY);
     const dev = adbTargets.find((d) => d.target === ucTarget);
     const w = dev?.width ?? (ucTarget === 'tv' ? 1920 : 1080);
     const h = dev?.height ?? (ucTarget === 'tv' ? 1080 : 2400);
-    await invoke('universal_control_move', {
-      dx: e.movementX * 2.0,
-      dy: e.movementY * 2.0,
+    if (dist < 12) {
+      await invoke('universal_control_set_pos', { x, y });
+      await invoke('universal_control_click', { width: w, height: h });
+    } else {
+      await invoke('universal_control_swipe', {
+        x1: start.x,
+        y1: start.y,
+        x2: x,
+        y2: y,
+        durationMs: 220,
+        width: w,
+        height: h,
+      });
+    }
+  }
+
+  async function onUcWheel(e: WheelEvent) {
+    if (!ucPointerLocked) return;
+    e.preventDefault();
+    const dev = adbTargets.find((d) => d.target === ucTarget);
+    const w = dev?.width ?? (ucTarget === 'tv' ? 1920 : 1080);
+    const h = dev?.height ?? (ucTarget === 'tv' ? 1080 : 2400);
+    const dy = e.deltaY > 0 ? -0.18 : 0.18;
+    const y2 = Math.max(0.05, Math.min(0.95, ucCursorY + dy));
+    await invoke('universal_control_swipe', {
+      x1: ucCursorX,
+      y1: ucCursorY,
+      x2: ucCursorX,
+      y2,
+      durationMs: 160,
       width: w,
       height: h,
     });
-  }
-
-  async function onUcMouseDown() {
-    if (!ucPointerLocked) return;
-    const dev = adbTargets.find((d) => d.target === ucTarget);
-    const w = dev?.width ?? (ucTarget === 'tv' ? 1920 : 1080);
-    const h = dev?.height ?? (ucTarget === 'tv' ? 1080 : 2400);
-    await invoke('universal_control_click', { width: w, height: h });
   }
 
   async function onUcKeyDown(e: KeyboardEvent) {
@@ -630,6 +695,8 @@
       await invoke('send_device_key', { target: ucTarget, key: 'DpadCenter' });
     } else if (e.key === 'Backspace') {
       await invoke('send_device_key', { target: ucTarget, key: 'Back' });
+    } else if (e.key === 'Home') {
+      await invoke('send_device_key', { target: ucTarget, key: 'Home' });
     } else if (e.key.length === 1) {
       await invoke('send_device_text', { target: ucTarget, text: e.key });
     }
@@ -1405,10 +1472,13 @@
               <button class="mode-btn" class:active={ucTarget === 'phone'} onclick={() => (ucTarget = 'phone')}>Phone</button>
               <button class="mode-btn" class:active={ucTarget === 'tv'} onclick={() => (ucTarget = 'tv')}>TV</button>
             </div>
-            <div class="mode-seg">
-              <button class="mode-btn" class:active={ucEdge === 'left'} onclick={() => (ucEdge = 'left')}>Left Edge</button>
-              <button class="mode-btn" class:active={ucEdge === 'right'} onclick={() => (ucEdge = 'right')}>Right Edge</button>
-            </div>
+            {#if ucPointerLocked}
+              <button class="btn-coral-sm" onclick={releaseUniversalControl}>Stop (Esc)</button>
+              <button class="btn-soft" onclick={() => invoke('send_device_key', { target: ucTarget, key: 'Home' })}>Home</button>
+              <button class="btn-soft" onclick={() => invoke('send_device_key', { target: ucTarget, key: 'Back' })}>Back</button>
+            {:else}
+              <button class="btn-primary-sm" onclick={() => engageUniversalControl()}>Start Cursor</button>
+            {/if}
           </div>
           <!-- svelte-ignore a11y_no_noninteractive_tabindex a11y_no_noninteractive_element_interactions -->
           <div
@@ -1417,19 +1487,23 @@
             tabindex="0"
             role="application"
             aria-label="Universal Control Capture Pad"
-            onclick={(e) => {
-              if (!ucPointerLocked) engageUniversalControl(e.currentTarget as HTMLElement);
-            }}
             onmousemove={onUcMouseMove}
             onmousedown={onUcMouseDown}
+            onmouseup={onUcMouseUp}
+            onwheel={onUcWheel}
+            oncontextmenu={(e) => e.preventDefault()}
             onkeydown={onUcKeyDown}
           >
             {#if ucPointerLocked}
-              <strong>Cursor Active on {ucTarget === 'tv' ? 'Android TV' : 'Phone'}</strong>
-              <span>Move mouse, click to tap, type directly · Press Esc to release</span>
+              <div
+                class="uc-dot"
+                style={`left: ${ucCursorX * 100}%; top: ${ucCursorY * 100}%;`}
+              ></div>
+              <strong>Live Cursor on {ucTarget === 'tv' ? 'Android TV' : 'Phone'}</strong>
+              <span>Move = Pointer · Click = Tap · Drag = Swipe · Right-Click = Back · Wheel = Scroll · Esc = Stop</span>
             {:else}
-              <strong>Click here to hop cursor to {ucTarget === 'tv' ? 'Android TV' : 'Phone'}</strong>
-              <span>Configured on {ucEdge} display edge</span>
+              <strong>Click pad or Start Cursor to control {ucTarget === 'tv' ? 'Android TV' : 'Phone'}</strong>
+              <span>1:1 direct pointer mapping · Works over Wi-Fi Accessibility & ADB</span>
             {/if}
           </div>
         </div>
@@ -2593,8 +2667,10 @@
   }
 
   .uc-pad {
+    position: relative;
+    overflow: hidden;
     margin-top: 10px;
-    min-height: 112px;
+    min-height: 190px;
     border-radius: 26px;
     border: 2px dashed var(--m3-outline);
     background: var(--m3-surface-soft);
@@ -2605,8 +2681,22 @@
     gap: 4px;
     text-align: center;
     padding: 16px;
-    cursor: pointer;
+    cursor: crosshair;
+    user-select: none;
     color: var(--m3-ink);
+  }
+
+  .uc-dot {
+    position: absolute;
+    width: 18px;
+    height: 18px;
+    margin-left: -9px;
+    margin-top: -9px;
+    border-radius: 999px;
+    background: #a63b1f;
+    border: 3px solid #fff;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.32);
+    pointer-events: none;
   }
 
   .uc-pad.locked {

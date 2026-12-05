@@ -586,9 +586,28 @@ fn universal_control_move(
 }
 
 #[tauri::command]
+fn universal_control_set_pos(ctx: State<'_, AppContext>, x: f32, y: f32) -> UniversalControlInfo {
+    let (nx, ny) = ctx.service_state.universal_control.set_pos(x, y);
+    let info = ctx.service_state.universal_control.status();
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::UniversalControlState {
+            active: info.active,
+            edge: Some(info.edge.clone()),
+            target: Some(info.target.clone()),
+            cursor_x: Some(nx),
+            cursor_y: Some(ny),
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&env) {
+        let _ = ctx.outbound_tx.send(json);
+    }
+    info
+}
+
+#[tauri::command]
 fn universal_control_click(ctx: State<'_, AppContext>, width: u32, height: u32) {
     let info = ctx.service_state.universal_control.status();
-    // 1. Broadcast pure Wi-Fi Accessibility Service tap over AEAD :8900 (no ADB required)
     let env = WireEnvelope::new(
         ctx.device_id.clone(),
         EcosystemEvent::RemotePointer {
@@ -606,14 +625,61 @@ fn universal_control_click(ctx: State<'_, AppContext>, width: u32, height: u32) 
     if let Ok(json) = serde_json::to_string(&env) {
         let _ = ctx.outbound_tx.send(json);
     }
-    // 2. Also send via ADB if connected (seamless dual-path reliability)
-    let dev = DeviceTarget::from_str(&info.target);
-    let px = (info.cursor_x * width.max(1) as f32).round() as i32;
-    let py = (info.cursor_y * height.max(1) as f32).round() as i32;
-    let _ = ctx
-        .service_state
-        .adb_tx
-        .send(DeviceCommand::Tap { target: dev, x: px, y: py });
+    // Use ADB tap for Android TV (or when Accessibility isn't used on TV)
+    if info.target == "tv" {
+        let dev = DeviceTarget::from_str(&info.target);
+        let px = (info.cursor_x * width.max(1) as f32).round() as i32;
+        let py = (info.cursor_y * height.max(1) as f32).round() as i32;
+        let _ = ctx
+            .service_state
+            .adb_tx
+            .send(DeviceCommand::Tap { target: dev, x: px, y: py });
+    }
+}
+
+#[tauri::command]
+fn universal_control_swipe(
+    ctx: State<'_, AppContext>,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    duration_ms: Option<u32>,
+    width: u32,
+    height: u32,
+) {
+    let info = ctx.service_state.universal_control.status();
+    let dur = duration_ms.unwrap_or(220).clamp(50, 2000);
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::RemotePointer {
+            action: "swipe".to_string(),
+            target: info.target.clone(),
+            x: Some(x1.clamp(0.0, 1.0)),
+            y: Some(y1.clamp(0.0, 1.0)),
+            x2: Some(x2.clamp(0.0, 1.0)),
+            y2: Some(y2.clamp(0.0, 1.0)),
+            duration_ms: Some(dur),
+            key: None,
+            text: None,
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&env) {
+        let _ = ctx.outbound_tx.send(json);
+    }
+    if info.target == "tv" {
+        let dev = DeviceTarget::from_str(&info.target);
+        let w = width.max(1) as f32;
+        let h = height.max(1) as f32;
+        let _ = ctx.service_state.adb_tx.send(DeviceCommand::Swipe {
+            target: dev,
+            x1: (x1.clamp(0.0, 1.0) * w).round() as i32,
+            y1: (y1.clamp(0.0, 1.0) * h).round() as i32,
+            x2: (x2.clamp(0.0, 1.0) * w).round() as i32,
+            y2: (y2.clamp(0.0, 1.0) * h).round() as i32,
+            duration_ms: dur,
+        });
+    }
 }
 
 #[tauri::command]
@@ -1145,7 +1211,9 @@ pub fn run() {
             stop_display_stream,
             set_universal_control,
             universal_control_move,
+            universal_control_set_pos,
             universal_control_click,
+            universal_control_swipe,
             cast_local_file,
             list_adb_targets,
             send_device_key,

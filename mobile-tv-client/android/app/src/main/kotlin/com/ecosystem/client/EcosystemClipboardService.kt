@@ -839,6 +839,18 @@ class EcosystemClipboardService : Service() {
                     }
                 }
 
+                "universal_control_state" -> {
+                    if (!state.authenticated) return
+                    val active = obj.optBoolean("active", false)
+                    val target = obj.optString("target", "phone")
+                    val myRole = if (isRunningOnTv()) "tv" else "phone"
+                    if (target.isEmpty() || target == myRole || !active) {
+                        val cx = obj.optDouble("cursor_x", 0.5).toFloat()
+                        val cy = obj.optDouble("cursor_y", 0.5).toFloat()
+                        EcosystemAccessibilityService.instance?.updateCursor(active, cx, cy)
+                    }
+                }
+
                 "remote_pointer" -> {
                     if (!state.authenticated) return
                     val target = obj.optString("target", "")

@@ -62,6 +62,16 @@ impl UniversalControlManager {
         (guard.0, guard.1, px, py)
     }
 
+    pub fn set_pos(&self, x: f32, y: f32) -> (f32, f32) {
+        let nx = x.clamp(0.0, 1.0);
+        let ny = y.clamp(0.0, 1.0);
+        if let Ok(mut guard) = self.cursor.lock() {
+            guard.0 = nx;
+            guard.1 = ny;
+        }
+        (nx, ny)
+    }
+
     pub fn status(&self) -> UniversalControlInfo {
         let (cx, cy) = self.cursor.lock().map(|g| *g).unwrap_or((0.5, 0.5));
         UniversalControlInfo {
