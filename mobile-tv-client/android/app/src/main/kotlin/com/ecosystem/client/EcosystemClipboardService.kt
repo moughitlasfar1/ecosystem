@@ -616,6 +616,7 @@ class EcosystemClipboardService : Service() {
                 }
 
                 val myCaps = listOf(
+                    "accessibility_input",
                     "audio_stream",
                     "camera_capture",
                     "camera_stream",
@@ -626,11 +627,14 @@ class EcosystemClipboardService : Service() {
                     "encrypted_cast",
                     "files.v2",
                     "find_device",
+                    "h264_stream",
                     "handoff",
                     "input",
                     "media_control",
                     "mic_stream",
                     "notifications",
+                    "quick_actions",
+                    "storage_browser",
                     "telemetry",
                     "universal_control"
                 )
@@ -650,7 +654,7 @@ class EcosystemClipboardService : Service() {
                     .put("client_nonce", CryptoPrimitives.encodeBase64(cliNonce))
                     .put("proto", JSONObject().put("major", 1).put("minor", 1))
                     .put("caps", JSONArray(myCaps))
-                    .put("app_version", "0.9.0")
+                    .put("app_version", "1.0.0")
                     .toString()
                 ws.send(kex)
 
@@ -835,6 +839,58 @@ class EcosystemClipboardService : Service() {
                     }
                 }
 
+                "remote_pointer" -> {
+                    if (!state.authenticated) return
+                    val target = obj.optString("target", "")
+                    val myRole = if (isRunningOnTv()) "tv" else "phone"
+                    if (target.isNotEmpty() && target != myRole) return
+                    val svc = EcosystemAccessibilityService.instance ?: return
+                    when (obj.optString("action", "")) {
+                        "tap" -> svc.performTap(
+                            obj.optDouble("x", 0.5).toFloat(),
+                            obj.optDouble("y", 0.5).toFloat()
+                        )
+                        "swipe" -> svc.performSwipe(
+                            obj.optDouble("x", 0.5).toFloat(),
+                            obj.optDouble("y", 0.5).toFloat(),
+                            obj.optDouble("x2", 0.5).toFloat(),
+                            obj.optDouble("y2", 0.5).toFloat(),
+                            obj.optLong("duration_ms", 220L)
+                        )
+                        "key" -> svc.performKey(obj.optString("key", ""))
+                        "text" -> svc.inputText(obj.optString("text", ""))
+                    }
+                }
+
+                "device_quick_action" -> {
+                    if (!state.authenticated) return
+                    val target = obj.optString("target", "")
+                    val myRole = if (isRunningOnTv()) "tv" else "phone"
+                    if (target.isNotEmpty() && target != myRole) return
+                    handleQuickAction(obj.optString("action", ""))
+                }
+
+                "storage_list_request" -> {
+                    if (!state.authenticated || isRunningOnTv()) return
+                    if (obj.optString("action", "list") == "list") {
+                        val reqId = obj.optString("request_id", "")
+                        val folder = obj.optString("folder", "camera")
+                        val limit = obj.optInt("limit", 40)
+                        Thread {
+                            val (entries, err) = PhoneStorageHelper.listFolder(folder, limit)
+                            val resp = JSONObject()
+                                .put("type", "storage_list_response")
+                                .put("device_id", currentDeviceId(this))
+                                .put("timestamp", System.currentTimeMillis())
+                                .put("request_id", reqId)
+                                .put("folder", folder)
+                                .put("entries", entries)
+                            if (err != null) resp.put("error", err)
+                            broadcastToAllPeers(resp.toString())
+                        }.start()
+                    }
+                }
+
                 "launch_app" -> {
                     if (!state.authenticated) return
                     val pkg = obj.optString("package_name", "")
@@ -979,6 +1035,83 @@ class EcosystemClipboardService : Service() {
             if (rssi != null) obj.put("wifi_rssi", rssi)
             if (freeMb != null) obj.put("storage_free_mb", freeMb)
             broadcastToAllPeers(obj.toString())
+        } catch (_: Exception) {
+        }
+    }
+
+    private var torchEnabled: Boolean = false
+
+    private fun handleQuickAction(action: String) {
+        try {
+            when (action) {
+                "toggle_flashlight" -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        val cm = getSystemService(Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
+                        val camId = cm.cameraIdList.firstOrNull { id ->
+                            cm.getCameraCharacteristics(id)
+                                .get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                        }
+                        if (camId != null) {
+                            torchEnabled = !torchEnabled
+                            cm.setTorchMode(camId, torchEnabled)
+                        }
+                    }
+                }
+                "toggle_dnd" -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        val nm = getSystemService(NotificationManager::class.java)
+                        if (nm.isNotificationPolicyAccessGranted) {
+                            val next = if (nm.currentInterruptionFilter == NotificationManager.INTERRUPTION_FILTER_ALL) {
+                                NotificationManager.INTERRUPTION_FILTER_PRIORITY
+                            } else {
+                                NotificationManager.INTERRUPTION_FILTER_ALL
+                            }
+                            nm.setInterruptionFilter(next)
+                        } else {
+                            mainHandler.post {
+                                val i = Intent(android.provider.Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                startActivity(i)
+                            }
+                        }
+                    }
+                }
+                "volume_up" -> {
+                    val am = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+                    am.adjustStreamVolume(
+                        android.media.AudioManager.STREAM_MUSIC,
+                        android.media.AudioManager.ADJUST_RAISE,
+                        android.media.AudioManager.FLAG_SHOW_UI
+                    )
+                }
+                "volume_down" -> {
+                    val am = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+                    am.adjustStreamVolume(
+                        android.media.AudioManager.STREAM_MUSIC,
+                        android.media.AudioManager.ADJUST_LOWER,
+                        android.media.AudioManager.FLAG_SHOW_UI
+                    )
+                }
+                "volume_mute" -> {
+                    val am = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        am.adjustStreamVolume(
+                            android.media.AudioManager.STREAM_MUSIC,
+                            android.media.AudioManager.ADJUST_TOGGLE_MUTE,
+                            android.media.AudioManager.FLAG_SHOW_UI
+                        )
+                    }
+                }
+                "open_hotspot_settings" -> {
+                    mainHandler.post {
+                        val intent = Intent(android.provider.Settings.ACTION_WIRELESS_SETTINGS).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(intent)
+                    }
+                }
+            }
         } catch (_: Exception) {
         }
     }

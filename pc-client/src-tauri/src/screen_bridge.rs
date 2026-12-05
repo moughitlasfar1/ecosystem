@@ -16,6 +16,28 @@ pub struct DisplayStreamStatus {
     pub fps: u32,
     pub quality: u32,
     pub backend: String,
+    pub codec: String,
+    pub hw_encoder: Option<String>,
+}
+
+/// Probes GStreamer for hardware-accelerated H.264 encoders (NVENC -> VA-API -> x264).
+pub fn detect_h264_encoder() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        for enc in ["nvh264enc", "vaapih264enc", "vah264enc", "x264enc"] {
+            if Command::new("gst-inspect-1.0")
+                .arg(enc)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                return Some(enc.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// High-FPS Sidecar / Second Screen capture manager for Linux KDE Wayland.
@@ -28,6 +50,8 @@ pub struct ScreenStreamManager {
     fps: Arc<AtomicU32>,
     quality: Arc<AtomicU32>,
     backend: Arc<Mutex<String>>,
+    codec: Arc<Mutex<String>>,
+    hw_encoder: Option<String>,
     gst_child: Arc<Mutex<Option<Child>>>,
     frame_tx: broadcast::Sender<Vec<u8>>,
 }
@@ -41,11 +65,14 @@ impl Default for ScreenStreamManager {
 impl ScreenStreamManager {
     pub fn new() -> Self {
         let (frame_tx, _) = broadcast::channel(4);
+        let hw_encoder = detect_h264_encoder();
         Self {
             active: Arc::new(AtomicBool::new(false)),
-            fps: Arc::new(AtomicU32::new(30)),
-            quality: Arc::new(AtomicU32::new(74)),
+            fps: Arc::new(AtomicU32::new(60)),
+            quality: Arc::new(AtomicU32::new(76)),
             backend: Arc::new(Mutex::new("idle".to_string())),
+            codec: Arc::new(Mutex::new("mjpeg".to_string())),
+            hw_encoder,
             gst_child: Arc::new(Mutex::new(None)),
             frame_tx,
         }
@@ -69,6 +96,12 @@ impl ScreenStreamManager {
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or_else(|_| "idle".to_string()),
+            codec: self
+                .codec
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "mjpeg".to_string()),
+            hw_encoder: self.hw_encoder.clone(),
         }
     }
 

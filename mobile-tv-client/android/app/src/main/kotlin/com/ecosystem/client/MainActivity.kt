@@ -313,6 +313,26 @@ class MainActivity : FlutterActivity() {
                     }
                 }
 
+                "isAccessibilityEnabled" -> {
+                    result.success(EcosystemAccessibilityService.isEnabled())
+                }
+
+                "openAccessibilitySettings" -> {
+                    startActivity(
+                        Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                    )
+                    result.success(true)
+                }
+
+                "stageStorageFile" -> {
+                    val folder = call.argument<String>("folder") ?: ""
+                    val relPath = call.argument<String>("relPath") ?: ""
+                    val staged = PhoneStorageHelper.stageFileForPull(this, folder, relPath)
+                    result.success(staged)
+                }
+
                 else -> result.notImplemented()
             }
         }

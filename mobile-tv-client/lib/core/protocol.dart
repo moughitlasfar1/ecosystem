@@ -3,11 +3,12 @@ import 'package:uuid/uuid.dart';
 
 const int kProtocolMajor = 1;
 const int kProtocolMinor = 1;
-const String kAppVersion = '0.9.0';
+const String kAppVersion = '1.0.0';
 const String kSupportedProtocolRange = '1.0..1.1';
 
 const List<String> kBaselineV10Caps = ['cast', 'clipboard', 'input'];
 const List<String> kDefaultClientCaps = [
+  'accessibility_input',
   'audio_stream',
   'camera_capture',
   'camera_stream',
@@ -18,11 +19,14 @@ const List<String> kDefaultClientCaps = [
   'encrypted_cast',
   'files.v2',
   'find_device',
+  'h264_stream',
   'handoff',
   'input',
   'media_control',
   'mic_stream',
   'notifications',
+  'quick_actions',
+  'storage_browser',
   'telemetry',
   'universal_control',
 ];
@@ -403,6 +407,94 @@ class EcosystemMessage {
           if (facing != null) 'facing': facing,
           if (imageB64 != null) 'image_b64': imageB64,
           if (filename != null) 'filename': filename,
+        },
+      );
+
+  factory EcosystemMessage.remotePointer({
+    required String deviceId,
+    required String action,
+    required String target,
+    double? x,
+    double? y,
+    double? x2,
+    double? y2,
+    int? durationMs,
+    String? key,
+    String? text,
+  }) =>
+      EcosystemMessage(
+        type: 'remote_pointer',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'action': action,
+          'target': target,
+          if (x != null) 'x': x,
+          if (y != null) 'y': y,
+          if (x2 != null) 'x2': x2,
+          if (y2 != null) 'y2': y2,
+          if (durationMs != null) 'duration_ms': durationMs,
+          if (key != null) 'key': key,
+          if (text != null) 'text': text,
+        },
+      );
+
+  factory EcosystemMessage.deviceQuickAction({
+    required String deviceId,
+    required String action,
+    required String target,
+  }) =>
+      EcosystemMessage(
+        type: 'device_quick_action',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'action': action,
+          'target': target,
+        },
+      );
+
+  factory EcosystemMessage.storageListRequest({
+    required String deviceId,
+    required String requestId,
+    required String folder,
+    String action = 'list',
+    String? relPath,
+    int? limit,
+  }) =>
+      EcosystemMessage(
+        type: 'storage_list_request',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'request_id': requestId,
+          'action': action,
+          'folder': folder,
+          if (relPath != null) 'rel_path': relPath,
+          if (limit != null) 'limit': limit,
+        },
+      );
+
+  factory EcosystemMessage.storageListResponse({
+    required String deviceId,
+    required String requestId,
+    required String folder,
+    required List<Map<String, dynamic>> entries,
+    String? error,
+  }) =>
+      EcosystemMessage(
+        type: 'storage_list_response',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'request_id': requestId,
+          'folder': folder,
+          'entries': entries,
+          if (error != null) 'error': error,
         },
       );
 

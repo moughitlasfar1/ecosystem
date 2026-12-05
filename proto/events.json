@@ -66,6 +66,10 @@
         "device_telemetry",
         "find_device",
         "camera_capture",
+        "remote_pointer",
+        "device_quick_action",
+        "storage_list_request",
+        "storage_list_response",
         "audio_stream_control",
         "mic_stream_control",
         "camera_stream_control",
@@ -437,6 +441,60 @@
     },
     {
       "properties": {
+        "type": { "const": "remote_pointer" },
+        "action": { "type": "string", "enum": ["tap", "swipe", "key", "text"] },
+        "target": { "type": "string", "enum": ["phone", "tv"] },
+        "x": { "type": "number", "minimum": 0, "maximum": 1 },
+        "y": { "type": "number", "minimum": 0, "maximum": 1 },
+        "x2": { "type": "number", "minimum": 0, "maximum": 1 },
+        "y2": { "type": "number", "minimum": 0, "maximum": 1 },
+        "duration_ms": { "type": "integer", "minimum": 10, "maximum": 5000 },
+        "key": { "type": "string" },
+        "text": { "type": "string" }
+      },
+      "required": ["action", "target"]
+    },
+    {
+      "properties": {
+        "type": { "const": "device_quick_action" },
+        "action": {
+          "type": "string",
+          "enum": [
+            "toggle_flashlight",
+            "toggle_dnd",
+            "volume_up",
+            "volume_down",
+            "volume_mute",
+            "open_hotspot_settings"
+          ]
+        },
+        "target": { "type": "string", "enum": ["phone", "tv"] }
+      },
+      "required": ["action", "target"]
+    },
+    {
+      "properties": {
+        "type": { "const": "storage_list_request" },
+        "request_id": { "type": "string", "minLength": 1 },
+        "action": { "type": "string", "enum": ["list", "pull"], "default": "list" },
+        "folder": { "type": "string", "enum": ["camera", "screenshots", "downloads", "documents"] },
+        "rel_path": { "type": "string" },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+      },
+      "required": ["request_id", "folder"]
+    },
+    {
+      "properties": {
+        "type": { "const": "storage_list_response" },
+        "request_id": { "type": "string", "minLength": 1 },
+        "folder": { "type": "string", "enum": ["camera", "screenshots", "downloads", "documents"] },
+        "entries": { "type": "array" },
+        "error": { "type": "string" }
+      },
+      "required": ["request_id", "folder", "entries"]
+    },
+    {
+      "properties": {
         "type": { "const": "audio_stream_control" },
         "action": { "type": "string", "enum": ["start", "stop"] },
         "sample_rate": { "type": "integer", "minimum": 8000, "maximum": 96000, "default": 48000 },
@@ -472,8 +530,9 @@
       "properties": {
         "type": { "const": "display_stream_control" },
         "action": { "type": "string", "enum": ["start", "stop"] },
-        "fps": { "type": "integer", "minimum": 1, "maximum": 60, "default": 12 },
-        "quality": { "type": "integer", "minimum": 30, "maximum": 95, "default": 75 }
+        "fps": { "type": "integer", "minimum": 1, "maximum": 60, "default": 30 },
+        "quality": { "type": "integer", "minimum": 30, "maximum": 95, "default": 75 },
+        "codec": { "type": "string", "enum": ["mjpeg", "h264"], "default": "mjpeg" }
       },
       "required": ["action"]
     },
@@ -488,7 +547,8 @@
         "fps": { "type": "integer", "minimum": 1, "maximum": 60 },
         "rotation": { "type": "integer", "enum": [0, 90, 180, 270] },
         "mirror": { "type": "boolean" },
-        "token": { "type": "string" }
+        "token": { "type": "string" },
+        "codec": { "type": "string", "enum": ["mjpeg", "h264"] }
       },
       "required": ["stream_kind"]
     },

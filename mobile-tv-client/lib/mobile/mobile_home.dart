@@ -670,6 +670,20 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
               : 'Grant Camera permission on Phone',
         );
       }
+    } else if (msg.type == 'storage_list_request' && !isTv) {
+      if ((msg.fields['action'] as String?) == 'pull') {
+        final folder = (msg.fields['folder'] as String?) ?? 'camera';
+        final relPath = (msg.fields['rel_path'] as String?) ?? '';
+        if (relPath.isNotEmpty) {
+          final staged = await widget.platformBridge.stageStorageFile(folder, relPath);
+          if (staged != null && staged.isNotEmpty) {
+            _showToast('Sending $relPath to PC (Encrypted)...');
+            await _onSharedFilesReceived([staged]);
+          } else {
+            _showToast('Could not read $relPath from Phone');
+          }
+        }
+      }
     } else if (msg.type == 'universal_control_state' && !isTv) {
       final active = msg.fields['active'] == true;
       final target = (msg.fields['target'] as String?) ?? 'phone';
@@ -1286,6 +1300,32 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                         );
                       },
                     ),
+                  ActionChip(
+                    backgroundColor: const Color(0xFFFFE8C8),
+                    side: BorderSide.none,
+                    avatar: const Icon(
+                      Icons.touch_app_rounded,
+                      size: 18,
+                      color: Color(0xFF422600),
+                    ),
+                    label: const Text(
+                      'Wi-Fi Cursor Access',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFF422600),
+                      ),
+                    ),
+                    onPressed: () async {
+                      Navigator.pop(ctx);
+                      final enabled =
+                          await widget.platformBridge.isAccessibilityEnabled();
+                      if (enabled) {
+                        _showToast('Wi-Fi Universal Control Accessibility active!');
+                      } else {
+                        await widget.platformBridge.openAccessibilitySettings();
+                      }
+                    },
+                  ),
                   ActionChip(
                     backgroundColor: const Color(0xFFBDF0F1),
                     side: BorderSide.none,

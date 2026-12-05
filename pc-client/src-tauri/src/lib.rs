@@ -32,7 +32,7 @@ use crate::media_server::{MediaRegistry, SharedFileEntry};
 use crate::mic_bridge::MicStatus;
 use crate::mpris_bridge::MediaStateInfo;
 use crate::network_listener::{
-    DeviceTelemetryInfo, HandoffItem, MirroredNotification, ServiceState,
+    DeviceTelemetryInfo, HandoffItem, MirroredNotification, PhoneStorageSnapshot, ServiceState,
 };
 use crate::pairing::{
     FileConsentMode, PairedPeer, PairingManager, PeerPermissions, PendingPairInfo,
@@ -81,6 +81,7 @@ pub struct HubStatus {
     pub pending_pairs: Vec<PendingPairInfo>,
     pub paired_peers: Vec<PairedPeer>,
     pub peer_telemetry: Vec<DeviceTelemetryInfo>,
+    pub phone_storage: Option<PhoneStorageSnapshot>,
     pub last_capture_path: Option<String>,
     pub recent_notifications: Vec<MirroredNotification>,
     pub recent_handoffs: Vec<HandoffItem>,
@@ -147,6 +148,7 @@ fn get_hub_status(ctx: State<'_, AppContext>) -> HubStatus {
         pending_pairs: ctx.pairing.list_pending_pairs(),
         paired_peers: ctx.pairing.list_peers(),
         peer_telemetry: ctx.service_state.list_telemetry(),
+        phone_storage: ctx.service_state.phone_storage(),
         last_capture_path: ctx.service_state.last_capture_path(),
         recent_notifications: ctx.service_state.list_notifications(),
         recent_handoffs: ctx.service_state.list_handoffs(),
@@ -500,6 +502,7 @@ fn start_display_stream(
             action: "start".to_string(),
             fps: f,
             quality: q,
+            codec: Some("mjpeg".to_string()),
         },
     );
     if let Ok(json) = serde_json::to_string(&env) {
@@ -515,8 +518,9 @@ fn stop_display_stream(ctx: State<'_, AppContext>) -> DisplayStreamStatus {
         ctx.device_id.clone(),
         EcosystemEvent::DisplayStreamControl {
             action: "stop".to_string(),
-            fps: 8,
-            quality: 72,
+            fps: 30,
+            quality: 75,
+            codec: None,
         },
     );
     if let Ok(json) = serde_json::to_string(&env) {
@@ -584,6 +588,25 @@ fn universal_control_move(
 #[tauri::command]
 fn universal_control_click(ctx: State<'_, AppContext>, width: u32, height: u32) {
     let info = ctx.service_state.universal_control.status();
+    // 1. Broadcast pure Wi-Fi Accessibility Service tap over AEAD :8900 (no ADB required)
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::RemotePointer {
+            action: "tap".to_string(),
+            target: info.target.clone(),
+            x: Some(info.cursor_x),
+            y: Some(info.cursor_y),
+            x2: None,
+            y2: None,
+            duration_ms: None,
+            key: None,
+            text: None,
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&env) {
+        let _ = ctx.outbound_tx.send(json);
+    }
+    // 2. Also send via ADB if connected (seamless dual-path reliability)
     let dev = DeviceTarget::from_str(&info.target);
     let px = (info.cursor_x * width.max(1) as f32).round() as i32;
     let py = (info.cursor_y * height.max(1) as f32).round() as i32;
@@ -600,6 +623,23 @@ fn list_adb_targets() -> Vec<AdbDeviceInfo> {
 
 #[tauri::command]
 fn send_device_key(ctx: State<'_, AppContext>, target: String, key: String) -> Result<(), String> {
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::RemotePointer {
+            action: "key".to_string(),
+            target: target.clone(),
+            x: None,
+            y: None,
+            x2: None,
+            y2: None,
+            duration_ms: None,
+            key: Some(key.clone()),
+            text: None,
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&env) {
+        let _ = ctx.outbound_tx.send(json);
+    }
     let dev = DeviceTarget::from_str(&target);
     if key == "Notifications" {
         let _ = ctx
@@ -619,6 +659,23 @@ fn send_device_key(ctx: State<'_, AppContext>, target: String, key: String) -> R
 
 #[tauri::command]
 fn send_device_text(ctx: State<'_, AppContext>, target: String, text: String) {
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::RemotePointer {
+            action: "text".to_string(),
+            target: target.clone(),
+            x: None,
+            y: None,
+            x2: None,
+            y2: None,
+            duration_ms: None,
+            key: None,
+            text: Some(text.clone()),
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&env) {
+        let _ = ctx.outbound_tx.send(json);
+    }
     let dev = DeviceTarget::from_str(&target);
     let _ = ctx
         .service_state
@@ -805,6 +862,149 @@ fn request_phone_capture(
 }
 
 #[tauri::command]
+fn send_device_quick_action(
+    ctx: State<'_, AppContext>,
+    target: String,
+    action: String,
+) -> Result<(), String> {
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::DeviceQuickAction { action, target },
+    );
+    let json = serde_json::to_string(&env).map_err(|e| e.to_string())?;
+    let _ = ctx.outbound_tx.send(json);
+    Ok(())
+}
+
+#[tauri::command]
+fn request_phone_storage_list(
+    ctx: State<'_, AppContext>,
+    folder: String,
+    limit: Option<u32>,
+) -> Result<String, String> {
+    let req_id = uuid::Uuid::new_v4().to_string();
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::StorageListRequest {
+            request_id: req_id.clone(),
+            action: "list".to_string(),
+            folder,
+            rel_path: None,
+            limit: Some(limit.unwrap_or(40).clamp(1, 100)),
+        },
+    );
+    let json = serde_json::to_string(&env).map_err(|e| e.to_string())?;
+    let _ = ctx.outbound_tx.send(json);
+    Ok(req_id)
+}
+
+#[tauri::command]
+fn pull_phone_storage_file(
+    ctx: State<'_, AppContext>,
+    folder: String,
+    rel_path: String,
+) -> Result<String, String> {
+    let req_id = uuid::Uuid::new_v4().to_string();
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::StorageListRequest {
+            request_id: req_id.clone(),
+            action: "pull".to_string(),
+            folder,
+            rel_path: Some(rel_path),
+            limit: None,
+        },
+    );
+    let json = serde_json::to_string(&env).map_err(|e| e.to_string())?;
+    let _ = ctx.outbound_tx.send(json);
+    Ok(req_id)
+}
+
+#[derive(Serialize)]
+struct UpdateCheckResult {
+    current_version: String,
+    latest_version: String,
+    update_available: bool,
+    release_url: String,
+}
+
+#[tauri::command]
+async fn check_for_updates() -> Result<UpdateCheckResult, String> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let out = std::process::Command::new("curl")
+            .args([
+                "-fsSL",
+                "--max-time",
+                "6",
+                "-H",
+                "Accept: application/vnd.github+json",
+                "https://api.github.com/repos/moughitlasfar1/ecosystem/releases/latest",
+            ])
+            .output()
+            .map_err(|e| format!("Update check failed: {}", e))?;
+        if !out.status.success() {
+            return Err("Could not reach GitHub Releases".to_string());
+        }
+        let body: serde_json::Value =
+            serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+        let tag = body
+            .get("tag_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&current)
+            .trim_start_matches('v')
+            .to_string();
+        let html_url = body
+            .get("html_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("https://github.com/moughitlasfar1/ecosystem/releases")
+            .to_string();
+        let parse_semver = |s: &str| -> (u32, u32, u32) {
+            let mut parts = s.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+            (
+                parts.next().unwrap_or(0),
+                parts.next().unwrap_or(0),
+                parts.next().unwrap_or(0),
+            )
+        };
+        let update_available = parse_semver(&tag) > parse_semver(&current);
+        Ok(UpdateCheckResult {
+            current_version: current,
+            latest_version: tag,
+            update_available,
+            release_url: html_url,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn install_kde_launcher() -> Result<String, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
+        let apps_dir = PathBuf::from(&home).join(".local/share/applications");
+        std::fs::create_dir_all(&apps_dir).map_err(|e| e.to_string())?;
+        let exe = std::env::current_exe()
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "ecosystem-pc".to_string());
+        let desktop_path = apps_dir.join("ecosystem-pc.desktop");
+        let content = format!(
+            "[Desktop Entry]\nType=Application\nName=Ecosystem PC Hub\nGenericName=Cross-Device Continuity Hub\nComment=Encrypted LAN Continuity for Linux, Android Phone & Android TV\nExec={}\nIcon=network-wireless\nTerminal=false\nCategories=Utility;Network;\nKeywords=airdrop;continuity;phone;tv;clipboard;webcam;\nStartupNotify=true\n",
+            exe
+        );
+        std::fs::write(&desktop_path, content).map_err(|e| e.to_string())?;
+        Ok(desktop_path.to_string_lossy().to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("KDE launcher install is Linux-only".to_string())
+    }
+}
+
+#[tauri::command]
 fn open_received_folder() -> Result<(), String> {
     let dir = media_server::received_dir();
     #[cfg(target_os = "windows")]
@@ -962,7 +1162,12 @@ pub fn run() {
             get_autostart_enabled,
             set_autostart_enabled,
             ring_device,
-            request_phone_capture
+            request_phone_capture,
+            send_device_quick_action,
+            request_phone_storage_list,
+            pull_phone_storage_file,
+            check_for_updates,
+            install_kde_launcher
         ])
         .setup(move |app| {
             let _ = tray::setup_tray(app);

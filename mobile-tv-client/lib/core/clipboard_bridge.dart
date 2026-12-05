@@ -304,6 +304,31 @@ class PlatformBridge {
     }
   }
 
+  Future<bool> isAccessibilityEnabled() async {
+    try {
+      return await _channel.invokeMethod<bool>('isAccessibilityEnabled') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> openAccessibilitySettings() async {
+    try {
+      await _channel.invokeMethod('openAccessibilitySettings');
+    } catch (_) {}
+  }
+
+  Future<String?> stageStorageFile(String folder, String relPath) async {
+    try {
+      return await _channel.invokeMethod<String>('stageStorageFile', {
+        'folder': folder,
+        'relPath': relPath,
+      });
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<void> dispose() async {
     await _localPeerMsgController.close();
     await _sharedFilesController.close();

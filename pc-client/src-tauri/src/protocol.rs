@@ -17,6 +17,7 @@ pub const E_TOO_LARGE: &str = "E_TOO_LARGE";
 
 pub const BASELINE_V10_CAPS: &[&str] = &["cast", "clipboard", "input"];
 pub const DEFAULT_PC_CAPS: &[&str] = &[
+    "accessibility_input",
     "audio_stream",
     "camera_capture",
     "camera_stream",
@@ -27,11 +28,14 @@ pub const DEFAULT_PC_CAPS: &[&str] = &[
     "encrypted_cast",
     "files.v2",
     "find_device",
+    "h264_stream",
     "handoff",
     "input",
     "media_control",
     "mic_stream",
     "notifications",
+    "quick_actions",
+    "storage_browser",
     "telemetry",
     "tv_adb",
     "universal_control",
@@ -373,6 +377,53 @@ pub enum EcosystemEvent {
         filename: Option<String>,
     },
 
+    #[serde(rename = "remote_pointer")]
+    RemotePointer {
+        action: String,
+        target: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        x: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        y: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        x2: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        y2: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+
+    #[serde(rename = "device_quick_action")]
+    DeviceQuickAction {
+        action: String,
+        target: String,
+    },
+
+    #[serde(rename = "storage_list_request")]
+    StorageListRequest {
+        request_id: String,
+        #[serde(default = "default_storage_action")]
+        action: String,
+        folder: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rel_path: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+
+    #[serde(rename = "storage_list_response")]
+    StorageListResponse {
+        request_id: String,
+        folder: String,
+        entries: Vec<serde_json::Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+
     #[serde(rename = "audio_stream_control")]
     AudioStreamControl {
         action: String,
@@ -419,6 +470,8 @@ pub enum EcosystemEvent {
         fps: u32,
         #[serde(default = "default_display_quality")]
         quality: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        codec: Option<String>,
     },
 
     #[serde(rename = "stream_open")]
@@ -440,6 +493,8 @@ pub enum EcosystemEvent {
         mirror: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         token: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        codec: Option<String>,
     },
 
     #[serde(rename = "universal_control_state")]
@@ -488,6 +543,10 @@ fn default_transfer_direction() -> String {
 
 fn default_capture_mode() -> String {
     "photo".to_string()
+}
+
+fn default_storage_action() -> String {
+    "list".to_string()
 }
 
 fn default_audio_sample_rate() -> u32 {

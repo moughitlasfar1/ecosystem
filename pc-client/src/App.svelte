@@ -13,6 +13,7 @@
     PendingTransferPrompt,
     SharedFileEntry,
     TransferSummary,
+    UpdateCheckResult,
   } from './lib/types';
 
   type TabId = 'hub' | 'control' | 'studio' | 'files' | 'security';
@@ -46,6 +47,10 @@
   let dragHovering = $state(false);
   let droppedPaths = $state<string[]>([]);
   let ringingTarget = $state<'phone' | 'tv' | null>(null);
+  let storageFolder = $state<'camera' | 'screenshots' | 'downloads' | 'documents'>('camera');
+  let loadingStorage = $state(false);
+  let updateInfo = $state<UpdateCheckResult | null>(null);
+  let checkingUpdates = $state(false);
 
   let qrDataUrl = $state('');
   let lastQrUri = '';
@@ -567,8 +572,8 @@
       await invoke('stop_display_stream');
       showToast('Sidecar display stream stopped');
     } else {
-      await invoke('start_display_stream', { fps: 30, quality: 75 });
-      showToast('Sidecar display streaming — open Sidecar Display on Phone');
+      await invoke('start_display_stream', { fps: 60, quality: 76 });
+      showToast('Sidecar 60 fps display streaming — open Sidecar Display on Phone');
     }
     await refreshStatus();
   }
@@ -669,6 +674,64 @@
           ? 'Scanning document from Phone — will copy to clipboard & Downloads'
           : 'Capturing photo from Phone — will copy to clipboard & Downloads'
       );
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  async function runQuickAction(target: 'phone' | 'tv', action: string, label: string) {
+    try {
+      await invoke('send_device_quick_action', { target, action });
+      showToast(`${label} sent to ${target === 'tv' ? 'Android TV' : 'Phone'}`);
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  async function browsePhoneFolder(folder: 'camera' | 'screenshots' | 'downloads' | 'documents') {
+    storageFolder = folder;
+    loadingStorage = true;
+    try {
+      await invoke('request_phone_storage_list', { folder, limit: 40 });
+      setTimeout(async () => {
+        await refreshStatus();
+        loadingStorage = false;
+      }, 650);
+    } catch (err) {
+      loadingStorage = false;
+      showToast(String(err));
+    }
+  }
+
+  async function pullFromPhone(folder: string, relPath: string) {
+    try {
+      await invoke('pull_phone_storage_file', { folder, relPath });
+      showToast(`Pulling ${relPath} over AEAD encrypted channel...`);
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  async function checkUpdates() {
+    checkingUpdates = true;
+    try {
+      updateInfo = await invoke<UpdateCheckResult>('check_for_updates');
+      showToast(
+        updateInfo.update_available
+          ? `Update v${updateInfo.latest_version} available!`
+          : `Ecosystem v${updateInfo.current_version} is up to date`
+      );
+    } catch (err) {
+      showToast(String(err));
+    } finally {
+      checkingUpdates = false;
+    }
+  }
+
+  async function installKdeLauncher() {
+    try {
+      const path = await invoke<string>('install_kde_launcher');
+      showToast(`Installed KDE App Launcher (${path})`);
     } catch (err) {
       showToast(String(err));
     }
@@ -844,7 +907,7 @@
             </svg>
           </div>
           <div class="device-title">This PC</div>
-          <div class="device-sub">Hub · v{status?.app_version ?? '0.9.0'} · FP {formatFp(status?.fingerprint)}</div>
+          <div class="device-sub">Hub · v{status?.app_version ?? '1.0.0'} · FP {formatFp(status?.fingerprint)}</div>
           <div class="device-badge badge-indigo">
             {status?.input_ready ? 'Hosting · libei' : 'Hosting'}
           </div>
@@ -888,6 +951,15 @@
               </button>
             {/if}
           </div>
+          {#if pairedPhone()}
+            <div class="quick-actions-row">
+              <button class="qa-chip" onclick={(e) => { e.stopPropagation(); runQuickAction('phone', 'toggle_flashlight', 'Flashlight'); }}>Torch</button>
+              <button class="qa-chip" onclick={(e) => { e.stopPropagation(); runQuickAction('phone', 'toggle_dnd', 'DND'); }}>DND</button>
+              <button class="qa-chip" onclick={(e) => { e.stopPropagation(); runQuickAction('phone', 'volume_down', 'Vol −'); }}>Vol −</button>
+              <button class="qa-chip" onclick={(e) => { e.stopPropagation(); runQuickAction('phone', 'volume_up', 'Vol +'); }}>Vol +</button>
+              <button class="qa-chip" onclick={(e) => { e.stopPropagation(); runQuickAction('phone', 'open_hotspot_settings', 'Hotspot'); }}>Hotspot</button>
+            </div>
+          {/if}
         </div>
 
         <div
@@ -1369,7 +1441,9 @@
             <span class="device-badge badge-indigo">
               {status?.display_stream?.active
                 ? `Live · ${status.display_stream.fps} fps · ${status.display_stream.backend ?? 'pipewire'}`
-                : 'Standby · 30–60 fps'}
+                : status?.display_stream?.hw_encoder
+                  ? `60 fps · HW ${status.display_stream.hw_encoder}`
+                  : 'Standby · 60 fps'}
             </span>
           </div>
           <p class="muted-copy">
@@ -1499,6 +1573,47 @@
       {/if}
 
       <div class="surface-card">
+        <div class="card-top">
+          <h3>Wireless Phone Storage Browser</h3>
+          <button class="btn-soft" disabled={loadingStorage} onclick={() => browsePhoneFolder(storageFolder)}>
+            {loadingStorage ? 'Loading...' : 'Refresh Phone'}
+          </button>
+        </div>
+        <div class="pill-row" style="margin-bottom: 12px;">
+          {#each ['camera', 'screenshots', 'downloads', 'documents'] as folder}
+            <button
+              class={storageFolder === folder ? 'btn-primary-sm' : 'btn-soft'}
+              onclick={() => browsePhoneFolder(folder as 'camera' | 'screenshots' | 'downloads' | 'documents')}
+            >
+              {folder[0].toUpperCase() + folder.slice(1)}
+            </button>
+          {/each}
+        </div>
+        {#if status?.phone_storage?.error}
+          <p class="muted-copy">{status.phone_storage.error}</p>
+        {:else if status?.phone_storage && status.phone_storage.entries.length > 0}
+          <div class="files-list">
+            {#each status.phone_storage.entries as entry}
+              <div class="file-item">
+                <div>
+                  <strong>{entry.name}</strong>
+                  <div class="file-meta">{formatBytes(entry.size_bytes)} · {status.phone_storage.folder}</div>
+                </div>
+                <button
+                  class="btn-teal-sm"
+                  onclick={() => pullFromPhone(status!.phone_storage!.folder, entry.rel_path)}
+                >
+                  Pull (Encrypted)
+                </button>
+              </div>
+            {/each}
+          </div>
+        {:else}
+          <p class="muted-copy">Pick a folder above to browse your Phone's DCIM/Camera, Screenshots, Downloads, or Documents wirelessly over AEAD.</p>
+        {/if}
+      </div>
+
+      <div class="surface-card">
         <h3>Shared & Received Files ({receivedFiles.length})</h3>
         {#if receivedFiles.length === 0}
           <p class="muted-copy">Files sent from your Phone appear here automatically.</p>
@@ -1555,6 +1670,31 @@
         >
           <span class="m3-thumb"></span>
         </button>
+      </div>
+
+      <div class="surface-card" style="display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap;">
+        <div>
+          <h3 style="margin: 0 0 4px;">KDE Plasma Integration & Updates</h3>
+          <div class="file-meta">
+            {#if updateInfo}
+              Current v{updateInfo.current_version} · Latest GitHub Release v{updateInfo.latest_version}
+              {updateInfo.update_available ? ' (Update available!)' : ' (Up to date)'}
+            {:else}
+              Ecosystem v{status?.app_version ?? '1.0.0'} · Install native KDE Application Launcher entry or check GitHub Releases.
+            {/if}
+          </div>
+        </div>
+        <div class="pill-row">
+          <button class="btn-soft" onclick={installKdeLauncher}>Install KDE Launcher</button>
+          <button class="btn-primary-sm" disabled={checkingUpdates} onclick={checkUpdates}>
+            {checkingUpdates ? 'Checking...' : 'Check for Updates'}
+          </button>
+          {#if updateInfo?.update_available}
+            <button class="btn-teal-sm" onclick={() => openHandoff(updateInfo!.release_url)}>
+              Open Release
+            </button>
+          {/if}
+        </div>
       </div>
 
       <div class="hub-bottom">
@@ -2505,6 +2645,28 @@
     background: rgba(255, 255, 255, 0.85);
     color: var(--m3-ink);
     cursor: pointer;
+  }
+
+  .quick-actions-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 2px;
+  }
+
+  .qa-chip {
+    border: 0;
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-size: 11px;
+    font-weight: 800;
+    background: rgba(255, 255, 255, 0.58);
+    color: #3a0b00;
+    cursor: pointer;
+  }
+
+  .qa-chip:hover {
+    background: rgba(255, 255, 255, 0.9);
   }
 
   .drop-overlay,

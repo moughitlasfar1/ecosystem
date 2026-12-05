@@ -86,6 +86,15 @@ pub struct DeviceTelemetryInfo {
     pub updated_at: u64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PhoneStorageSnapshot {
+    pub request_id: String,
+    pub folder: String,
+    pub entries: Vec<serde_json::Value>,
+    pub error: Option<String>,
+    pub updated_at: u64,
+}
+
 enum InputCommand {
     MouseMove { dx: f32, dy: f32 },
     MouseClick { button: String, state: String },
@@ -123,6 +132,7 @@ pub struct ServiceState {
     pub peer_telemetry: Mutex<HashMap<String, DeviceTelemetryInfo>>,
     pub low_battery_notified: Mutex<HashSet<String>>,
     pub last_capture_path: Mutex<Option<String>>,
+    pub storage_snapshot: Mutex<Option<PhoneStorageSnapshot>>,
     pub current_media: Arc<Mutex<Option<MediaStateInfo>>>,
     pub audio: Arc<AudioSinkManager>,
     pub mic: Arc<MicBridgeManager>,
@@ -381,6 +391,7 @@ impl ServiceState {
             peer_telemetry: Mutex::new(HashMap::new()),
             low_battery_notified: Mutex::new(HashSet::new()),
             last_capture_path: Mutex::new(None),
+            storage_snapshot: Mutex::new(None),
             current_media: Arc::new(Mutex::new(None)),
             audio: Arc::new(AudioSinkManager::new()),
             mic: Arc::new(MicBridgeManager::new()),
@@ -428,6 +439,7 @@ impl ServiceState {
             peer_telemetry: Mutex::new(HashMap::new()),
             low_battery_notified: Mutex::new(HashSet::new()),
             last_capture_path: Mutex::new(None),
+            storage_snapshot: Mutex::new(None),
             current_media: Arc::new(Mutex::new(None)),
             audio: Arc::new(AudioSinkManager::new()),
             mic: Arc::new(MicBridgeManager::new()),
@@ -476,6 +488,7 @@ impl ServiceState {
             peer_telemetry: Mutex::new(HashMap::new()),
             low_battery_notified: Mutex::new(HashSet::new()),
             last_capture_path: Mutex::new(None),
+            storage_snapshot: Mutex::new(None),
             current_media: Arc::new(Mutex::new(None)),
             audio: Arc::new(AudioSinkManager::new()),
             mic: Arc::new(MicBridgeManager::new()),
@@ -536,6 +549,10 @@ impl ServiceState {
 
     pub fn last_capture_path(&self) -> Option<String> {
         self.last_capture_path.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn phone_storage(&self) -> Option<PhoneStorageSnapshot> {
+        self.storage_snapshot.lock().ok().and_then(|g| g.clone())
     }
 }
 
@@ -1160,6 +1177,7 @@ async fn handle_connection(
                                         rotation,
                                         mirror,
                                         ref token,
+                                        ..
                                     } = inner_env.event
                                     {
                                         let Some(authed_id) = auth.authenticated_device_id.clone() else {
@@ -2053,7 +2071,27 @@ async fn process_envelope_async(
                     }
                 }
 
-                EcosystemEvent::NotificationAction { .. }
+                EcosystemEvent::StorageListResponse {
+                    request_id,
+                    folder,
+                    entries,
+                    error,
+                } => {
+                    if let Ok(mut snap) = state.storage_snapshot.lock() {
+                        *snap = Some(PhoneStorageSnapshot {
+                            request_id,
+                            folder,
+                            entries,
+                            error,
+                            updated_at: timestamp,
+                        });
+                    }
+                }
+
+                EcosystemEvent::RemotePointer { .. }
+                | EcosystemEvent::DeviceQuickAction { .. }
+                | EcosystemEvent::StorageListRequest { .. }
+                | EcosystemEvent::NotificationAction { .. }
                 | EcosystemEvent::MediaState { .. }
                 | EcosystemEvent::AudioStreamControl { .. }
                 | EcosystemEvent::MicStreamControl { .. }
@@ -2062,7 +2100,12 @@ async fn process_envelope_async(
                     let _ = state.outbound_tx.send(raw_json.to_string());
                 }
 
-                EcosystemEvent::DisplayStreamControl { action, fps, quality } => {
+                EcosystemEvent::DisplayStreamControl {
+                    action,
+                    fps,
+                    quality,
+                    ..
+                } => {
                     if action == "start" {
                         state.screen.start(fps, quality);
                     } else {

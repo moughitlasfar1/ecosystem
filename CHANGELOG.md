@@ -2,6 +2,21 @@
 
 All notable changes to Ecosystem are documented in this file.
 
+## [1.0.0] - 2026-12-05
+
+### Pure Wi-Fi Universal Control (Android Accessibility Service — Zero ADB Required)
+- Added `EcosystemAccessibilityService.kt` (`remote_pointer` protocol) enabling encrypted Wi-Fi taps, swipes, Back/Home/Recents/Notifications, and direct text input without requiring wireless ADB.
+- Added one-tap **Wi-Fi Cursor Access** toggle chip in the Phone Mesh sheet and dual-path dispatch from PC Hub.
+
+### Wireless Phone Storage Browser & Phone Quick Actions
+- Added `PhoneStorageHelper.kt` (`storage_list_request` / `storage_list_response`) with strict allowlisted roots (`DCIM/Camera`, `Pictures/Screenshots`, `Download`, `Documents`) and canonical-path traversal protection.
+- Added the **Wireless Phone Storage Browser** in the PC Hub **Files** tab with one-click **Pull (Encrypted)** downloads streamed over AEAD `files.v2`.
+- Added **Phone Quick Actions** (`device_quick_action`) directly on the PC Hub Phone card: Flashlight (Torch), Do Not Disturb, Volume −/+, and Hotspot settings.
+
+### 60 fps Hardware-Accelerated Sidecar & KDE Plasma Polish Pack
+- Upgraded `screen_bridge.rs` to probe hardware H.264 encoders (`nvh264enc`, `vaapih264enc`, `vah264enc`, `x264enc`) and default Sidecar Display to 60 fps.
+- Added `tools/linux/install_kde_integration.sh` and an in-app **Install KDE Launcher** button (`~/.local/share/applications/ecosystem-pc.desktop`), plus an in-app **Check for Updates** checker powered by GitHub Releases.
+
 ## [0.9.0] - 2026-12-05
 
 ### KDE System Tray Continuity Menu, Autostart & AirDrop Quick Drop Zone

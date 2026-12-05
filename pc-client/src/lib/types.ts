@@ -112,6 +112,31 @@ export interface DisplayStreamStatus {
   fps: number;
   quality: number;
   backend?: string;
+  codec?: string;
+  hw_encoder?: string | null;
+}
+
+export interface PhoneStorageEntry {
+  name: string;
+  rel_path: string;
+  size_bytes: number;
+  modified_ms: number;
+  mime_type?: string;
+}
+
+export interface PhoneStorageSnapshot {
+  request_id: string;
+  folder: string;
+  entries: PhoneStorageEntry[];
+  error?: string | null;
+  updated_at: number;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url: string;
 }
 
 export interface DeviceTelemetryInfo {
@@ -167,6 +192,7 @@ export interface HubStatus {
   pending_pairs: PendingPairInfo[];
   paired_peers: PairedPeer[];
   peer_telemetry?: DeviceTelemetryInfo[];
+  phone_storage?: PhoneStorageSnapshot | null;
   last_capture_path?: string | null;
   recent_notifications: MirroredNotification[];
   recent_handoffs?: HandoffItem[];

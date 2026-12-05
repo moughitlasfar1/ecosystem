@@ -34,6 +34,10 @@ export type EcosystemEventType =
   | "device_telemetry" |
   | "find_device" |
   | "camera_capture" |
+  | "remote_pointer" |
+  | "device_quick_action" |
+  | "storage_list_request" |
+  | "storage_list_response" |
   | "audio_stream_control" |
   | "mic_stream_control" |
   | "camera_stream_control" |
@@ -76,6 +80,10 @@ export const ECOSYSTEM_EVENT_TYPES: readonly EcosystemEventType[] = [
   "device_telemetry",
   "find_device",
   "camera_capture",
+  "remote_pointer",
+  "device_quick_action",
+  "storage_list_request",
+  "storage_list_response",
   "audio_stream_control",
   "mic_stream_control",
   "camera_stream_control",
@@ -136,6 +144,10 @@ export const ECOSYSTEM_REQUIRED_FIELDS: Record<EcosystemEventType, readonly stri
   "device_telemetry": ["device_type", "battery_pct", "charging"],
   "find_device": ["action", "target"],
   "camera_capture": ["action", "mode"],
+  "remote_pointer": ["action", "target"],
+  "device_quick_action": ["action", "target"],
+  "storage_list_request": ["request_id", "folder"],
+  "storage_list_response": ["request_id", "folder", "entries"],
   "audio_stream_control": ["action"],
   "mic_stream_control": ["action"],
   "camera_stream_control": ["action"],
