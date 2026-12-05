@@ -51,6 +51,219 @@ class ContinuityCameraStreamer(
 ) {
     companion object {
         private const val TAG = "EcosystemCamera"
+        private const val MAX_CAPTURE_B64_BYTES = 700_000
+
+        /**
+         * One-shot upright still photo / document scan capture via Camera2.
+         * Delivers `(jpegBytes, filename)` on a background thread (or `null` on failure).
+         */
+        @Suppress("MissingPermission")
+        fun captureSinglePhoto(
+            context: Context,
+            mode: String,
+            facing: String,
+            onResult: (ByteArray?, String) -> Unit
+        ) {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                Log.w(TAG, "captureSinglePhoto denied: CAMERA permission missing")
+                onResult(null, "")
+                return
+            }
+            val thread = HandlerThread("ecosystem-one-shot-cam").apply { start() }
+            val handler = Handler(thread.looper)
+            val finished = AtomicBoolean(false)
+
+            fun finish(
+                bytes: ByteArray?,
+                filename: String,
+                cam: CameraDevice?,
+                session: CameraCaptureSession?,
+                reader: ImageReader?
+            ) {
+                if (!finished.compareAndSet(false, true)) return
+                try { session?.close() } catch (_: Exception) {}
+                try { cam?.close() } catch (_: Exception) {}
+                try { reader?.close() } catch (_: Exception) {}
+                try { thread.quitSafely() } catch (_: Exception) {}
+                onResult(bytes, filename)
+            }
+
+            try {
+                val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                val targetFacing = if (facing == "front") {
+                    CameraCharacteristics.LENS_FACING_FRONT
+                } else {
+                    CameraCharacteristics.LENS_FACING_BACK
+                }
+                var camId: String? = null
+                var sensorRot = 90
+                for (id in manager.cameraIdList) {
+                    val chars = manager.getCameraCharacteristics(id)
+                    if (chars.get(CameraCharacteristics.LENS_FACING) == targetFacing) {
+                        camId = id
+                        sensorRot = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+                        break
+                    }
+                }
+                val chosenId = camId ?: manager.cameraIdList.firstOrNull()
+                if (chosenId == null) {
+                    finish(null, "", null, null, null)
+                    return
+                }
+                val chars = manager.getCameraCharacteristics(chosenId)
+                val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                val jpegSizes = map?.getOutputSizes(ImageFormat.JPEG) ?: emptyArray()
+                val chosenSize = jpegSizes.minByOrNull { s ->
+                    abs(s.width - 1600) + abs(s.height - 1200)
+                } ?: Size(1280, 960)
+
+                val reader = ImageReader.newInstance(chosenSize.width, chosenSize.height, ImageFormat.JPEG, 2)
+                var openedCam: CameraDevice? = null
+                var activeSession: CameraCaptureSession? = null
+
+                handler.postDelayed({
+                    finish(null, "", openedCam, activeSession, reader)
+                }, 8000L)
+
+                reader.setOnImageAvailableListener({ r ->
+                    val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                    try {
+                        val buf = img.planes[0].buffer
+                        val raw = ByteArray(buf.remaining())
+                        buf.get(raw)
+                        val processed = processCapturedJpeg(raw, sensorRot, facing == "front", mode)
+                        val prefix = if (mode == "document") "Scan" else "Photo"
+                        val name = "${prefix}_${System.currentTimeMillis()}.jpg"
+                        finish(processed, name, openedCam, activeSession, reader)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "captureSinglePhoto decode failed: ${e.message}", e)
+                        finish(null, "", openedCam, activeSession, reader)
+                    } finally {
+                        img.close()
+                    }
+                }, handler)
+
+                manager.openCamera(chosenId, object : CameraDevice.StateCallback() {
+                    override fun onOpened(camera: CameraDevice) {
+                        openedCam = camera
+                        try {
+                            @Suppress("DEPRECATION")
+                            camera.createCaptureSession(
+                                listOf(reader.surface),
+                                object : CameraCaptureSession.StateCallback() {
+                                    override fun onConfigured(session: CameraCaptureSession) {
+                                        activeSession = session
+                                        try {
+                                            val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+                                            req.addTarget(reader.surface)
+                                            req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                                            req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                                            req.set(CaptureRequest.JPEG_QUALITY, 85.toByte())
+                                            handler.postDelayed({
+                                                if (!finished.get()) {
+                                                    try {
+                                                        session.capture(req.build(), null, handler)
+                                                    } catch (e: Exception) {
+                                                        finish(null, "", openedCam, activeSession, reader)
+                                                    }
+                                                }
+                                            }, 320L)
+                                        } catch (e: Exception) {
+                                            finish(null, "", openedCam, activeSession, reader)
+                                        }
+                                    }
+
+                                    override fun onConfigureFailed(session: CameraCaptureSession) {
+                                        finish(null, "", openedCam, session, reader)
+                                    }
+                                },
+                                handler
+                            )
+                        } catch (e: Exception) {
+                            finish(null, "", camera, null, reader)
+                        }
+                    }
+
+                    override fun onDisconnected(camera: CameraDevice) {
+                        finish(null, "", camera, activeSession, reader)
+                    }
+
+                    override fun onError(camera: CameraDevice, error: Int) {
+                        finish(null, "", camera, activeSession, reader)
+                    }
+                }, handler)
+            } catch (e: Exception) {
+                Log.e(TAG, "captureSinglePhoto failed: ${e.message}", e)
+                finish(null, "", null, null, null)
+            }
+        }
+
+        private fun processCapturedJpeg(
+            raw: ByteArray,
+            rotation: Int,
+            mirror: Boolean,
+            mode: String
+        ): ByteArray {
+            val decoded = android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size)
+                ?: return raw
+            val matrix = android.graphics.Matrix()
+            if (rotation != 0) matrix.postRotate(rotation.toFloat())
+            if (mirror) matrix.postScale(-1f, 1f)
+            val upright = android.graphics.Bitmap.createBitmap(
+                decoded, 0, 0, decoded.width, decoded.height, matrix, true
+            )
+            val maxDim = 1440
+            val scaled = if (upright.width > maxDim || upright.height > maxDim) {
+                val s = maxDim.toFloat() / maxOf(upright.width, upright.height)
+                android.graphics.Bitmap.createScaledBitmap(
+                    upright,
+                    (upright.width * s).toInt().coerceAtLeast(1),
+                    (upright.height * s).toInt().coerceAtLeast(1),
+                    true
+                )
+            } else {
+                upright
+            }
+            val finalBmp = if (mode == "document") {
+                val out = android.graphics.Bitmap.createBitmap(
+                    scaled.width, scaled.height, android.graphics.Bitmap.Config.ARGB_8888
+                )
+                val canvas = android.graphics.Canvas(out)
+                val paint = android.graphics.Paint()
+                val cm = android.graphics.ColorMatrix().apply {
+                    setSaturation(0.15f)
+                    val contrast = 1.45f
+                    val translate = (-0.5f * contrast + 0.5f) * 255f + 16f
+                    postConcat(
+                        android.graphics.ColorMatrix(
+                            floatArrayOf(
+                                contrast, 0f, 0f, 0f, translate,
+                                0f, contrast, 0f, 0f, translate,
+                                0f, 0f, contrast, 0f, translate,
+                                0f, 0f, 0f, 1f, 0f
+                            )
+                        )
+                    )
+                }
+                paint.colorFilter = android.graphics.ColorMatrixColorFilter(cm)
+                canvas.drawBitmap(scaled, 0f, 0f, paint)
+                out
+            } else {
+                scaled
+            }
+
+            var quality = 82
+            var outBytes: ByteArray
+            do {
+                val baos = ByteArrayOutputStream()
+                finalBmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, quality, baos)
+                outBytes = baos.toByteArray()
+                quality -= 10
+            } while (outBytes.size * 4 / 3 > MAX_CAPTURE_B64_BYTES && quality >= 40)
+            return outBytes
+        }
     }
 
     private val running = AtomicBoolean(false)
@@ -171,7 +384,7 @@ class ContinuityCameraStreamer(
                         .put("client_nonce", CryptoPrimitives.encodeBase64(cliNonce))
                         .put("proto", JSONObject().put("major", 1).put("minor", 1))
                         .put("caps", JSONArray(myCaps))
-                        .put("app_version", "0.7.0")
+                        .put("app_version", "0.9.0")
                         .toString()
                 )
 

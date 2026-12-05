@@ -13,7 +13,9 @@
     "media_type": { "type": "string", "enum": ["video", "audio", "image"] },
     "action": { "type": "string", "enum": ["play", "pause", "resume", "stop", "seek"] },
     "title": { "type": "string" },
-    "position_ms": { "type": "integer", "minimum": 0 }
+    "position_ms": { "type": "integer", "minimum": 0 },
+    "encrypted_token": { "type": "string", "minLength": 1 },
+    "ws_port": { "type": "integer", "minimum": 1, "maximum": 65535 }
   },
   "additionalProperties": false
 }

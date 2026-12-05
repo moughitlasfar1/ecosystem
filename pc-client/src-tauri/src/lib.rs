@@ -31,7 +31,9 @@ use crate::discovery::DiscoveryAdvertiser;
 use crate::media_server::{MediaRegistry, SharedFileEntry};
 use crate::mic_bridge::MicStatus;
 use crate::mpris_bridge::MediaStateInfo;
-use crate::network_listener::{HandoffItem, MirroredNotification, ServiceState};
+use crate::network_listener::{
+    DeviceTelemetryInfo, HandoffItem, MirroredNotification, ServiceState,
+};
 use crate::pairing::{
     FileConsentMode, PairedPeer, PairingManager, PeerPermissions, PendingPairInfo,
     SessionTokenStore, DEFAULT_PAIRING_WINDOW_SECS,
@@ -71,12 +73,15 @@ pub struct HubStatus {
     pub input_ready: bool,
     pub fingerprint: String,
     pub keyring_backend: String,
+    pub autostart_enabled: bool,
     pub pairing_open: bool,
     pub pairing_remaining_secs: u64,
     pub pairing_pin: String,
     pub pairing_uri: String,
     pub pending_pairs: Vec<PendingPairInfo>,
     pub paired_peers: Vec<PairedPeer>,
+    pub peer_telemetry: Vec<DeviceTelemetryInfo>,
+    pub last_capture_path: Option<String>,
     pub recent_notifications: Vec<MirroredNotification>,
     pub recent_handoffs: Vec<HandoffItem>,
     pub current_media: Option<MediaStateInfo>,
@@ -134,12 +139,15 @@ fn get_hub_status(ctx: State<'_, AppContext>) -> HubStatus {
         input_ready: ctx.service_state.is_input_ready(),
         fingerprint,
         keyring_backend: ctx.pairing.keyring_backend(),
+        autostart_enabled: autostart_desktop_path().map(|p| p.exists()).unwrap_or(false),
         pairing_open,
         pairing_remaining_secs: remaining,
         pairing_pin: pin,
         pairing_uri,
         pending_pairs: ctx.pairing.list_pending_pairs(),
         paired_peers: ctx.pairing.list_peers(),
+        peer_telemetry: ctx.service_state.list_telemetry(),
+        last_capture_path: ctx.service_state.last_capture_path(),
         recent_notifications: ctx.service_state.list_notifications(),
         recent_handoffs: ctx.service_state.list_handoffs(),
         current_media: ctx.service_state.current_media(),
@@ -708,6 +716,94 @@ fn list_received_files() -> Vec<SharedFileEntry> {
     media_server::list_received_files()
 }
 
+fn autostart_desktop_path() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let base = std::env::var("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .ok()?;
+        Some(base.join("autostart").join("ecosystem-pc.desktop"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[tauri::command]
+fn get_autostart_enabled() -> bool {
+    autostart_desktop_path().map(|p| p.exists()).unwrap_or(false)
+}
+
+#[tauri::command]
+fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
+    let Some(path) = autostart_desktop_path() else {
+        return Err("Autostart desktop entry is supported on Linux only".to_string());
+    };
+    if enabled {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let exe = std::env::current_exe()
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "ecosystem-pc".to_string());
+        let desktop = format!(
+            "[Desktop Entry]\nType=Application\nName=Ecosystem PC Hub\nComment=Cross-device LAN Continuity Hub\nExec={}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+            exe
+        );
+        std::fs::write(&path, desktop).map_err(|e| e.to_string())?;
+        Ok(true)
+    } else {
+        if path.exists() {
+            std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+        }
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+fn ring_device(
+    ctx: State<'_, AppContext>,
+    target: String,
+    action: Option<String>,
+) -> Result<(), String> {
+    let act = action.unwrap_or_else(|| "ring".to_string());
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::FindDevice {
+            action: act,
+            target,
+            message: Some(format!("Find My Device from {}", ctx.device_name)),
+        },
+    );
+    let json = serde_json::to_string(&env).map_err(|e| e.to_string())?;
+    let _ = ctx.outbound_tx.send(json);
+    Ok(())
+}
+
+#[tauri::command]
+fn request_phone_capture(
+    ctx: State<'_, AppContext>,
+    mode: Option<String>,
+    facing: Option<String>,
+) -> Result<(), String> {
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::CameraCapture {
+            action: "request".to_string(),
+            mode: mode.unwrap_or_else(|| "photo".to_string()),
+            facing: Some(facing.unwrap_or_else(|| "back".to_string())),
+            image_b64: None,
+            filename: None,
+        },
+    );
+    let json = serde_json::to_string(&env).map_err(|e| e.to_string())?;
+    let _ = ctx.outbound_tx.send(json);
+    Ok(())
+}
+
 #[tauri::command]
 fn open_received_folder() -> Result<(), String> {
     let dir = media_server::received_dir();
@@ -751,6 +847,8 @@ fn cast_local_file(
             action: "play".to_string(),
             title,
             position_ms: Some(0),
+            encrypted_token: Some(token),
+            ws_port: Some(WS_PORT),
         },
     );
 
@@ -860,7 +958,11 @@ pub fn run() {
             pick_local_file,
             send_file_to_device,
             list_received_files,
-            open_received_folder
+            open_received_folder,
+            get_autostart_enabled,
+            set_autostart_enabled,
+            ring_device,
+            request_phone_capture
         ])
         .setup(move |app| {
             let _ = tray::setup_tray(app);

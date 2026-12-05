@@ -18,6 +18,7 @@ pub const E_TOO_LARGE: &str = "E_TOO_LARGE";
 pub const BASELINE_V10_CAPS: &[&str] = &["cast", "clipboard", "input"];
 pub const DEFAULT_PC_CAPS: &[&str] = &[
     "audio_stream",
+    "camera_capture",
     "camera_stream",
     "cast",
     "clipboard",
@@ -25,11 +26,13 @@ pub const DEFAULT_PC_CAPS: &[&str] = &[
     "display_stream",
     "encrypted_cast",
     "files.v2",
+    "find_device",
     "handoff",
     "input",
     "media_control",
     "mic_stream",
     "notifications",
+    "telemetry",
     "tv_adb",
     "universal_control",
 ];
@@ -217,6 +220,10 @@ pub enum EcosystemEvent {
         title: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         position_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        encrypted_token: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ws_port: Option<u16>,
     },
 
     #[serde(rename = "notification_mirror")]
@@ -332,6 +339,40 @@ pub enum EcosystemEvent {
         volume: Option<f32>,
     },
 
+    #[serde(rename = "device_telemetry")]
+    DeviceTelemetry {
+        device_type: String,
+        battery_pct: u8,
+        charging: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        wifi_rssi: Option<i32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        wifi_ssid: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        storage_free_mb: Option<u64>,
+    },
+
+    #[serde(rename = "find_device")]
+    FindDevice {
+        action: String,
+        target: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+
+    #[serde(rename = "camera_capture")]
+    CameraCapture {
+        action: String,
+        #[serde(default = "default_capture_mode")]
+        mode: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        facing: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        image_b64: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        filename: Option<String>,
+    },
+
     #[serde(rename = "audio_stream_control")]
     AudioStreamControl {
         action: String,
@@ -443,6 +484,10 @@ fn default_notification_category() -> String {
 
 fn default_transfer_direction() -> String {
     "upload".to_string()
+}
+
+fn default_capture_mode() -> String {
+    "photo".to_string()
 }
 
 fn default_audio_sample_rate() -> u32 {

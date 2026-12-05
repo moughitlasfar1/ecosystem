@@ -2,6 +2,24 @@
 
 All notable changes to Ecosystem are documented in this file.
 
+## [0.9.0] - 2026-12-05
+
+### KDE System Tray Continuity Menu, Autostart & AirDrop Quick Drop Zone
+- Upgraded `tray.rs` with one-click Continuity controls (*Toggle Audio Sink*, *Toggle Continuity Camera*, *Toggle Continuity Mic*, *Find My Phone*, *Open 2-Min Pairing Window*).
+- Added `~/.config/autostart/ecosystem-pc.desktop` toggle in the Security tab so Ecosystem Hub stays ready automatically on KDE Plasma login.
+- Added a window-wide **AirDrop Quick Drop** drag-and-drop overlay (via Tauri v2 `onDragDropEvent`) to send or cast files dropped from Dolphin to Phone or Android TV in one click.
+
+### Live Device Telemetry & Find My Device (Ring Phone / Ping TV)
+- Added `device_telemetry` streaming Phone & TV battery percentage, charging status, Wi-Fi RSSI, and free storage to PC Hub device cards, plus a deduplicated KDE low-battery warning below 15%.
+- Added `find_device` and `FindDeviceAlarm.kt` playing an alarm-channel ringtone + vibration even in Silent/DND mode with a pulsing one-tap **Stop Ringing** banner and notification action.
+
+### Continuity Photo & Document Capture ("Import from Phone")
+- Added `camera_capture` and `ContinuityCameraStreamer.captureSinglePhoto(...)` to snap upright photos or contrast-enhanced document scans from Phone straight into `~/Downloads/Ecosystem` AND the Linux PC clipboard simultaneously.
+
+### End-to-End Encrypted TV Cast (`cast_out`) & Sidecar Gestures
+- Added `EncryptedCastProxy` (`encrypted_cast_proxy.dart`) on Android TV to decrypt AEAD `cast_out` binary streams over `:8900` via a local `127.0.0.1` loopback proxy with a lock badge in `MediaReceiverScreen`.
+- Upgraded `SidecarScreen` with two-finger smooth scroll (`mouse_scroll`), long-press right-click, synchronized PC Audio toggle, and a quick keyboard input sheet.
+
 ## [0.8.0] - 2026-12-05
 
 ### Wireless Continuity Microphone (`Ecosystem_Mic`) & Upright Webcam

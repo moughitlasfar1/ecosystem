@@ -209,6 +209,11 @@ class _TvHomeScreenState extends State<TvHomeScreen>
       final srvNonce = base64Decode(nonceB64);
       final srvEph = base64Decode(srvEphB64);
       final srvPub = base64Decode(srvPubB64);
+      final srvProto = ProtocolVersion.tryFromJson(msg.fields['proto']);
+      final srvCaps = (msg.fields['caps'] as List?)?.cast<String>();
+      final srvHelloHash = (srvProto != null && srvCaps != null)
+          ? await SecureChannelDart.helloCapsHash(srvProto, srvCaps)
+          : null;
 
       final sigOk = await SecureChannelDart.verifyServerHandshake(
         serverDeviceId: msg.deviceId,
@@ -216,6 +221,7 @@ class _TvHomeScreenState extends State<TvHomeScreen>
         serverNonce: srvNonce,
         serverEphemeralPub: srvEph,
         serverSignatureB64: srvSigB64,
+        serverHelloHash: srvHelloHash,
       );
       if (!sigOk) {
         _wsClient.disconnect();
@@ -228,18 +234,26 @@ class _TvHomeScreenState extends State<TvHomeScreen>
         return;
       }
 
+      final cliHelloHash = await SecureChannelDart.helloCapsHash(
+        ProtocolVersion.current,
+        kDefaultClientCaps,
+      );
       final (channel, cliEphB64, cliNonceB64) =
           await SecureChannelDart.establishClientChannel(
         serverDeviceId: msg.deviceId,
         serverEd25519Pub: srvPub,
         serverNonce: srvNonce,
         serverX25519Pub: srvEph,
+        serverHelloHash: srvHelloHash,
+        clientHelloHash: srvHelloHash != null ? cliHelloHash : null,
       );
       _wsClient.sendPlaintextHandshake(
         EcosystemMessage.keyExchange(
           deviceId: _deviceId,
           ephemeralPubkey: cliEphB64,
           clientNonce: cliNonceB64,
+          proto: ProtocolVersion.current,
+          caps: kDefaultClientCaps,
         ),
       );
       _wsClient.attachSecureChannel(channel);
@@ -287,13 +301,32 @@ class _TvHomeScreenState extends State<TvHomeScreen>
       final url = msg.fields['url'] as String?;
       final title = (msg.fields['title'] as String?) ?? 'LAN Media Stream';
       final action = msg.fields['action'] as String?;
+      final encToken = msg.fields['encrypted_token'] as String?;
       if (url != null && action == 'play' && mounted) {
         setState(() => _lastCastTitle = title);
         Navigator.of(context).push(
           MaterialPageRoute(
-            builder: (_) => MediaReceiverScreen(streamUrl: url, title: title),
+            builder: (_) => MediaReceiverScreen(
+              streamUrl: url,
+              title: title,
+              encryptedToken: encToken,
+              pcWsUri: _hub?.wsUri,
+              deviceId: _deviceId,
+              pairing: _pairing,
+            ),
           ),
         );
+      }
+    } else if (msg.type == 'find_device') {
+      final action = (msg.fields['action'] as String?) ?? '';
+      final target = (msg.fields['target'] as String?) ?? '';
+      if (target == 'tv' || target.isEmpty) {
+        if (action == 'ring') {
+          final txt = (msg.fields['message'] as String?) ?? 'Ping from PC Hub';
+          await widget.platformBridge.startFindDeviceAlarm(message: txt);
+        } else if (action == 'stop') {
+          await widget.platformBridge.stopFindDeviceAlarm();
+        }
       }
     } else if (msg.type == 'key_action') {
       final key = msg.fields['key'] as String? ?? '';

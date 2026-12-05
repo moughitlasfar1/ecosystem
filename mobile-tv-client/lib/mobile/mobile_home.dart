@@ -66,6 +66,8 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   bool _cameraStreaming = false;
   bool _micStreaming = false;
   bool _audioReceiving = false;
+  bool _findRinging = false;
+  String _findMessage = '';
   bool _ucCursorActive = false;
   double _ucCursorX = 0.5;
   double _ucCursorY = 0.5;
@@ -634,6 +636,40 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
         await widget.platformBridge.stopContinuityMic();
         if (mounted) setState(() => _micStreaming = false);
       }
+    } else if (msg.type == 'find_device' && !isTv) {
+      final action = (msg.fields['action'] as String?) ?? '';
+      final target = (msg.fields['target'] as String?) ?? 'phone';
+      if (target == 'phone' || target.isEmpty) {
+        if (action == 'ring') {
+          final txt = (msg.fields['message'] as String?) ?? 'Find My Phone from PC';
+          await widget.platformBridge.startFindDeviceAlarm(message: txt);
+          if (mounted) {
+            setState(() {
+              _findRinging = true;
+              _findMessage = txt;
+            });
+          }
+        } else if (action == 'stop') {
+          await widget.platformBridge.stopFindDeviceAlarm();
+          if (mounted) setState(() => _findRinging = false);
+        }
+      }
+    } else if (msg.type == 'camera_capture' && !isTv) {
+      if ((msg.fields['action'] as String?) == 'request') {
+        final mode = (msg.fields['mode'] as String?) ?? 'photo';
+        final facing = (msg.fields['facing'] as String?) ?? 'back';
+        final ok = await widget.platformBridge.capturePhotoToPc(
+          mode: mode,
+          facing: facing,
+        );
+        _showToast(
+          ok
+              ? (mode == 'document'
+                  ? 'Scanning document to PC...'
+                  : 'Capturing photo to PC...')
+              : 'Grant Camera permission on Phone',
+        );
+      }
     } else if (msg.type == 'universal_control_state' && !isTv) {
       final active = msg.fields['active'] == true;
       final target = (msg.fields['target'] as String?) ?? 'phone';
@@ -1188,8 +1224,65 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                               pcPeer: _pcPeer!,
                               pairing: _pairing,
                               controlWs: _pcWs,
+                              platformBridge: widget.platformBridge,
                             ),
                           ),
+                        );
+                      },
+                    ),
+                  if (_pcAuthenticated)
+                    ActionChip(
+                      backgroundColor: const Color(0xFFE0E0FF),
+                      side: BorderSide.none,
+                      avatar: const Icon(
+                        Icons.photo_camera_rounded,
+                        size: 18,
+                        color: Color(0xFF0A0C6B),
+                      ),
+                      label: const Text(
+                        'Snap Photo → PC',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF0A0C6B),
+                        ),
+                      ),
+                      onPressed: () async {
+                        Navigator.pop(ctx);
+                        final ok = await widget.platformBridge.capturePhotoToPc(
+                          mode: 'photo',
+                        );
+                        _showToast(
+                          ok
+                              ? 'Photo sent to PC clipboard & Downloads'
+                              : 'Grant Camera permission & try again',
+                        );
+                      },
+                    ),
+                  if (_pcAuthenticated)
+                    ActionChip(
+                      backgroundColor: const Color(0xFFD6F5E3),
+                      side: BorderSide.none,
+                      avatar: const Icon(
+                        Icons.document_scanner_rounded,
+                        size: 18,
+                        color: Color(0xFF0A3320),
+                      ),
+                      label: const Text(
+                        'Scan Doc → PC',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF0A3320),
+                        ),
+                      ),
+                      onPressed: () async {
+                        Navigator.pop(ctx);
+                        final ok = await widget.platformBridge.capturePhotoToPc(
+                          mode: 'document',
+                        );
+                        _showToast(
+                          ok
+                              ? 'Scanned doc sent to PC clipboard & Downloads'
+                              : 'Grant Camera permission & try again',
                         );
                       },
                     ),
@@ -1585,6 +1678,57 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           ),
         ),
       ),
+          if (_findRinging)
+            Positioned(
+              top: MediaQuery.of(context).padding.top + 12,
+              left: 16,
+              right: 16,
+              child: Material(
+                elevation: 10,
+                borderRadius: BorderRadius.circular(24),
+                color: const Color(0xFFA63B1F),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.notifications_active_rounded, color: Colors.white, size: 28),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Text(
+                              'Find My Phone',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w900,
+                                fontSize: 16,
+                              ),
+                            ),
+                            Text(
+                              _findMessage,
+                              style: const TextStyle(color: Color(0xFFFFDBD0), fontSize: 12),
+                            ),
+                          ],
+                        ),
+                      ),
+                      FilledButton(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: Colors.white,
+                          foregroundColor: const Color(0xFF3A0B00),
+                        ),
+                        onPressed: () async {
+                          await widget.platformBridge.stopFindDeviceAlarm();
+                          if (mounted) setState(() => _findRinging = false);
+                        },
+                        child: const Text('Stop Ringing'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
           if (_ucCursorActive)
             Positioned(
               left: (_ucCursorX * screenSize.width - 14)

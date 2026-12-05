@@ -10,17 +10,21 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.net.wifi.WifiManager
+import android.os.BatteryManager
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.StatFs
 import androidx.core.content.FileProvider
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -199,6 +203,18 @@ class EcosystemClipboardService : Service() {
                 "peerName" to name
             )
         }
+
+        fun startFindDeviceAlarm(context: Context, message: String?) {
+            FindDeviceAlarm.start(context, message)
+        }
+
+        fun stopFindDeviceAlarm(context: Context) {
+            FindDeviceAlarm.stop(context)
+        }
+
+        fun capturePhotoToPc(mode: String = "photo", facing: String = "back"): Boolean {
+            return instance?.triggerCameraCaptureToPc(mode, facing) ?: false
+        }
     }
 
     private data class PeerSocketState(
@@ -237,6 +253,13 @@ class EcosystemClipboardService : Service() {
             } else {
                 releaseNetworkLocks()
             }
+        }
+    }
+
+    private val telemetryRunnable = object : Runnable {
+        override fun run() {
+            sendTelemetrySnapshot()
+            mainHandler.postDelayed(this, 30_000L)
         }
     }
 
@@ -385,9 +408,14 @@ class EcosystemClipboardService : Service() {
         }
         acquireNetworkLocks()
         mainHandler.postDelayed(wakeRenewRunnable, 8 * 60 * 1000L)
+        mainHandler.postDelayed(telemetryRunnable, 5_000L)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == FindDeviceAlarm.ACTION_STOP_RING) {
+            FindDeviceAlarm.stop(this)
+            return START_STICKY
+        }
         acquireNetworkLocks()
         connectRole("pc")
         if (!isRunningOnTv()) {
@@ -420,6 +448,8 @@ class EcosystemClipboardService : Service() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(wakeRenewRunnable)
+        mainHandler.removeCallbacks(telemetryRunnable)
+        FindDeviceAlarm.stop(this)
         releaseNetworkLocks()
         stopAudioStream()
         stopContinuityCamera()
@@ -587,6 +617,7 @@ class EcosystemClipboardService : Service() {
 
                 val myCaps = listOf(
                     "audio_stream",
+                    "camera_capture",
                     "camera_stream",
                     "cast",
                     "clipboard",
@@ -594,11 +625,13 @@ class EcosystemClipboardService : Service() {
                     "display_stream",
                     "encrypted_cast",
                     "files.v2",
+                    "find_device",
                     "handoff",
                     "input",
                     "media_control",
                     "mic_stream",
                     "notifications",
+                    "telemetry",
                     "universal_control"
                 )
                 val cliHelloHash = if (srvHelloHash != null) {
@@ -617,7 +650,7 @@ class EcosystemClipboardService : Service() {
                     .put("client_nonce", CryptoPrimitives.encodeBase64(cliNonce))
                     .put("proto", JSONObject().put("major", 1).put("minor", 1))
                     .put("caps", JSONArray(myCaps))
-                    .put("app_version", "0.8.0")
+                    .put("app_version", "0.9.0")
                     .toString()
                 ws.send(kex)
 
@@ -654,6 +687,9 @@ class EcosystemClipboardService : Service() {
                 "auth_result" -> {
                     state.authenticated = obj.optBoolean("authenticated", false)
                     refreshStatusNotification()
+                    if (state.authenticated) {
+                        sendTelemetrySnapshot()
+                    }
                 }
 
                 "clipboard_sync" -> {
@@ -776,6 +812,29 @@ class EcosystemClipboardService : Service() {
                     }
                 }
 
+                "find_device" -> {
+                    if (!state.authenticated) return
+                    val action = obj.optString("action", "")
+                    val target = obj.optString("target", "")
+                    val myRole = if (isRunningOnTv()) "tv" else "phone"
+                    if (target.isEmpty() || target == myRole) {
+                        if (action == "ring") {
+                            FindDeviceAlarm.start(this, obj.optString("message", "Find My Device from PC"))
+                        } else if (action == "stop") {
+                            FindDeviceAlarm.stop(this)
+                        }
+                    }
+                }
+
+                "camera_capture" -> {
+                    if (!state.authenticated || isRunningOnTv()) return
+                    if (obj.optString("action", "") == "request") {
+                        val mode = obj.optString("mode", "photo")
+                        val facing = obj.optString("facing", "back")
+                        triggerCameraCaptureToPc(mode, facing)
+                    }
+                }
+
                 "launch_app" -> {
                     if (!state.authenticated) return
                     val pkg = obj.optString("package_name", "")
@@ -876,6 +935,77 @@ class EcosystemClipboardService : Service() {
     private fun stopContinuityMic() {
         micStreamer?.stop()
         micStreamer = null
+    }
+
+    private fun sendTelemetrySnapshot() {
+        try {
+            val myRole = if (isRunningOnTv()) "tv" else "phone"
+            var pct = 100
+            var charging = isRunningOnTv()
+            if (!isRunningOnTv()) {
+                val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                if (intent != null) {
+                    val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                    val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+                    if (level >= 0 && scale > 0) {
+                        pct = ((level * 100) / scale).coerceIn(0, 100)
+                    }
+                    val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                    charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                        status == BatteryManager.BATTERY_STATUS_FULL
+                }
+            }
+            val rssi = try {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                @Suppress("DEPRECATION")
+                val info = wm.connectionInfo
+                if (info != null && info.rssi in -127..0) info.rssi else null
+            } catch (_: Exception) {
+                null
+            }
+            val freeMb = try {
+                val stat = StatFs(Environment.getDataDirectory().path)
+                (stat.availableBytes / (1024L * 1024L)).coerceAtLeast(0L)
+            } catch (_: Exception) {
+                null
+            }
+            val obj = JSONObject()
+                .put("type", "device_telemetry")
+                .put("device_id", currentDeviceId(this))
+                .put("timestamp", System.currentTimeMillis())
+                .put("device_type", myRole)
+                .put("battery_pct", pct)
+                .put("charging", charging)
+            if (rssi != null) obj.put("wifi_rssi", rssi)
+            if (freeMb != null) obj.put("storage_free_mb", freeMb)
+            broadcastToAllPeers(obj.toString())
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun triggerCameraCaptureToPc(mode: String, facing: String): Boolean {
+        if (isRunningOnTv()) return false
+        val wasStreaming = cameraStreamer?.isRunning() == true
+        if (wasStreaming) {
+            stopContinuityCamera()
+        }
+        ContinuityCameraStreamer.captureSinglePhoto(this, mode, facing) { jpegBytes, filename ->
+            if (jpegBytes != null && jpegBytes.isNotEmpty()) {
+                val b64 = CryptoPrimitives.encodeBase64(jpegBytes)
+                val payload = JSONObject()
+                    .put("type", "camera_capture")
+                    .put("device_id", currentDeviceId(this))
+                    .put("timestamp", System.currentTimeMillis())
+                    .put("action", "result")
+                    .put("mode", mode)
+                    .put("facing", facing)
+                    .put("image_b64", b64)
+                    .put("filename", filename)
+                    .toString()
+                broadcastToAllPeers(payload)
+            }
+        }
+        return true
     }
 
     private fun ensureNotificationChannel() {

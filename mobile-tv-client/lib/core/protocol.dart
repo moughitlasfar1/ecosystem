@@ -3,12 +3,13 @@ import 'package:uuid/uuid.dart';
 
 const int kProtocolMajor = 1;
 const int kProtocolMinor = 1;
-const String kAppVersion = '0.8.0';
+const String kAppVersion = '0.9.0';
 const String kSupportedProtocolRange = '1.0..1.1';
 
 const List<String> kBaselineV10Caps = ['cast', 'clipboard', 'input'];
 const List<String> kDefaultClientCaps = [
   'audio_stream',
+  'camera_capture',
   'camera_stream',
   'cast',
   'clipboard',
@@ -16,11 +17,13 @@ const List<String> kDefaultClientCaps = [
   'display_stream',
   'encrypted_cast',
   'files.v2',
+  'find_device',
   'handoff',
   'input',
   'media_control',
   'mic_stream',
   'notifications',
+  'telemetry',
   'universal_control',
 ];
 
@@ -317,6 +320,9 @@ class EcosystemMessage {
     int? width,
     int? height,
     int? fps,
+    int? rotation,
+    bool? mirror,
+    String? token,
   }) =>
       EcosystemMessage(
         type: 'stream_open',
@@ -330,6 +336,73 @@ class EcosystemMessage {
           if (width != null) 'width': width,
           if (height != null) 'height': height,
           if (fps != null) 'fps': fps,
+          if (rotation != null) 'rotation': rotation,
+          if (mirror != null) 'mirror': mirror,
+          if (token != null) 'token': token,
+        },
+      );
+
+  factory EcosystemMessage.deviceTelemetry({
+    required String deviceId,
+    required String deviceType,
+    required int batteryPct,
+    required bool charging,
+    int? wifiRssi,
+    String? wifiSsid,
+    int? storageFreeMb,
+  }) =>
+      EcosystemMessage(
+        type: 'device_telemetry',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'device_type': deviceType,
+          'battery_pct': batteryPct,
+          'charging': charging,
+          if (wifiRssi != null) 'wifi_rssi': wifiRssi,
+          if (wifiSsid != null) 'wifi_ssid': wifiSsid,
+          if (storageFreeMb != null) 'storage_free_mb': storageFreeMb,
+        },
+      );
+
+  factory EcosystemMessage.findDevice({
+    required String deviceId,
+    required String action,
+    required String target,
+    String? message,
+  }) =>
+      EcosystemMessage(
+        type: 'find_device',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'action': action,
+          'target': target,
+          if (message != null) 'message': message,
+        },
+      );
+
+  factory EcosystemMessage.cameraCapture({
+    required String deviceId,
+    required String action,
+    String mode = 'photo',
+    String? facing,
+    String? imageB64,
+    String? filename,
+  }) =>
+      EcosystemMessage(
+        type: 'camera_capture',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'action': action,
+          'mode': mode,
+          if (facing != null) 'facing': facing,
+          if (imageB64 != null) 'image_b64': imageB64,
+          if (filename != null) 'filename': filename,
         },
       );
 

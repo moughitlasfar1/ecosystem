@@ -181,6 +181,63 @@ pub fn notify_file_received(filename: String, saved_path: PathBuf) {
     }
 }
 
+/// Shows a native Linux KDE/FreeDesktop notification when a paired Phone drops below 15% battery.
+pub fn notify_low_battery(device_name: String, battery_pct: u8) {
+    #[cfg(target_os = "linux")]
+    std::thread::spawn(move || {
+        let summary = format!("Low Battery on {}", device_name);
+        let body = format!("{}% remaining — plug in soon.", battery_pct);
+        let _ = Command::new("notify-send")
+            .args(["-a", "Ecosystem", "-i", "battery-caution", "-t", "9000", &summary, &body])
+            .output();
+    });
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (device_name, battery_pct);
+    }
+}
+
+/// Shows a native Linux KDE/FreeDesktop notification when a Continuity Photo/Document capture arrives.
+pub fn notify_camera_capture(mode: String, filename: String, saved_path: PathBuf) {
+    #[cfg(target_os = "linux")]
+    std::thread::spawn(move || {
+        let title = if mode == "document" {
+            "Document Scanned from Phone"
+        } else {
+            "Photo Captured from Phone"
+        };
+        let body = format!("{} copied to clipboard & saved to Downloads", filename);
+        let output = Command::new("notify-send")
+            .args([
+                "-a",
+                "Ecosystem",
+                "-i",
+                "camera-photo",
+                "-t",
+                "10000",
+                "--action=open=Open Image",
+                "--action=folder=Open Folder",
+                title,
+                &body,
+            ])
+            .output();
+        if let Ok(out) = output {
+            let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if chosen == "open" {
+                let _ = open_path_safe(&saved_path);
+            } else if chosen == "folder" {
+                if let Some(parent) = saved_path.parent() {
+                    let _ = open_path_safe(&parent.to_path_buf());
+                }
+            }
+        }
+    });
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (mode, filename, saved_path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

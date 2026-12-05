@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:web_socket_channel/io.dart';
+import '../core/clipboard_bridge.dart';
 import '../core/pairing_service.dart';
 import '../core/protocol.dart';
 import '../core/secure_channel.dart';
@@ -11,12 +12,18 @@ import '../core/ws_client.dart';
 /// Encrypted Sidecar / Second Screen mirror for KDE Plasma Wayland.
 ///
 /// Opens a dedicated AEAD WebSocket (`stream_open { stream_kind: "screen_out" }`),
-/// decrypts incoming JPEG frames, and forwards touch drags/taps as PC mouse input.
+/// decrypts incoming 30-60 fps JPEG frames, and supports:
+/// - Single-finger pan -> PC cursor movement
+/// - Tap -> Left click | Long-press -> Right click
+/// - Two-finger vertical drag -> Smooth PC scroll (`mouse_scroll`)
+/// - Optional synchronized PipeWire `Ecosystem_Audio` playback
+/// - Quick keyboard typing sheet
 class SidecarScreen extends StatefulWidget {
   final String deviceId;
   final DiscoveredPeer pcPeer;
   final PairingService pairing;
   final EcosystemWsClient controlWs;
+  final PlatformBridge? platformBridge;
 
   const SidecarScreen({
     super.key,
@@ -24,6 +31,7 @@ class SidecarScreen extends StatefulWidget {
     required this.pcPeer,
     required this.pairing,
     required this.controlWs,
+    this.platformBridge,
   });
 
   @override
@@ -37,6 +45,8 @@ class _SidecarScreenState extends State<SidecarScreen> {
   Uint8List? _frameBytes;
   String _status = 'Connecting encrypted Sidecar display...';
   int _frameCount = 0;
+  bool _audioSynced = false;
+  Offset? _lastFocalPoint;
 
   @override
   void initState() {
@@ -190,8 +200,77 @@ class _SidecarScreenState extends State<SidecarScreen> {
     );
   }
 
+  Future<void> _toggleAudioSync() async {
+    final bridge = widget.platformBridge;
+    if (bridge == null) return;
+    if (_audioSynced) {
+      await bridge.stopAudioReceive();
+      if (mounted) setState(() => _audioSynced = false);
+    } else {
+      final ok = await bridge.startAudioReceive();
+      if (mounted) setState(() => _audioSynced = ok);
+    }
+  }
+
+  Future<void> _openKeyboardSheet() async {
+    final ctrl = TextEditingController();
+    await showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF1F191C),
+      builder: (ctx) => Padding(
+        padding: EdgeInsets.only(
+          left: 16,
+          right: 16,
+          top: 16,
+          bottom: MediaQuery.of(ctx).viewInsets.bottom + 16,
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: TextField(
+                controller: ctrl,
+                autofocus: true,
+                style: const TextStyle(color: Colors.white),
+                decoration: const InputDecoration(
+                  hintText: 'Type text directly to PC...',
+                  hintStyle: TextStyle(color: Colors.white54),
+                  border: OutlineInputBorder(),
+                ),
+                onSubmitted: (val) {
+                  if (val.isNotEmpty) {
+                    widget.controlWs.send(
+                      EcosystemMessage.textInput(widget.deviceId, val),
+                    );
+                  }
+                  Navigator.pop(ctx);
+                },
+              ),
+            ),
+            const SizedBox(width: 8),
+            FilledButton(
+              onPressed: () {
+                final val = ctrl.text;
+                if (val.isNotEmpty) {
+                  widget.controlWs.send(
+                    EcosystemMessage.textInput(widget.deviceId, val),
+                  );
+                }
+                Navigator.pop(ctx);
+              },
+              child: const Text('Send'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   void dispose() {
+    if (_audioSynced) {
+      widget.platformBridge?.stopAudioReceive();
+    }
     widget.controlWs.send(
       EcosystemMessage.displayStreamControl(
         deviceId: widget.deviceId,
@@ -218,40 +297,73 @@ class _SidecarScreenState extends State<SidecarScreen> {
               style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
             ),
             Text(
-              _status,
+              '$_status · 2-finger scroll · Hold = Right-click',
               style: const TextStyle(fontSize: 11, color: Color(0xFFFFCDBD)),
             ),
           ],
         ),
+        actions: [
+          if (widget.platformBridge != null)
+            IconButton(
+              tooltip: _audioSynced ? 'Mute Sidecar Audio' : 'Sync PC Audio',
+              icon: Icon(
+                _audioSynced ? Icons.volume_up_rounded : Icons.volume_off_rounded,
+                color: _audioSynced ? const Color(0xFF9BE7C4) : Colors.white70,
+              ),
+              onPressed: _toggleAudioSync,
+            ),
+          IconButton(
+            tooltip: 'Type on PC',
+            icon: const Icon(Icons.keyboard_rounded),
+            onPressed: _openKeyboardSheet,
+          ),
+        ],
       ),
       body: GestureDetector(
         onTap: () {
           widget.controlWs.send(EcosystemMessage.mouseClick(widget.deviceId));
         },
-        onDoubleTap: () {
+        onLongPress: () {
           widget.controlWs.send(
             EcosystemMessage.mouseClick(widget.deviceId, button: 'right'),
           );
         },
-        onPanUpdate: (details) {
-          widget.controlWs.send(
-            EcosystemMessage.mouseMove(
-              widget.deviceId,
-              details.delta.dx * 1.8,
-              details.delta.dy * 1.8,
-            ),
-          );
+        onScaleStart: (details) {
+          _lastFocalPoint = details.localFocalPoint;
+        },
+        onScaleUpdate: (details) {
+          final prev = _lastFocalPoint;
+          _lastFocalPoint = details.localFocalPoint;
+          if (prev == null) return;
+          final delta = details.localFocalPoint - prev;
+          if (details.pointerCount >= 2) {
+            // Two-finger smooth scroll on PC
+            widget.controlWs.send(
+              EcosystemMessage.mouseScroll(
+                widget.deviceId,
+                -delta.dy * 0.45,
+                dx: delta.dx * 0.45,
+              ),
+            );
+          } else {
+            widget.controlWs.send(
+              EcosystemMessage.mouseMove(
+                widget.deviceId,
+                delta.dx * 1.8,
+                delta.dy * 1.8,
+              ),
+            );
+          }
+        },
+        onScaleEnd: (_) {
+          _lastFocalPoint = null;
         },
         child: Center(
           child: _frameBytes != null
-              ? InteractiveViewer(
-                  minScale: 1.0,
-                  maxScale: 4.0,
-                  child: Image.memory(
-                    _frameBytes!,
-                    gaplessPlayback: true,
-                    fit: BoxFit.contain,
-                  ),
+              ? Image.memory(
+                  _frameBytes!,
+                  gaplessPlayback: true,
+                  fit: BoxFit.contain,
                 )
               : Column(
                   mainAxisSize: MainAxisSize.min,

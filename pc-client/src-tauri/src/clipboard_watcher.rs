@@ -72,6 +72,36 @@ pub fn decode_clipboard_image(b64: &str) -> Option<(usize, usize, Vec<u8>, Strin
     Some((w as usize, h as usize, rgba.into_raw(), hash))
 }
 
+/// Decodes raw PNG/JPEG bytes and applies them directly to the OS clipboard with echo suppression.
+pub fn apply_remote_image_bytes(
+    clipboard: &Arc<Mutex<Option<Clipboard>>>,
+    last_remote_hash: &Arc<Mutex<Option<String>>>,
+    raw_bytes: &[u8],
+) -> bool {
+    let raw_hash = sha256_hex(raw_bytes);
+    let Ok(dyn_img) = image::load_from_memory(raw_bytes) else {
+        return false;
+    };
+    let rgba = dyn_img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let raw_rgba = rgba.into_raw();
+    let rgba_hash = sha256_hex(&raw_rgba);
+    if let Ok(mut last) = last_remote_hash.lock() {
+        *last = Some(format!("{}|{}", raw_hash, rgba_hash));
+    }
+    if let Ok(mut guard) = clipboard.lock() {
+        if let Some(ref mut cb) = *guard {
+            let img_data = ImageData {
+                width: w as usize,
+                height: h as usize,
+                bytes: Cow::Owned(raw_rgba),
+            };
+            return cb.set_image(img_data).is_ok();
+        }
+    }
+    false
+}
+
 /// Applies an incoming remote clipboard payload (text or PNG/JPEG image) to the local OS clipboard,
 /// recording its SHA-256 digest in `last_remote_clipboard` to prevent echo feedback loops.
 pub fn apply_remote_clipboard(

@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,6 +74,18 @@ pub struct HandoffItem {
     pub timestamp: u64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct DeviceTelemetryInfo {
+    pub device_id: String,
+    pub device_type: String,
+    pub battery_pct: u8,
+    pub charging: bool,
+    pub wifi_rssi: Option<i32>,
+    pub wifi_ssid: Option<String>,
+    pub storage_free_mb: Option<u64>,
+    pub updated_at: u64,
+}
+
 enum InputCommand {
     MouseMove { dx: f32, dy: f32 },
     MouseClick { button: String, state: String },
@@ -108,6 +120,9 @@ pub struct ServiceState {
     pub outbound_tx: broadcast::Sender<String>,
     pub notifications: Mutex<VecDeque<MirroredNotification>>,
     pub handoffs: Mutex<VecDeque<HandoffItem>>,
+    pub peer_telemetry: Mutex<HashMap<String, DeviceTelemetryInfo>>,
+    pub low_battery_notified: Mutex<HashSet<String>>,
+    pub last_capture_path: Mutex<Option<String>>,
     pub current_media: Arc<Mutex<Option<MediaStateInfo>>>,
     pub audio: Arc<AudioSinkManager>,
     pub mic: Arc<MicBridgeManager>,
@@ -363,6 +378,9 @@ impl ServiceState {
             outbound_tx,
             notifications: Mutex::new(VecDeque::with_capacity(MAX_RECENT_NOTIFICATIONS)),
             handoffs: Mutex::new(VecDeque::with_capacity(MAX_RECENT_HANDOFFS)),
+            peer_telemetry: Mutex::new(HashMap::new()),
+            low_battery_notified: Mutex::new(HashSet::new()),
+            last_capture_path: Mutex::new(None),
             current_media: Arc::new(Mutex::new(None)),
             audio: Arc::new(AudioSinkManager::new()),
             mic: Arc::new(MicBridgeManager::new()),
@@ -407,6 +425,9 @@ impl ServiceState {
             outbound_tx,
             notifications: Mutex::new(VecDeque::with_capacity(MAX_RECENT_NOTIFICATIONS)),
             handoffs: Mutex::new(VecDeque::with_capacity(MAX_RECENT_HANDOFFS)),
+            peer_telemetry: Mutex::new(HashMap::new()),
+            low_battery_notified: Mutex::new(HashSet::new()),
+            last_capture_path: Mutex::new(None),
             current_media: Arc::new(Mutex::new(None)),
             audio: Arc::new(AudioSinkManager::new()),
             mic: Arc::new(MicBridgeManager::new()),
@@ -452,6 +473,9 @@ impl ServiceState {
             outbound_tx,
             notifications: Mutex::new(VecDeque::with_capacity(MAX_RECENT_NOTIFICATIONS)),
             handoffs: Mutex::new(VecDeque::with_capacity(MAX_RECENT_HANDOFFS)),
+            peer_telemetry: Mutex::new(HashMap::new()),
+            low_battery_notified: Mutex::new(HashSet::new()),
+            last_capture_path: Mutex::new(None),
             current_media: Arc::new(Mutex::new(None)),
             audio: Arc::new(AudioSinkManager::new()),
             mic: Arc::new(MicBridgeManager::new()),
@@ -501,6 +525,17 @@ impl ServiceState {
 
     pub fn current_media(&self) -> Option<MediaStateInfo> {
         self.current_media.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn list_telemetry(&self) -> Vec<DeviceTelemetryInfo> {
+        self.peer_telemetry
+            .lock()
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn last_capture_path(&self) -> Option<String> {
+        self.last_capture_path.lock().ok().and_then(|g| g.clone())
     }
 }
 
@@ -1896,6 +1931,125 @@ async fn process_envelope_async(
                 EcosystemEvent::MediaControl { action, volume } => {
                     if let Err(err) = mpris_bridge::handle_media_control(&action, volume) {
                         eprintln!("[Ecosystem][MPRIS] control '{}' failed: {}", action, err);
+                    }
+                }
+
+                EcosystemEvent::DeviceTelemetry {
+                    device_type,
+                    battery_pct,
+                    charging,
+                    wifi_rssi,
+                    wifi_ssid,
+                    storage_free_mb,
+                } => {
+                    let info = DeviceTelemetryInfo {
+                        device_id: source_device_id.clone(),
+                        device_type: device_type.clone(),
+                        battery_pct: battery_pct.min(100),
+                        charging,
+                        wifi_rssi,
+                        wifi_ssid,
+                        storage_free_mb,
+                        updated_at: timestamp,
+                    };
+                    if let Ok(mut map) = state.peer_telemetry.lock() {
+                        map.insert(source_device_id.clone(), info);
+                    }
+                    if device_type == "phone" {
+                        if battery_pct <= 15 && !charging {
+                            let should_notify = state
+                                .low_battery_notified
+                                .lock()
+                                .map(|mut set| set.insert(source_device_id.clone()))
+                                .unwrap_or(false);
+                            if should_notify && state.native_notify {
+                                let name = state
+                                    .pairing
+                                    .list_peers()
+                                    .into_iter()
+                                    .find(|p| p.device_id == source_device_id)
+                                    .map(|p| p.device_name)
+                                    .unwrap_or_else(|| "Phone".to_string());
+                                desktop_notify::notify_low_battery(name, battery_pct);
+                            }
+                        } else if battery_pct >= 25 || charging {
+                            if let Ok(mut set) = state.low_battery_notified.lock() {
+                                set.remove(&source_device_id);
+                            }
+                        }
+                    }
+                }
+
+                EcosystemEvent::FindDevice { .. } => {
+                    let _ = state.outbound_tx.send(raw_json.to_string());
+                }
+
+                EcosystemEvent::CameraCapture {
+                    action,
+                    mode,
+                    image_b64,
+                    filename,
+                    ..
+                } => {
+                    if action == "result" {
+                        if let Some(b64) = image_b64 {
+                            if let Ok(jpeg) = BASE64.decode(&b64) {
+                                if jpeg.len() >= 4 && jpeg[0] == 0xFF && jpeg[1] == 0xD8 {
+                                    let _ = clipboard_watcher::apply_remote_image_bytes(
+                                        &state.clipboard,
+                                        &state.last_remote_clipboard,
+                                        &jpeg,
+                                    );
+                                    let raw_name = filename.unwrap_or_else(|| {
+                                        let prefix = if mode == "document" { "Scan" } else { "Photo" };
+                                        format!("{}_{}.jpg", prefix, timestamp)
+                                    });
+                                    let safe_name: String = raw_name
+                                        .chars()
+                                        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                                        .collect();
+                                    let final_name = if safe_name.is_empty() {
+                                        format!("Capture_{}.jpg", timestamp)
+                                    } else {
+                                        safe_name
+                                    };
+                                    let dir = crate::media_server::received_dir();
+                                    let _ = std::fs::create_dir_all(&dir);
+                                    let mut dest = dir.join(&final_name);
+                                    let mut attempt = 1u32;
+                                    while dest.exists() && attempt < 100 {
+                                        dest = dir.join(format!("{}_{}", attempt, final_name));
+                                        attempt += 1;
+                                    }
+                                    if std::fs::OpenOptions::new()
+                                        .write(true)
+                                        .create_new(true)
+                                        .open(&dest)
+                                        .and_then(|mut f| f.write_all(&jpeg))
+                                        .is_ok()
+                                    {
+                                        println!(
+                                            "[Ecosystem][Capture] Saved {} ({} bytes) -> {} & copied to clipboard",
+                                            mode,
+                                            jpeg.len(),
+                                            dest.display()
+                                        );
+                                        if let Ok(mut lp) = state.last_capture_path.lock() {
+                                            *lp = Some(dest.to_string_lossy().to_string());
+                                        }
+                                        if state.native_notify {
+                                            desktop_notify::notify_camera_capture(
+                                                mode,
+                                                final_name,
+                                                dest,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let _ = state.outbound_tx.send(raw_json.to_string());
                     }
                 }
 

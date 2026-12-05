@@ -275,6 +275,35 @@ class PlatformBridge {
     } catch (_) {}
   }
 
+  Future<void> startFindDeviceAlarm({String? message}) async {
+    try {
+      await _channel.invokeMethod('startFindDeviceAlarm', {
+        if (message != null) 'message': message,
+      });
+    } catch (_) {}
+  }
+
+  Future<void> stopFindDeviceAlarm() async {
+    try {
+      await _channel.invokeMethod('stopFindDeviceAlarm');
+    } catch (_) {}
+  }
+
+  Future<bool> capturePhotoToPc({
+    String mode = 'photo',
+    String facing = 'back',
+  }) async {
+    try {
+      return await _channel.invokeMethod<bool>('capturePhotoToPc', {
+            'mode': mode,
+            'facing': facing,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<void> dispose() async {
     await _localPeerMsgController.close();
     await _sharedFilesController.close();

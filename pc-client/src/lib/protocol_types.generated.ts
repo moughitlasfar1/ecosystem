@@ -31,6 +31,9 @@ export type EcosystemEventType =
   | "notification_action" |
   | "media_state" |
   | "media_control" |
+  | "device_telemetry" |
+  | "find_device" |
+  | "camera_capture" |
   | "audio_stream_control" |
   | "mic_stream_control" |
   | "camera_stream_control" |
@@ -70,6 +73,9 @@ export const ECOSYSTEM_EVENT_TYPES: readonly EcosystemEventType[] = [
   "notification_action",
   "media_state",
   "media_control",
+  "device_telemetry",
+  "find_device",
+  "camera_capture",
   "audio_stream_control",
   "mic_stream_control",
   "camera_stream_control",
@@ -127,6 +133,9 @@ export const ECOSYSTEM_REQUIRED_FIELDS: Record<EcosystemEventType, readonly stri
   "notification_action": ["notification_id", "action"],
   "media_state": ["player", "status", "title"],
   "media_control": ["action"],
+  "device_telemetry": ["device_type", "battery_pct", "charging"],
+  "find_device": ["action", "target"],
+  "camera_capture": ["action", "mode"],
   "audio_stream_control": ["action"],
   "mic_stream_control": ["action"],
   "camera_stream_control": ["action"],

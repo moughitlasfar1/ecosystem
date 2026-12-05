@@ -114,6 +114,17 @@ export interface DisplayStreamStatus {
   backend?: string;
 }
 
+export interface DeviceTelemetryInfo {
+  device_id: string;
+  device_type: 'pc' | 'phone' | 'tv' | string;
+  battery_pct: number;
+  charging: boolean;
+  wifi_rssi?: number | null;
+  wifi_ssid?: string | null;
+  storage_free_mb?: number | null;
+  updated_at: number;
+}
+
 export interface UniversalControlInfo {
   active: boolean;
   target: string;
@@ -148,12 +159,15 @@ export interface HubStatus {
   input_ready: boolean;
   fingerprint: string;
   keyring_backend?: string;
+  autostart_enabled?: boolean;
   pairing_open: boolean;
   pairing_remaining_secs: number;
   pairing_pin: string;
   pairing_uri: string;
   pending_pairs: PendingPairInfo[];
   paired_peers: PairedPeer[];
+  peer_telemetry?: DeviceTelemetryInfo[];
+  last_capture_path?: string | null;
   recent_notifications: MirroredNotification[];
   recent_handoffs?: HandoffItem[];
   current_media?: MediaStateInfo | null;

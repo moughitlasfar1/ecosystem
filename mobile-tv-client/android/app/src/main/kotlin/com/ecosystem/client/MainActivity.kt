@@ -283,6 +283,36 @@ class MainActivity : FlutterActivity() {
                     result.success(true)
                 }
 
+                "startFindDeviceAlarm" -> {
+                    val msg = call.argument<String>("message")
+                    EcosystemClipboardService.startFindDeviceAlarm(this, msg)
+                    result.success(true)
+                }
+
+                "stopFindDeviceAlarm" -> {
+                    EcosystemClipboardService.stopFindDeviceAlarm(this)
+                    result.success(true)
+                }
+
+                "capturePhotoToPc" -> {
+                    val mode = call.argument<String>("mode") ?: "photo"
+                    val facing = call.argument<String>("facing") ?: "back"
+                    val granted = ContextCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.CAMERA
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (!granted) {
+                        ActivityCompat.requestPermissions(
+                            this,
+                            arrayOf(Manifest.permission.CAMERA),
+                            8902
+                        )
+                        result.success(false)
+                    } else {
+                        result.success(EcosystemClipboardService.capturePhotoToPc(mode, facing))
+                    }
+                }
+
                 else -> result.notImplemented()
             }
         }

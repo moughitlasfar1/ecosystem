@@ -16,7 +16,10 @@
         "handoff_activity",
         "notification_action",
         "media_state",
-        "media_control"
+        "media_control",
+        "device_telemetry",
+        "find_device",
+        "camera_capture"
       ]
     }
   },
@@ -76,6 +79,38 @@
         "volume": { "type": "number", "minimum": 0, "maximum": 1 }
       },
       "required": ["action"]
+    },
+    {
+      "properties": {
+        "type": { "const": "device_telemetry" },
+        "device_type": { "type": "string", "enum": ["pc", "phone", "tv"] },
+        "battery_pct": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "charging": { "type": "boolean" },
+        "wifi_rssi": { "type": "integer", "minimum": -127, "maximum": 0 },
+        "wifi_ssid": { "type": "string" },
+        "storage_free_mb": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["device_type", "battery_pct", "charging"]
+    },
+    {
+      "properties": {
+        "type": { "const": "find_device" },
+        "action": { "type": "string", "enum": ["ring", "stop"] },
+        "target": { "type": "string", "enum": ["phone", "tv"] },
+        "message": { "type": "string" }
+      },
+      "required": ["action", "target"]
+    },
+    {
+      "properties": {
+        "type": { "const": "camera_capture" },
+        "action": { "type": "string", "enum": ["request", "result"] },
+        "mode": { "type": "string", "enum": ["photo", "document"], "default": "photo" },
+        "facing": { "type": "string", "enum": ["back", "front"] },
+        "image_b64": { "type": "string" },
+        "filename": { "type": "string" }
+      },
+      "required": ["action", "mode"]
     }
   ]
 }

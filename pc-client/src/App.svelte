@@ -1,9 +1,11 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
+  import { getCurrentWebview } from '@tauri-apps/api/webview';
   import QRCode from 'qrcode';
   import type {
     AdbDeviceInfo,
+    DeviceTelemetryInfo,
     FileConsentMode,
     HubStatus,
     PairedPeer,
@@ -41,6 +43,9 @@
   let ucTarget = $state<'phone' | 'tv'>('phone');
   let ucEdge = $state<'right' | 'left'>('right');
   let ucPointerLocked = $state(false);
+  let dragHovering = $state(false);
+  let droppedPaths = $state<string[]>([]);
+  let ringingTarget = $state<'phone' | 'tv' | null>(null);
 
   let qrDataUrl = $state('');
   let lastQrUri = '';
@@ -112,6 +117,26 @@
 
   function pairedTv(): PairedPeer | undefined {
     return status?.paired_peers.find((p) => p.device_type === 'tv');
+  }
+
+  function telemetryFor(role: 'phone' | 'tv'): DeviceTelemetryInfo | undefined {
+    return status?.peer_telemetry?.find((t) => t.device_type === role);
+  }
+
+  function formatTelemetry(t?: DeviceTelemetryInfo): string {
+    if (!t) return '';
+    const parts: string[] = [];
+    if (t.device_type === 'phone') {
+      parts.push(`${t.charging ? '⚡ ' : ''}${t.battery_pct}%`);
+    }
+    if (typeof t.wifi_rssi === 'number') {
+      const bars = t.wifi_rssi >= -55 ? 'Strong' : t.wifi_rssi >= -70 ? 'Good' : 'Weak';
+      parts.push(`Wi-Fi ${bars} (${t.wifi_rssi} dBm)`);
+    }
+    if (typeof t.storage_free_mb === 'number' && t.storage_free_mb > 0) {
+      parts.push(`${(t.storage_free_mb / 1024).toFixed(1)} GB free`);
+    }
+    return parts.join(' · ');
   }
 
   function selectedPeer(): PairedPeer | undefined {
@@ -609,6 +634,69 @@
     await invoke('open_received_folder');
   }
 
+  async function toggleAutostart() {
+    try {
+      const next = !(status?.autostart_enabled ?? false);
+      await invoke<boolean>('set_autostart_enabled', { enabled: next });
+      await refreshStatus();
+      showToast(next ? 'Autostart on KDE login enabled' : 'Autostart disabled');
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  async function toggleRingDevice(target: 'phone' | 'tv') {
+    try {
+      if (ringingTarget === target) {
+        await invoke('ring_device', { target, action: 'stop' });
+        ringingTarget = null;
+        showToast(`Stopped ringing ${target === 'tv' ? 'Android TV' : 'Phone'}`);
+      } else {
+        await invoke('ring_device', { target, action: 'ring' });
+        ringingTarget = target;
+        showToast(`Ringing ${target === 'tv' ? 'Android TV' : 'Phone'} (alarm volume)`);
+      }
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  async function captureFromPhone(mode: 'photo' | 'document') {
+    try {
+      await invoke('request_phone_capture', { mode, facing: 'back' });
+      showToast(
+        mode === 'document'
+          ? 'Scanning document from Phone — will copy to clipboard & Downloads'
+          : 'Capturing photo from Phone — will copy to clipboard & Downloads'
+      );
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  async function sendDroppedFiles(target: 'phone' | 'tv' | 'cast') {
+    const files = [...droppedPaths];
+    droppedPaths = [];
+    if (files.length === 0) return;
+    if (target === 'cast') {
+      await castFile(files[0]);
+      return;
+    }
+    sendingFile = true;
+    try {
+      for (const path of files) {
+        await invoke<string>('send_file_to_device', { target, filePath: path });
+      }
+      showToast(
+        `Sent ${files.length} file${files.length > 1 ? 's' : ''} to ${target === 'tv' ? 'Android TV' : 'Phone'}`
+      );
+    } catch (err) {
+      showToast(`Quick Drop failed: ${err}`);
+    } finally {
+      sendingFile = false;
+    }
+  }
+
   onMount(() => {
     refreshStatus();
     const timer = setInterval(refreshStatus, 1500);
@@ -640,10 +728,29 @@
       }
     };
     window.addEventListener('keydown', onGlobalKey);
+    let unlistenDrop: (() => void) | null = null;
+    getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (event.payload.type === 'enter' || event.payload.type === 'over') {
+          dragHovering = true;
+        } else if (event.payload.type === 'drop') {
+          dragHovering = false;
+          if (event.payload.paths && event.payload.paths.length > 0) {
+            droppedPaths = event.payload.paths;
+          }
+        } else {
+          dragHovering = false;
+        }
+      })
+      .then((fn) => {
+        unlistenDrop = fn;
+      })
+      .catch(() => {});
     return () => {
       clearInterval(timer);
       clearInterval(camTimer);
       window.removeEventListener('keydown', onGlobalKey);
+      if (unlistenDrop) unlistenDrop();
     };
   });
 </script>
@@ -737,16 +844,19 @@
             </svg>
           </div>
           <div class="device-title">This PC</div>
-          <div class="device-sub">Hub · v{status?.app_version ?? '0.8.0'} · FP {formatFp(status?.fingerprint)}</div>
+          <div class="device-sub">Hub · v{status?.app_version ?? '0.9.0'} · FP {formatFp(status?.fingerprint)}</div>
           <div class="device-badge badge-indigo">
             {status?.input_ready ? 'Hosting · libei' : 'Hosting'}
           </div>
         </div>
 
-        <button
+        <div
           class="device-card card-coral"
           class:selected-card={selectedPeerType === 'phone'}
+          role="button"
+          tabindex="0"
           onclick={() => (selectedPeerType = 'phone')}
+          onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') selectedPeerType = 'phone'; }}
         >
           <div class="blob blob-phone">
             <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -762,15 +872,31 @@
                 ? 'ADB ready · Pair to link'
                 : 'Waiting on LAN'}
           </div>
-          <div class="device-badge badge-white-coral">
-            {pairedPhone() || phoneDevice() ? 'Connected' : 'Standby'}
+          {#if telemetryFor('phone')}
+            <div class="telemetry-line">{formatTelemetry(telemetryFor('phone'))}</div>
+          {/if}
+          <div class="card-badge-row">
+            <div class="device-badge badge-white-coral">
+              {pairedPhone() || phoneDevice() ? 'Connected' : 'Standby'}
+            </div>
+            {#if pairedPhone()}
+              <button
+                class="ring-pill"
+                onclick={(e) => { e.stopPropagation(); toggleRingDevice('phone'); }}
+              >
+                {ringingTarget === 'phone' ? 'Stop Ring' : 'Find / Ring'}
+              </button>
+            {/if}
           </div>
-        </button>
+        </div>
 
-        <button
+        <div
           class="device-card card-teal"
           class:selected-card={selectedPeerType === 'tv'}
+          role="button"
+          tabindex="0"
           onclick={() => (selectedPeerType = 'tv')}
+          onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') selectedPeerType = 'tv'; }}
         >
           <div class="blob blob-tv">
             <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -786,10 +912,23 @@
                 ? 'ADB ~2 ms ready'
                 : 'Waiting on LAN'}
           </div>
-          <div class="device-badge badge-white-teal">
-            {pairedTv() || tvDevice() ? 'Connected' : 'Standby'}
+          {#if telemetryFor('tv')}
+            <div class="telemetry-line teal-muted">{formatTelemetry(telemetryFor('tv'))}</div>
+          {/if}
+          <div class="card-badge-row">
+            <div class="device-badge badge-white-teal">
+              {pairedTv() || tvDevice() ? 'Connected' : 'Standby'}
+            </div>
+            {#if pairedTv()}
+              <button
+                class="ring-pill"
+                onclick={(e) => { e.stopPropagation(); toggleRingDevice('tv'); }}
+              >
+                {ringingTarget === 'tv' ? 'Stop Ping' : 'Ping TV'}
+              </button>
+            {/if}
           </div>
-        </button>
+        </div>
       </section>
 
       <!-- Continuity Bar: Handoff URLs + Live MPRIS2 Media -->
@@ -1245,6 +1384,28 @@
             </button>
           </div>
         </div>
+
+        <!-- Continuity Photo & Document Capture -->
+        <div class="surface-card">
+          <div class="card-top">
+            <h3>Import from Phone</h3>
+            <span class="device-badge badge-indigo">Clipboard + Downloads</span>
+          </div>
+          <p class="muted-copy">
+            Trigger your Phone camera from PC to snap an upright photo or high-contrast document scan — lands straight in your Linux clipboard and <code>~/Downloads/Ecosystem</code>.
+          </p>
+          <div class="pill-row" style="margin-top: 10px;">
+            <button class="btn-primary-sm" onclick={() => captureFromPhone('photo')}>
+              Take Photo from Phone
+            </button>
+            <button class="btn-teal-sm" onclick={() => captureFromPhone('document')}>
+              Scan Document
+            </button>
+            {#if status?.last_capture_path}
+              <button class="btn-soft" onclick={openFolder}>Open Captures</button>
+            {/if}
+          </div>
+        </div>
       </div>
 
     {:else if activeTab === 'files'}
@@ -1377,6 +1538,25 @@
         {/if}
       </header>
 
+      <div class="surface-card" style="display: flex; justify-content: space-between; align-items: center; gap: 16px;">
+        <div>
+          <h3 style="margin: 0 0 4px;">Start automatically on KDE login</h3>
+          <div class="file-meta">
+            Runs Ecosystem Hub in your KDE System Tray (<code>~/.config/autostart/ecosystem-pc.desktop</code>) so Continuity stays ready in the background.
+          </div>
+        </div>
+        <button
+          role="switch"
+          aria-checked={status?.autostart_enabled ?? false}
+          aria-label="Autostart on KDE login"
+          class="m3-switch"
+          class:on={status?.autostart_enabled ?? false}
+          onclick={toggleAutostart}
+        >
+          <span class="m3-thumb"></span>
+        </button>
+      </div>
+
       <div class="hub-bottom">
         <div class="surface-card">
           <h3>Paired Devices ({status?.paired_peers.length ?? 0})</h3>
@@ -1458,6 +1638,34 @@
       </div>
     {/if}
   </main>
+
+  {#if dragHovering}
+    <div class="drop-overlay">
+      <div class="drop-box">
+        <div class="eyebrow">AIRDROP QUICK DROP</div>
+        <h2>Drop files anywhere to send over LAN</h2>
+        <p class="muted-copy">Release to send to Phone, Android TV, or Cast directly to TV.</p>
+      </div>
+    </div>
+  {/if}
+
+  {#if droppedPaths.length > 0}
+    <div class="drop-modal-backdrop">
+      <div class="drop-modal">
+        <div class="eyebrow">QUICK DROP · {droppedPaths.length} FILE{droppedPaths.length > 1 ? 'S' : ''}</div>
+        <h3 style="margin: 6px 0 8px;">{droppedPaths[0].split(/[\\/]/).pop()}</h3>
+        {#if droppedPaths.length > 1}
+          <div class="file-meta">+ {droppedPaths.length - 1} more item(s)</div>
+        {/if}
+        <div class="pill-row" style="margin-top: 14px;">
+          <button class="btn-primary-sm" onclick={() => sendDroppedFiles('phone')}>Send to Phone</button>
+          <button class="btn-coral-sm" onclick={() => sendDroppedFiles('tv')}>Send to TV</button>
+          <button class="btn-teal-sm" onclick={() => sendDroppedFiles('cast')}>Cast to TV</button>
+          <button class="btn-soft" onclick={() => (droppedPaths = [])}>Cancel</button>
+        </div>
+      </div>
+    </div>
+  {/if}
 
   {#if toastMsg}
     <div class="snackbar">{toastMsg}</div>
@@ -2272,6 +2480,57 @@
     font-size: 13px;
     font-weight: 600;
     color: var(--m3-ink-muted);
+  }
+
+  .telemetry-line {
+    font-size: 12px;
+    font-weight: 700;
+    opacity: 0.85;
+  }
+
+  .card-badge-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .ring-pill {
+    border: 0;
+    border-radius: 999px;
+    padding: 6px 12px;
+    font-size: 12px;
+    font-weight: 800;
+    background: rgba(255, 255, 255, 0.85);
+    color: var(--m3-ink);
+    cursor: pointer;
+  }
+
+  .drop-overlay,
+  .drop-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(27, 27, 36, 0.48);
+    backdrop-filter: blur(8px);
+    display: grid;
+    place-items: center;
+    z-index: 80;
+  }
+
+  .drop-box,
+  .drop-modal {
+    background: #fff;
+    border-radius: 36px;
+    padding: 32px 36px;
+    max-width: 520px;
+    width: calc(100% - 48px);
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.25);
+    border: 3px dashed var(--m3-primary);
+  }
+
+  .drop-modal {
+    border-style: solid;
   }
 
   .snackbar {

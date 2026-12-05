@@ -1,17 +1,74 @@
 use tauri::{
-    menu::{Menu, MenuItem},
+    menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     App, Manager,
 };
 
+use crate::audio_bridge;
+use crate::mic_bridge;
+use crate::pairing::DEFAULT_PAIRING_WINDOW_SECS;
+use crate::protocol::{EcosystemEvent, WireEnvelope};
+use crate::AppContext;
+
 pub fn setup_tray(app: &App) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "show", "Open Ecosystem Hub", true, None::<&str>)?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
+    let audio_item = MenuItem::with_id(
+        app,
+        "toggle_audio",
+        "Toggle Audio Sink (Ecosystem_Audio)",
+        true,
+        None::<&str>,
+    )?;
+    let cam_item = MenuItem::with_id(
+        app,
+        "toggle_camera",
+        "Toggle Continuity Camera",
+        true,
+        None::<&str>,
+    )?;
+    let mic_item = MenuItem::with_id(
+        app,
+        "toggle_mic",
+        "Toggle Continuity Mic (Ecosystem_Mic)",
+        true,
+        None::<&str>,
+    )?;
+    let ring_item = MenuItem::with_id(
+        app,
+        "ring_phone",
+        "Find My Phone (Ring)",
+        true,
+        None::<&str>,
+    )?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
+    let pair_item = MenuItem::with_id(
+        app,
+        "pair",
+        "Open 2-Min Pairing Window",
+        true,
+        None::<&str>,
+    )?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit Ecosystem PC", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+
+    let menu = Menu::with_items(
+        app,
+        &[
+            &show_item,
+            &sep1,
+            &audio_item,
+            &cam_item,
+            &mic_item,
+            &ring_item,
+            &sep2,
+            &pair_item,
+            &quit_item,
+        ],
+    )?;
 
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
-        .tooltip("Ecosystem PC Hub (Running in Background • Port 8900)")
+        .tooltip("Ecosystem PC Hub (Continuity Active • Port 8900)")
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
@@ -27,18 +84,114 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
                 }
             }
         })
-        .on_menu_event(|app, event| match event.id.as_ref() {
-            "show" => {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.unminimize();
-                    let _ = window.set_focus();
+        .on_menu_event(|app, event| {
+            let ctx = app.state::<AppContext>();
+            match event.id.as_ref() {
+                "show" => {
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.show();
+                        let _ = window.unminimize();
+                        let _ = window.set_focus();
+                    }
                 }
+                "toggle_audio" => {
+                    let active = ctx.service_state.audio.status().active;
+                    let action = if active {
+                        ctx.service_state.audio.stop();
+                        "stop"
+                    } else {
+                        let _ = ctx.service_state.audio.start(Some("phone".to_string()));
+                        "start"
+                    };
+                    let env = WireEnvelope::new(
+                        ctx.device_id.clone(),
+                        EcosystemEvent::AudioStreamControl {
+                            action: action.to_string(),
+                            sample_rate: audio_bridge::AUDIO_SAMPLE_RATE,
+                            channels: audio_bridge::AUDIO_CHANNELS,
+                            encoding: "pcm_s16le".to_string(),
+                            target: if action == "start" {
+                                Some("phone".to_string())
+                            } else {
+                                None
+                            },
+                        },
+                    );
+                    if let Ok(j) = serde_json::to_string(&env) {
+                        let _ = ctx.outbound_tx.send(j);
+                    }
+                }
+                "toggle_camera" => {
+                    let active = ctx.service_state.camera.status().active;
+                    let facing = ctx.service_state.camera.current_facing();
+                    let action = if active {
+                        ctx.service_state.camera.end_incoming_stream();
+                        "stop"
+                    } else {
+                        "start"
+                    };
+                    let env = WireEnvelope::new(
+                        ctx.device_id.clone(),
+                        EcosystemEvent::CameraStreamControl {
+                            action: action.to_string(),
+                            width: 1280,
+                            height: 720,
+                            fps: 30,
+                            facing,
+                            encoding: "mjpeg".to_string(),
+                        },
+                    );
+                    if let Ok(j) = serde_json::to_string(&env) {
+                        let _ = ctx.outbound_tx.send(j);
+                    }
+                }
+                "toggle_mic" => {
+                    let active = ctx.service_state.mic.status().active;
+                    let action = if active {
+                        ctx.service_state.mic.end_incoming_stream();
+                        "stop"
+                    } else {
+                        "start"
+                    };
+                    let env = WireEnvelope::new(
+                        ctx.device_id.clone(),
+                        EcosystemEvent::MicStreamControl {
+                            action: action.to_string(),
+                            sample_rate: mic_bridge::MIC_SAMPLE_RATE,
+                            channels: mic_bridge::MIC_CHANNELS,
+                            encoding: "pcm_s16le".to_string(),
+                        },
+                    );
+                    if let Ok(j) = serde_json::to_string(&env) {
+                        let _ = ctx.outbound_tx.send(j);
+                    }
+                }
+                "ring_phone" => {
+                    let env = WireEnvelope::new(
+                        ctx.device_id.clone(),
+                        EcosystemEvent::FindDevice {
+                            action: "ring".to_string(),
+                            target: "phone".to_string(),
+                            message: Some(format!("Find My Phone from {}", ctx.device_name)),
+                        },
+                    );
+                    if let Ok(j) = serde_json::to_string(&env) {
+                        let _ = ctx.outbound_tx.send(j);
+                    }
+                }
+                "pair" => {
+                    let _ = ctx.pairing.enable_pairing_mode(DEFAULT_PAIRING_WINDOW_SECS);
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.show();
+                        let _ = window.unminimize();
+                        let _ = window.set_focus();
+                    }
+                }
+                "quit" => {
+                    app.exit(0);
+                }
+                _ => {}
             }
-            "quit" => {
-                app.exit(0);
-            }
-            _ => {}
         });
 
     if let Some(icon) = app.default_window_icon() {
