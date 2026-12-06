@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, Notify};
 
+use crate::pairing::PairingManager;
 use crate::protocol::{EcosystemEvent, WireEnvelope};
 use crate::tv_voice::{self, TvSearchAction, TvVoiceManager};
 
@@ -1091,28 +1092,37 @@ fn broadcast_sig(info: &TvMediaStateInfo) -> TvMediaBroadcastSig {
     }
 }
 
-/// Polls Android TV `media_session` + `STREAM_MUSIC` volume every 2s (or immediately when nudged)
-/// and broadcasts live `media_state { target: "tv", ... }` updates to connected phones. Also watches
-/// for TV voice-search prompts so Ecosystem automatically listens via the closest mic.
+/// Event-driven Android TV `media_session` watcher (replaces legacy 2s ADB polling loop).
+/// Performs a single startup sync, then refreshes when nudged by media/remote commands (volume changes
+/// push in real time directly from Android TV's `LocalPeerServer` ContentObserver over WebSocket).
 pub async fn start_tv_media_watcher(
     device_id: String,
     tv_media: Arc<Mutex<Option<TvMediaStateInfo>>>,
     tv_voice: Arc<TvVoiceManager>,
+    pairing: Arc<PairingManager>,
     adb_tx: mpsc::UnboundedSender<DeviceCommand>,
     outbound_tx: broadcast::Sender<String>,
     refresh_notify: Arc<Notify>,
 ) {
     let mut last_sig: Option<TvMediaBroadcastSig> = None;
     let mut was_voice_prompt_active = false;
-    let mut interval = tokio::time::interval(Duration::from_secs(2));
+    let mut first_pass = true;
 
     loop {
-        tokio::select! {
-            _ = interval.tick() => {}
-            _ = refresh_notify.notified() => {
+        if !first_pass {
+            if tv_voice.should_auto_detect() {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    _ = refresh_notify.notified() => {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                }
+            } else {
+                refresh_notify.notified().await;
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
         }
+        first_pass = false;
 
         let (queried, voice_prompt_active) =
             tokio::task::spawn_blocking(query_tv_state_and_voice_blocking)
@@ -1120,12 +1130,14 @@ pub async fn start_tv_media_watcher(
                 .unwrap_or((None, false));
 
         if voice_prompt_active && !was_voice_prompt_active && tv_voice.should_auto_detect() {
+            let tv_mic_allowed = pairing.has_tv_mic_permission();
             println!("[Ecosystem][TVVoice] Detected TV voice search prompt -> listening on closest mic");
             tv_voice.start_session(
                 device_id.clone(),
                 None,
                 None,
                 "tv",
+                tv_mic_allowed,
                 outbound_tx.clone(),
                 adb_tx.clone(),
             );

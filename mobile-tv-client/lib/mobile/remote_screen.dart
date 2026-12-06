@@ -45,6 +45,7 @@ class RemoteScreen extends StatefulWidget {
   final bool pcConnected;
   final void Function(EcosystemMessage msg)? onSendPcVoiceMessage;
   final int openVoiceSeq;
+  final String? target;
 
   const RemoteScreen({
     super.key,
@@ -56,6 +57,7 @@ class RemoteScreen extends StatefulWidget {
     this.pcConnected = false,
     this.onSendPcVoiceMessage,
     this.openVoiceSeq = 0,
+    this.target,
   });
 
   @override
@@ -132,6 +134,10 @@ class _RemoteScreenState extends State<RemoteScreen> {
   List<_AppShortcut> _shortcuts = List.of(_defaultShortcuts);
   bool _showNumpad = false;
   double? _draggingVolume;
+  bool? _localMuted;
+  double? _lastSentVolume;
+  double? _pendingThrottledVolume;
+  Timer? _volumeThrottleTimer;
   String? _longPressBadge;
   Timer? _longPressBadgeTimer;
 
@@ -155,6 +161,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
 
   @override
   void dispose() {
+    _volumeThrottleTimer?.cancel();
     _longPressBadgeTimer?.cancel();
     _voiceSub?.cancel();
     _voiceQueryCtrl.dispose();
@@ -164,12 +171,16 @@ class _RemoteScreenState extends State<RemoteScreen> {
   @override
   void didUpdateWidget(covariant RemoteScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final oldVol = oldWidget.tvMedia?['volume'];
     final newVol = widget.tvMedia?['volume'];
-    if (_draggingVolume != null && oldVol != newVol && newVol is num) {
-      if ((newVol.toDouble() - _draggingVolume!).abs() < 0.03) {
+    if (_draggingVolume != null && newVol is num) {
+      if ((newVol.toDouble() - _draggingVolume!).abs() < 0.02) {
         _draggingVolume = null;
       }
+    }
+    final oldMuted = oldWidget.tvMedia?['muted'];
+    final newMuted = widget.tvMedia?['muted'];
+    if (_localMuted != null && oldMuted != newMuted) {
+      _localMuted = null;
     }
     if (widget.openVoiceSeq != oldWidget.openVoiceSeq) {
       _openVoiceSearch();
@@ -208,7 +219,10 @@ class _RemoteScreenState extends State<RemoteScreen> {
     );
   }
 
-  void _sendTvMedia(String action, {double? volume}) {
+  String get _target =>
+      widget.target ?? (widget.tvMedia?['target'] as String?) ?? 'tv';
+
+  void _sendMedia(String action, {double? volume}) {
     HapticFeedback.selectionClick();
     if (widget.onControlTvMedia != null) {
       widget.onControlTvMedia!(action, volume: volume);
@@ -219,9 +233,51 @@ class _RemoteScreenState extends State<RemoteScreen> {
         deviceId: widget.deviceId,
         action: action,
         volume: volume,
-        target: 'tv',
+        target: _target,
       ),
     );
+  }
+
+  void _flushThrottledVolume() {
+    _volumeThrottleTimer = null;
+    if (!mounted) return;
+    final pending = _pendingThrottledVolume;
+    _pendingThrottledVolume = null;
+    if (pending != null) {
+      _lastSentVolume = pending;
+      _sendMedia('set_volume', volume: pending);
+      _volumeThrottleTimer =
+          Timer(const Duration(milliseconds: 100), _flushThrottledVolume);
+    }
+  }
+
+  void _onSmartVolumeChanged(double v) {
+    final clamped = v.clamp(0.0, 1.0);
+    setState(() => _draggingVolume = clamped);
+    if (_volumeThrottleTimer != null && _volumeThrottleTimer!.isActive) {
+      _pendingThrottledVolume = clamped;
+      return;
+    }
+    _pendingThrottledVolume = null;
+    _lastSentVolume = clamped;
+    _sendMedia('set_volume', volume: clamped);
+    _volumeThrottleTimer =
+        Timer(const Duration(milliseconds: 100), _flushThrottledVolume);
+  }
+
+  void _onSmartVolumeChangeEnd(double v) {
+    final clamped = v.clamp(0.0, 1.0);
+    _volumeThrottleTimer?.cancel();
+    _volumeThrottleTimer = null;
+    final hadPending = _pendingThrottledVolume != null;
+    _pendingThrottledVolume = null;
+    if (hadPending ||
+        _lastSentVolume == null ||
+        (_lastSentVolume! - clamped).abs() > 0.001) {
+      _lastSentVolume = clamped;
+      _sendMedia('set_volume', volume: clamped);
+    }
+    setState(() => _draggingVolume = clamped);
   }
 
   void _onLocalVoiceEvent(Map<String, dynamic> ev) {
@@ -555,18 +611,24 @@ class _RemoteScreenState extends State<RemoteScreen> {
 
           if (_voicePanelOpen) ...[
             _buildVoiceSearchPanel(),
-            const SizedBox(height: 14),
+            const SizedBox(height: 12),
           ],
 
-          if (widget.tvMedia != null) ...[
+          if (widget.tvMedia != null &&
+              ((widget.tvMedia!['status'] as String?) ?? 'stopped') !=
+                  'stopped' &&
+              (((widget.tvMedia!['title'] as String?) ?? '').isNotEmpty)) ...[
             _buildTvMediaCard(widget.tvMedia!),
-            const SizedBox(height: 14),
+            const SizedBox(height: 10),
           ] else if (!_voicePanelOpen)
             const SizedBox(height: 4),
 
-          // Expressive Top Pills: Power, Voice, Mute, Menu, Input
+          _buildSmartVolumeBar(),
+          const SizedBox(height: 14),
+
+          // Expressive Top Pills: Power, Voice, Menu, Input
           Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
             children: [
               _circlePill(
                 icon: Icons.power_settings_new_rounded,
@@ -596,13 +658,6 @@ class _RemoteScreenState extends State<RemoteScreen> {
                 onLongPress: () => _sendKey('Voice', longPress: true),
               ),
               _circlePill(
-                icon: Icons.volume_off_rounded,
-                label: 'Mute',
-                bg: Colors.white,
-                fg: const Color(0xFF3A0B00),
-                onTap: () => _sendKey('VolumeMute'),
-              ),
-              _circlePill(
                 icon: Icons.menu_rounded,
                 label: 'Menu',
                 bg: Colors.white,
@@ -622,32 +677,26 @@ class _RemoteScreenState extends State<RemoteScreen> {
 
           const SizedBox(height: 18),
 
-          // Sculpted Main Deck: VOL Rocker | Expressive Circular D-Pad | CH Rocker
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-              _rocker(
-                label: 'VOL',
-                topIcon: Icons.add_rounded,
-                bottomIcon: Icons.remove_rounded,
-                onTop: () => _sendKey('VolumeUp'),
-                onBottom: () => _sendKey('VolumeDown'),
-                topTooltip: 'Volume Up',
-                bottomTooltip: 'Volume Down',
-              ),
-              _buildExpressiveDpad(),
-              _rocker(
-                label: 'CH',
-                topIcon: Icons.keyboard_arrow_up_rounded,
-                bottomIcon: Icons.keyboard_arrow_down_rounded,
-                onTop: () => _sendKey('ChannelUp'),
-                onBottom: () => _sendKey('ChannelDown'),
-                topTooltip: 'Channel Up',
-                bottomTooltip: 'Channel Down',
-              ),
-            ],
-          ),
+          // Sculpted Main Deck: Expressive Circular D-Pad (+ TV Channel Rocker when targeting TV)
+          if (_target == 'tv')
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                _buildExpressiveDpad(),
+                _rocker(
+                  label: 'CH',
+                  topIcon: Icons.keyboard_arrow_up_rounded,
+                  bottomIcon: Icons.keyboard_arrow_down_rounded,
+                  onTop: () => _sendKey('ChannelUp'),
+                  onBottom: () => _sendKey('ChannelDown'),
+                  topTooltip: 'Channel Up',
+                  bottomTooltip: 'Channel Down',
+                ),
+              ],
+            )
+          else
+            Center(child: _buildExpressiveDpad()),
 
           const SizedBox(height: 8),
           Center(
@@ -672,7 +721,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
                       ),
                     )
                   : const Text(
-                      'Hold arrows / VOL to repeat · Long-press OK / Home / Power',
+                      'Hold arrows / Volume to repeat · Long-press OK / Home / Power',
                       key: ValueKey('hint'),
                       style: TextStyle(
                         fontSize: 11,
@@ -1262,15 +1311,115 @@ class _RemoteScreenState extends State<RemoteScreen> {
     );
   }
 
+  Widget _buildSmartVolumeBar() {
+    final media = widget.tvMedia;
+    final serverMuted = media?['muted'] == true;
+    final effectiveMuted = _localMuted ?? serverMuted;
+    final rawVol = (media?['volume'] as num?)?.toDouble();
+    final displayVol = _draggingVolume ?? rawVol;
+    final sliderVal = (displayVol ?? 0.0).clamp(0.0, 1.0);
+    final pctLabel =
+        displayVol != null ? '${(displayVol.clamp(0.0, 1.0) * 100).round()}%' : '--%';
+
+    return Container(
+      key: const Key('smart_volume_bar'),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(24),
+        boxShadow: [
+          BoxShadow(
+            color: const Color(0xFF3A0B00).withValues(alpha: 0.06),
+            blurRadius: 12,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Row(
+        children: [
+          Material(
+            color: effectiveMuted
+                ? const Color(0xFFA63B1F)
+                : const Color(0xFFFFF1EC),
+            shape: const CircleBorder(),
+            child: InkWell(
+              key: const Key('smart_vol_mute'),
+              customBorder: const CircleBorder(),
+              onTap: () {
+                setState(() => _localMuted = !effectiveMuted);
+                _sendMedia('volume_mute');
+              },
+              child: Padding(
+                padding: const EdgeInsets.all(10),
+                child: Icon(
+                  effectiveMuted
+                      ? Icons.volume_off_rounded
+                      : Icons.volume_up_rounded,
+                  size: 20,
+                  color: effectiveMuted
+                      ? Colors.white
+                      : const Color(0xFF3A0B00),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+          _SmartVolumeStepButton(
+            buttonKey: const Key('smart_vol_down'),
+            semanticLabel: 'Volume Step Down',
+            icon: Icons.remove_rounded,
+            onStep: () => _sendMedia('volume_down'),
+          ),
+          Expanded(
+            child: SliderTheme(
+              data: SliderTheme.of(context).copyWith(
+                activeTrackColor: const Color(0xFFA63B1F),
+                inactiveTrackColor: const Color(0xFFFFDBD0),
+                thumbColor: const Color(0xFF3A0B00),
+                overlayColor: const Color(0x22A63B1F),
+                trackHeight: 4,
+                thumbShape:
+                    const RoundSliderThumbShape(enabledThumbRadius: 8),
+              ),
+              child: Slider(
+                key: const Key('smart_vol_slider'),
+                value: sliderVal,
+                onChanged: _onSmartVolumeChanged,
+                onChangeEnd: _onSmartVolumeChangeEnd,
+              ),
+            ),
+          ),
+          _SmartVolumeStepButton(
+            buttonKey: const Key('smart_vol_up'),
+            semanticLabel: 'Volume Step Up',
+            icon: Icons.add_rounded,
+            onStep: () => _sendMedia('volume_up'),
+          ),
+          const SizedBox(width: 6),
+          SizedBox(
+            width: 38,
+            child: Text(
+              pctLabel,
+              key: const Key('smart_vol_label'),
+              textAlign: TextAlign.end,
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w800,
+                color: Color(0xFF3A0B00),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildTvMediaCard(Map<String, dynamic> media) {
     final status = (media['status'] as String?) ?? 'stopped';
     final player = (media['player'] as String?) ?? 'Android TV';
     final title = (media['title'] as String?) ?? '';
     final artist = (media['artist'] as String?) ?? '';
     final album = (media['album'] as String?) ?? '';
-    final muted = media['muted'] == true;
-    final rawVol = (media['volume'] as num?)?.toDouble();
-    final vol = (_draggingVolume ?? rawVol ?? 0.0).clamp(0.0, 1.0);
     final posStr = _formatPosMs((media['position_ms'] as num?)?.toInt());
     final active = status != 'stopped' && title.isNotEmpty;
     final playing = status == 'playing';
@@ -1371,12 +1520,12 @@ class _RemoteScreenState extends State<RemoteScreen> {
                   tooltip: 'Previous',
                   visualDensity: VisualDensity.compact,
                   color: const Color(0xFFFFDBD0),
-                  onPressed: () => _sendTvMedia('previous'),
+                  onPressed: () => _sendMedia('previous'),
                   icon: const Icon(Icons.skip_previous_rounded),
                 ),
                 _HoldRepeatControl(
                   semanticLabel: 'TV Rewind',
-                  onTrigger: () => _sendTvMedia('rewind'),
+                  onTrigger: () => _sendMedia('rewind'),
                   highlightColor: const Color(0x33FFCDBD),
                   borderRadius: BorderRadius.circular(20),
                   child: const Padding(
@@ -1386,7 +1535,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
                   ),
                 ),
                 FilledButton(
-                  onPressed: () => _sendTvMedia('play_pause'),
+                  onPressed: () => _sendMedia('play_pause'),
                   style: FilledButton.styleFrom(
                     backgroundColor: const Color(0xFFFFDBD0),
                     foregroundColor: const Color(0xFF3A0B00),
@@ -1400,7 +1549,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
                 ),
                 _HoldRepeatControl(
                   semanticLabel: 'TV Fast Forward',
-                  onTrigger: () => _sendTvMedia('fast_forward'),
+                  onTrigger: () => _sendMedia('fast_forward'),
                   highlightColor: const Color(0x33FFCDBD),
                   borderRadius: BorderRadius.circular(20),
                   child: const Padding(
@@ -1413,65 +1562,15 @@ class _RemoteScreenState extends State<RemoteScreen> {
                   tooltip: 'Next',
                   visualDensity: VisualDensity.compact,
                   color: const Color(0xFFFFDBD0),
-                  onPressed: () => _sendTvMedia('next'),
+                  onPressed: () => _sendMedia('next'),
                   icon: const Icon(Icons.skip_next_rounded),
                 ),
                 IconButton(
                   tooltip: 'Stop',
                   visualDensity: VisualDensity.compact,
                   color: const Color(0xFFE6BFB3),
-                  onPressed: () => _sendTvMedia('stop'),
+                  onPressed: () => _sendMedia('stop'),
                   icon: const Icon(Icons.stop_rounded),
-                ),
-              ],
-            ),
-          ],
-          if (rawVol != null) ...[
-            if (active) const SizedBox(height: 6),
-            Row(
-              children: [
-                IconButton(
-                  tooltip: muted ? 'Unmute TV' : 'Mute TV',
-                  visualDensity: VisualDensity.compact,
-                  color: muted
-                      ? const Color(0xFFFFB4A2)
-                      : const Color(0xFFFFDBD0),
-                  onPressed: () => _sendTvMedia('volume_mute'),
-                  icon: Icon(
-                    muted ? Icons.volume_off_rounded : Icons.volume_up_rounded,
-                    size: 20,
-                  ),
-                ),
-                Expanded(
-                  child: SliderTheme(
-                    data: SliderTheme.of(context).copyWith(
-                      activeTrackColor: const Color(0xFFFFDBD0),
-                      inactiveTrackColor: const Color(0xFF4B2E24),
-                      thumbColor: const Color(0xFFFFF8F5),
-                      overlayColor: const Color(0x33FFDBD0),
-                      trackHeight: 4,
-                    ),
-                    child: Slider(
-                      value: vol,
-                      onChanged: (v) => setState(() => _draggingVolume = v),
-                      onChangeEnd: (v) {
-                        _sendTvMedia('set_volume', volume: v);
-                        setState(() => _draggingVolume = null);
-                      },
-                    ),
-                  ),
-                ),
-                SizedBox(
-                  width: 38,
-                  child: Text(
-                    '${(vol * 100).round()}%',
-                    textAlign: TextAlign.end,
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w800,
-                      color: Color(0xFFFFDBD0),
-                    ),
-                  ),
                 ),
               ],
             ),
@@ -1613,6 +1712,77 @@ class _HoldRepeatControlState extends State<_HoldRepeatControl> {
             borderRadius: widget.borderRadius,
           ),
           child: widget.child,
+        ),
+      ),
+    );
+  }
+}
+
+class _SmartVolumeStepButton extends StatefulWidget {
+  final Key buttonKey;
+  final String semanticLabel;
+  final IconData icon;
+  final VoidCallback onStep;
+
+  const _SmartVolumeStepButton({
+    required this.buttonKey,
+    required this.semanticLabel,
+    required this.icon,
+    required this.onStep,
+  });
+
+  @override
+  State<_SmartVolumeStepButton> createState() => _SmartVolumeStepButtonState();
+}
+
+class _SmartVolumeStepButtonState extends State<_SmartVolumeStepButton> {
+  Timer? _longPressTimer;
+
+  void _stopRepeat() {
+    _longPressTimer?.cancel();
+    _longPressTimer = null;
+  }
+
+  @override
+  void dispose() {
+    _stopRepeat();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      label: widget.semanticLabel,
+      child: Material(
+        color: const Color(0xFFFFF1EC),
+        shape: const CircleBorder(),
+        child: GestureDetector(
+          key: widget.buttonKey,
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onStep,
+          onLongPressStart: (_) {
+            _stopRepeat();
+            widget.onStep();
+            _longPressTimer = Timer.periodic(
+              const Duration(milliseconds: 120),
+              (_) {
+                if (!mounted) return;
+                HapticFeedback.selectionClick();
+                widget.onStep();
+              },
+            );
+          },
+          onLongPressEnd: (_) => _stopRepeat(),
+          onLongPressCancel: _stopRepeat,
+          child: Padding(
+            padding: const EdgeInsets.all(8),
+            child: Icon(
+              widget.icon,
+              size: 18,
+              color: const Color(0xFF3A0B00),
+            ),
+          ),
         ),
       ),
     );

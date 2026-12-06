@@ -344,8 +344,18 @@ class ContinuityCameraStreamer(
                 val srvPub = CryptoPrimitives.decodeBase64(srvPubB64) ?: return
                 val srvSig = outer.optString("server_signature", "")
 
+                if (securityStore.trustCircle.isRevoked(serverId)) {
+                    ws.close(4003, "Revoked server")
+                    return
+                }
                 val pinned = securityStore.getPinnedServerKey(serverId)
-                if (pinned == null || !CryptoPrimitives.constantTimeEquals(pinned, srvPubB64)) {
+                val trustedByPin = pinned != null && CryptoPrimitives.constantTimeEquals(pinned, srvPubB64)
+                val trustedByCircle = pinned == null && securityStore.verifyServerCertificate(
+                    serverId,
+                    srvPubB64,
+                    outer.optJSONObject("device_cert")
+                )
+                if (!trustedByPin && !trustedByCircle) {
                     Log.e(TAG, "Unpinned server identity for $serverId")
                     ws.close(4003, "Unpinned server")
                     return
@@ -401,16 +411,15 @@ class ContinuityCameraStreamer(
                 channel = ch
 
                 val sig = securityStore.signBytes(ch.channelBinding)
-                sendEncrypted(
-                    ws,
-                    ch,
-                    JSONObject()
-                        .put("type", "auth_response")
-                        .put("device_id", deviceId)
-                        .put("timestamp", System.currentTimeMillis())
-                        .put("signature", sig)
-                        .toString()
-                )
+                val authRespObj = JSONObject()
+                    .put("type", "auth_response")
+                    .put("device_id", deviceId)
+                    .put("timestamp", System.currentTimeMillis())
+                    .put("signature", sig)
+                securityStore.myCertificateJson(deviceId)?.let {
+                    authRespObj.put("device_cert", it)
+                }
+                sendEncrypted(ws, ch, authRespObj.toString())
                 return
             }
 

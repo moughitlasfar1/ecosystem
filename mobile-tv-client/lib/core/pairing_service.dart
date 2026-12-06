@@ -129,4 +129,20 @@ class PairingService {
     }
     return false;
   }
+
+  Future<void> revokeTrustedPeer(String peerDeviceId) async {
+    final raw = await _storage.read(key: _trustedPeersKey);
+    if (raw != null) {
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      if (map.remove(peerDeviceId) != null) {
+        await _storage.write(key: _trustedPeersKey, value: jsonEncode(map));
+      }
+    }
+    final rawFp = await _storage.read(key: _trustedFingerprintsKey);
+    if (rawFp != null) {
+      final fpMap = jsonDecode(rawFp) as Map<String, dynamic>;
+      fpMap.removeWhere((_, v) => v == peerDeviceId);
+      await _storage.write(key: _trustedFingerprintsKey, value: jsonEncode(fpMap));
+    }
+  }
 }

@@ -238,6 +238,32 @@ pub fn notify_camera_capture(mode: String, filename: String, saved_path: PathBuf
     }
 }
 
+/// Shows an on-screen Linux desktop alert while the PC microphone is live for TV Voice Search.
+pub fn notify_pc_mic_recording(initiator: String) {
+    #[cfg(target_os = "linux")]
+    std::thread::spawn(move || {
+        let body = format!("Listening via PC microphone for TV Voice Search ({})", initiator);
+        let _ = Command::new("notify-send")
+            .args([
+                "-a",
+                "Ecosystem",
+                "-u",
+                "normal",
+                "-i",
+                "audio-input-microphone",
+                "-t",
+                "5000",
+                "PC Microphone Active",
+                &body,
+            ])
+            .status();
+    });
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = initiator;
+    }
+}
+
 /// Alerts the user loudly on Linux when a trusted Phone/TV triggers "Find My PC".
 pub fn notify_find_pc(source_label: String, message: String) {
     #[cfg(target_os = "linux")]

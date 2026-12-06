@@ -44,6 +44,7 @@
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
         },
+        "device_cert": { "type": "object" },
         "app_version": { "type": "string" }
       },
       "required": ["nonce", "ephemeral_pubkey", "server_pubkey", "server_signature"]
@@ -81,7 +82,8 @@
     {
       "properties": {
         "type": { "const": "auth_response" },
-        "signature": { "type": "string", "minLength": 64 }
+        "signature": { "type": "string", "minLength": 64 },
+        "device_cert": { "type": "object" }
       },
       "required": ["signature"]
     },
@@ -119,6 +121,7 @@
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
         },
+        "trust_circle_sync": { "type": "object" },
         "reason": { "type": "string" }
       },
       "required": ["accepted"]

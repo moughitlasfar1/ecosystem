@@ -448,6 +448,12 @@ class PairingPolicyEngine(
         return removed
     }
 
+    fun admitCirclePeer(deviceId: String, publicKeyB64: String) {
+        if (deviceId.isNotBlank() && publicKeyB64.isNotBlank()) {
+            trustedPeers[deviceId] = publicKeyB64
+        }
+    }
+
     fun issueSessionToken(deviceId: String): String {
         val now = clockMs()
         sessions.entries.removeIf { now - it.value.issuedAtMs >= SESSION_TOKEN_TTL_MS }
@@ -542,13 +548,16 @@ class DeviceSecurityStore(context: Context) {
         private const val KEY_PINNED_SERVERS = "pinned_servers_json"
         private const val KEY_FAST_INPUT_TOKEN_ENC = "fast_input_token_keystore_gcm"
         private const val KEY_LEGACY_FAST_TOKEN_PLAIN = "fast_input_token"
+        private const val KEY_TRUST_CIRCLE_STATE = "trust_circle_state_json"
     }
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     val policy = PairingPolicyEngine()
+    val trustCircle = TrustCirclePolicy()
 
     init {
         loadTrustedPeersIntoPolicy()
+        trustCircle.loadStateJson(prefs.getString(KEY_TRUST_CIRCLE_STATE, null))
         migrateLegacyPlaintextSecrets()
     }
 
@@ -704,5 +713,74 @@ class DeviceSecurityStore(context: Context) {
         val removed = policy.revokePeer(deviceId)
         if (removed) persistTrustedPeers()
         return removed
+    }
+
+    @Synchronized
+    private fun persistTrustCircleState() {
+        prefs.edit().putString(KEY_TRUST_CIRCLE_STATE, trustCircle.exportStateJson()).apply()
+    }
+
+    @Synchronized
+    fun myCertificateJson(deviceId: String): JSONObject? {
+        return trustCircle.certificateFor(deviceId)?.toJson()
+    }
+
+    @Synchronized
+    fun applyTrustCircleSync(obj: JSONObject): Result<List<String>> {
+        val res = trustCircle.applySyncJson(obj)
+        if (res.isSuccess) {
+            val revoked = res.getOrNull().orEmpty()
+            var peerChanged = false
+            for (revId in revoked) {
+                if (policy.revokePeer(revId)) {
+                    peerChanged = true
+                }
+            }
+            for (cert in trustCircle.validCertificates()) {
+                if (!policy.isTrusted(cert.deviceId)) {
+                    policy.admitCirclePeer(cert.deviceId, cert.devicePubkey)
+                    peerChanged = true
+                }
+                if (getPinnedServerKey(cert.deviceId) == null) {
+                    savePinnedServerKey(cert.deviceId, cert.devicePubkey)
+                }
+            }
+            if (peerChanged) persistTrustedPeers()
+            persistTrustCircleState()
+        }
+        return res
+    }
+
+    @Synchronized
+    fun verifyAndAdmitCirclePeer(
+        deviceId: String,
+        channelBinding: ByteArray,
+        signatureB64: String,
+        certObj: JSONObject?
+    ): Boolean {
+        val cert = DeviceCert.fromJson(certObj) ?: return false
+        val verified = trustCircle.verifyPeerCertificateAndSignature(
+            deviceId, channelBinding, signatureB64, cert
+        ) ?: return false
+        policy.admitCirclePeer(deviceId, verified.devicePubkey)
+        persistTrustedPeers()
+        persistTrustCircleState()
+        return true
+    }
+
+    @Synchronized
+    fun verifyServerCertificate(
+        serverDeviceId: String,
+        serverPubkeyB64: String,
+        certObj: JSONObject?
+    ): Boolean {
+        if (trustCircle.isRevoked(serverDeviceId)) return false
+        val cert = DeviceCert.fromJson(certObj) ?: return false
+        val ok = trustCircle.verifyServerCertificate(serverDeviceId, serverPubkeyB64, cert)
+        if (ok) {
+            savePinnedServerKey(serverDeviceId, serverPubkeyB64)
+            persistTrustCircleState()
+        }
+        return ok
     }
 }

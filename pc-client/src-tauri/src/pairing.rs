@@ -896,6 +896,65 @@ impl PairingManager {
         peer
     }
 
+    pub fn config_dir_path(&self) -> PathBuf {
+        self.store_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    pub fn admit_circle_peer(
+        &self,
+        device_id: String,
+        device_name: String,
+        device_type: String,
+        public_key: String,
+        timestamp: u64,
+        app_version: Option<String>,
+    ) -> PairedPeer {
+        if let Ok(mut peers) = self.trusted_peers.lock() {
+            if let Some(existing) = peers.get_mut(&device_id) {
+                if existing.public_key == public_key {
+                    let mut changed = false;
+                    if app_version.is_some() && existing.app_version != app_version {
+                        existing.app_version = app_version;
+                        changed = true;
+                    }
+                    let cloned = existing.clone();
+                    if changed {
+                        self.save_peers(&peers);
+                    }
+                    return cloned;
+                }
+            }
+            let fingerprint = sha256_fingerprint_b64(&public_key).unwrap_or_default();
+            let peer = PairedPeer {
+                device_id: device_id.clone(),
+                device_name,
+                device_type: device_type.clone(),
+                public_key,
+                fingerprint,
+                paired_at: timestamp,
+                permissions: PeerPermissions::default_for_device_type(&device_type),
+                app_version,
+            };
+            peers.insert(device_id, peer.clone());
+            self.save_peers(&peers);
+            return peer;
+        }
+        let fingerprint = sha256_fingerprint_b64(&public_key).unwrap_or_default();
+        PairedPeer {
+            device_id,
+            device_name,
+            device_type: device_type.clone(),
+            public_key,
+            fingerprint,
+            paired_at: timestamp,
+            permissions: PeerPermissions::default_for_device_type(&device_type),
+            app_version,
+        }
+    }
+
     pub fn update_peer_app_version(&self, device_id: &str, app_version: Option<String>) {
         if app_version.is_none() {
             return;
@@ -946,6 +1005,17 @@ impl PairingManager {
         self.trusted_peers
             .lock()
             .map(|peers| peers.contains_key(device_id))
+            .unwrap_or(false)
+    }
+
+    pub fn has_tv_mic_permission(&self) -> bool {
+        self.trusted_peers
+            .lock()
+            .map(|peers| {
+                peers
+                    .values()
+                    .any(|p| p.device_type.eq_ignore_ascii_case("tv") && p.permissions.mic)
+            })
             .unwrap_or(false)
     }
 

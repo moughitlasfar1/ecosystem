@@ -27,7 +27,8 @@ use crate::media_server::MediaRegistry;
 use crate::mic_bridge::MicBridgeManager;
 use crate::mpris_bridge::{self, MediaStateInfo};
 use crate::pairing::{
-    generate_challenge_nonce, FileConsentMode, PairingManager, SessionTokenStore,
+    generate_challenge_nonce, verify_ed25519_signature, FileConsentMode, PairingManager,
+    SessionTokenStore,
 };
 use crate::protocol::{
     baseline_v10_caps, default_pc_caps, hello_caps_hash, intersect_caps, EcosystemEvent,
@@ -37,6 +38,7 @@ use crate::protocol::{
 use crate::screen_bridge::ScreenStreamManager;
 use crate::secure_channel::{EphemeralKeypair, SecureChannel};
 use crate::transfer::TransferManager;
+use crate::trust_circle::{TrustCircleManager, TrustCircleSyncPayload};
 use crate::tv_adb_bridge::{self, DeviceCommand, DeviceTarget, TvMediaStateInfo};
 use crate::tv_voice::TvVoiceManager;
 use crate::universal_control::UniversalControlManager;
@@ -112,6 +114,87 @@ enum InputBackend {
     DryRun,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SessionCapability {
+    Screen,
+    Camera,
+    Mic,
+    Audio,
+    Storage,
+}
+
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
+pub struct SessionGrantsSnapshot {
+    pub screen_device_id: Option<String>,
+    pub camera_device_id: Option<String>,
+    pub mic_device_id: Option<String>,
+    pub audio_device_id: Option<String>,
+    pub storage_device_id: Option<String>,
+}
+
+/// Binds PC-initiated temporary stream/storage grants to the specific `device_id` selected
+/// by the PC user, preventing other paired devices from attaching while a session is active.
+#[derive(Default)]
+pub struct SessionGrantStore {
+    grants: Mutex<HashMap<SessionCapability, String>>,
+}
+
+impl SessionGrantStore {
+    pub fn grant(&self, cap: SessionCapability, device_id: &str) {
+        if let Ok(mut map) = self.grants.lock() {
+            map.insert(cap, device_id.to_string());
+        }
+    }
+
+    pub fn revoke(&self, cap: SessionCapability) {
+        if let Ok(mut map) = self.grants.lock() {
+            map.remove(&cap);
+        }
+    }
+
+    pub fn revoke_if_owner(&self, cap: SessionCapability, device_id: &str) {
+        if let Ok(mut map) = self.grants.lock() {
+            if map.get(&cap).map(|id| id == device_id).unwrap_or(false) {
+                map.remove(&cap);
+            }
+        }
+    }
+
+    pub fn revoke_for_device(&self, device_id: &str) {
+        if let Ok(mut map) = self.grants.lock() {
+            map.retain(|_, owner| owner != device_id);
+        }
+    }
+
+    pub fn is_granted_to(&self, cap: SessionCapability, device_id: &str) -> bool {
+        self.grants
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&cap).map(|owner| owner == device_id))
+            .unwrap_or(false)
+    }
+
+    pub fn granted_device(&self, cap: SessionCapability) -> Option<String> {
+        self.grants
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&cap).cloned())
+    }
+
+    pub fn snapshot(&self) -> SessionGrantsSnapshot {
+        self.grants
+            .lock()
+            .map(|map| SessionGrantsSnapshot {
+                screen_device_id: map.get(&SessionCapability::Screen).cloned(),
+                camera_device_id: map.get(&SessionCapability::Camera).cloned(),
+                mic_device_id: map.get(&SessionCapability::Mic).cloned(),
+                audio_device_id: map.get(&SessionCapability::Audio).cloned(),
+                storage_device_id: map.get(&SessionCapability::Storage).cloned(),
+            })
+            .unwrap_or_default()
+    }
+}
+
 pub struct ServiceState {
     pub device_id: String,
     pub device_name: String,
@@ -124,6 +207,7 @@ pub struct ServiceState {
     pub last_remote_clipboard: Arc<Mutex<Option<String>>>,
     pub clipboard_history: Arc<ClipboardHistoryStore>,
     pub pairing: Arc<PairingManager>,
+    pub trust_circle: Arc<TrustCircleManager>,
     pub sessions: Arc<SessionTokenStore>,
     pub transfers: Arc<TransferManager>,
     pub media_registry: MediaRegistry,
@@ -145,9 +229,8 @@ pub struct ServiceState {
     pub camera: Arc<CameraBridgeManager>,
     pub screen: Arc<ScreenStreamManager>,
     pub universal_control: Arc<UniversalControlManager>,
-    pub camera_session_granted: Arc<AtomicBool>,
-    pub mic_session_granted: Arc<AtomicBool>,
-    pub storage_session_granted: Arc<AtomicBool>,
+    pub session_grants: Arc<SessionGrantStore>,
+    pub connected_peers: Mutex<HashMap<String, usize>>,
     pub native_notify: bool,
 }
 
@@ -357,6 +440,7 @@ impl ServiceState {
         device_name: String,
         ws_port: u16,
         pairing: Arc<PairingManager>,
+        trust_circle: Arc<TrustCircleManager>,
         sessions: Arc<SessionTokenStore>,
         transfers: Arc<TransferManager>,
         media_registry: MediaRegistry,
@@ -390,6 +474,7 @@ impl ServiceState {
             last_remote_clipboard: Arc::new(Mutex::new(None)),
             clipboard_history: Arc::new(ClipboardHistoryStore::new()),
             pairing,
+            trust_circle,
             sessions,
             transfers,
             media_registry,
@@ -405,15 +490,14 @@ impl ServiceState {
             current_media: Arc::new(Mutex::new(None)),
             tv_media: Arc::new(Mutex::new(None)),
             tv_media_refresh: Arc::new(Notify::new()),
-            tv_voice: Arc::new(TvVoiceManager::new()),
+            tv_voice: Arc::new(TvVoiceManager::new_with_notify(true)),
             audio: Arc::new(AudioSinkManager::new()),
             mic: Arc::new(MicBridgeManager::new()),
             camera: Arc::new(CameraBridgeManager::new()),
             screen: Arc::new(ScreenStreamManager::new()),
             universal_control: Arc::new(UniversalControlManager::new()),
-            camera_session_granted: Arc::new(AtomicBool::new(false)),
-            mic_session_granted: Arc::new(AtomicBool::new(false)),
-            storage_session_granted: Arc::new(AtomicBool::new(false)),
+            session_grants: Arc::new(SessionGrantStore::default()),
+            connected_peers: Mutex::new(HashMap::new()),
             native_notify: true,
         }
     }
@@ -433,6 +517,12 @@ impl ServiceState {
         let (adb_tx, mut adb_rx) = mpsc::unbounded_channel();
         tokio::spawn(async move { while input_rx.recv().await.is_some() {} });
         tokio::spawn(async move { while adb_rx.recv().await.is_some() {} });
+        let trust_circle = Arc::new(TrustCircleManager::new_in_dir(
+            pairing.config_dir_path(),
+            &device_id,
+            &device_name,
+            &pairing.public_key_b64(),
+        ));
         Self {
             device_id,
             device_name,
@@ -445,6 +535,7 @@ impl ServiceState {
             last_remote_clipboard: Arc::new(Mutex::new(None)),
             clipboard_history: Arc::new(ClipboardHistoryStore::new()),
             pairing,
+            trust_circle,
             sessions,
             transfers,
             media_registry,
@@ -460,15 +551,14 @@ impl ServiceState {
             current_media: Arc::new(Mutex::new(None)),
             tv_media: Arc::new(Mutex::new(None)),
             tv_media_refresh: Arc::new(Notify::new()),
-            tv_voice: Arc::new(TvVoiceManager::new()),
+            tv_voice: Arc::new(TvVoiceManager::new_with_notify(false)),
             audio: Arc::new(AudioSinkManager::new()),
             mic: Arc::new(MicBridgeManager::new()),
             camera: Arc::new(CameraBridgeManager::new()),
             screen: Arc::new(ScreenStreamManager::new()),
             universal_control: Arc::new(UniversalControlManager::new()),
-            camera_session_granted: Arc::new(AtomicBool::new(false)),
-            mic_session_granted: Arc::new(AtomicBool::new(false)),
-            storage_session_granted: Arc::new(AtomicBool::new(false)),
+            session_grants: Arc::new(SessionGrantStore::default()),
+            connected_peers: Mutex::new(HashMap::new()),
             native_notify: false,
         }
     }
@@ -486,8 +576,15 @@ impl ServiceState {
         let (input_tx, input_rx) = mpsc::unbounded_channel();
         let (adb_tx, adb_rx) = mpsc::unbounded_channel();
         let (outbound_tx, _) = broadcast::channel(32);
+        let device_id = pairing.device_id();
+        let trust_circle = Arc::new(TrustCircleManager::new_in_dir(
+            pairing.config_dir_path(),
+            &device_id,
+            "Test-PC",
+            &pairing.public_key_b64(),
+        ));
         let state = Self {
-            device_id: pairing.device_id(),
+            device_id,
             device_name: "Test-PC".to_string(),
             ws_port: 0,
             display_backend: "headless".to_string(),
@@ -498,6 +595,7 @@ impl ServiceState {
             last_remote_clipboard: Arc::new(Mutex::new(None)),
             clipboard_history: Arc::new(ClipboardHistoryStore::new()),
             pairing,
+            trust_circle,
             sessions,
             transfers: Arc::new(TransferManager::new(
                 download_dir,
@@ -516,18 +614,103 @@ impl ServiceState {
             current_media: Arc::new(Mutex::new(None)),
             tv_media: Arc::new(Mutex::new(None)),
             tv_media_refresh: Arc::new(Notify::new()),
-            tv_voice: Arc::new(TvVoiceManager::new()),
+            tv_voice: Arc::new(TvVoiceManager::new_with_notify(false)),
             audio: Arc::new(AudioSinkManager::new()),
             mic: Arc::new(MicBridgeManager::new()),
             camera: Arc::new(CameraBridgeManager::new()),
             screen: Arc::new(ScreenStreamManager::new()),
             universal_control: Arc::new(UniversalControlManager::new()),
-            camera_session_granted: Arc::new(AtomicBool::new(false)),
-            mic_session_granted: Arc::new(AtomicBool::new(false)),
-            storage_session_granted: Arc::new(AtomicBool::new(false)),
+            session_grants: Arc::new(SessionGrantStore::default()),
+            connected_peers: Mutex::new(HashMap::new()),
             native_notify: false,
         };
         (state, input_rx, adb_rx)
+    }
+
+    pub fn on_peer_connected(&self, device_id: &str) {
+        if let Ok(mut map) = self.connected_peers.lock() {
+            *map.entry(device_id.to_string()).or_insert(0) += 1;
+        }
+    }
+
+    pub fn on_peer_disconnected(&self, device_id: &str) -> bool {
+        if let Ok(mut map) = self.connected_peers.lock() {
+            if let Some(count) = map.get_mut(device_id) {
+                if *count > 1 {
+                    *count -= 1;
+                    return false;
+                }
+                map.remove(device_id);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn connected_peer_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .connected_peers
+            .lock()
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default();
+        ids.sort();
+        ids
+    }
+
+    pub fn resolve_session_target(
+        &self,
+        explicit_device_id: Option<&str>,
+        preferred_type: Option<&str>,
+    ) -> Result<String, String> {
+        if let Some(raw) = explicit_device_id {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                if self.pairing.is_trusted(trimmed) {
+                    return Ok(trimmed.to_string());
+                }
+                return Err("Selected device is not paired/trusted".to_string());
+            }
+        }
+
+        let candidates: Vec<_> = self
+            .pairing
+            .list_peers()
+            .into_iter()
+            .filter(|p| {
+                preferred_type
+                    .map(|t| p.device_type.eq_ignore_ascii_case(t))
+                    .unwrap_or(true)
+            })
+            .collect();
+
+        let connected = self
+            .connected_peers
+            .lock()
+            .map(|m| m.keys().cloned().collect::<HashSet<String>>())
+            .unwrap_or_default();
+
+        let connected_matches: Vec<_> = candidates
+            .iter()
+            .filter(|p| connected.contains(&p.device_id))
+            .collect();
+        if connected_matches.len() == 1 {
+            return Ok(connected_matches[0].device_id.clone());
+        }
+        if connected_matches.len() > 1 {
+            return Err(
+                "Multiple paired devices are connected — select the specific target device in Ecosystem Hub first"
+                    .to_string(),
+            );
+        }
+
+        match candidates.len() {
+            1 => Ok(candidates[0].device_id.clone()),
+            0 => Err("No paired target device found — pair a device first".to_string()),
+            _ => Err(
+                "Multiple paired devices match — select the specific target device in Ecosystem Hub first"
+                    .to_string(),
+            ),
+        }
     }
 
     pub fn is_input_ready(&self) -> bool {
@@ -660,6 +843,8 @@ struct ConnectionAuth {
     negotiated_caps: Vec<String>,
     peer_app_version: Option<String>,
     authenticated_device_id: Option<String>,
+    counted_connected: bool,
+    skip_circle_syncs: usize,
     session_token: Option<String>,
     pre_auth_permit: Option<OwnedSemaphorePermit>,
     bulk_upload: Option<ActiveBulkUpload>,
@@ -690,6 +875,8 @@ impl ConnectionAuth {
                 negotiated_caps: baseline_v10_caps(),
                 peer_app_version: None,
                 authenticated_device_id: None,
+                counted_connected: false,
+                skip_circle_syncs: 0,
                 session_token: None,
                 pre_auth_permit,
                 bulk_upload: None,
@@ -705,7 +892,19 @@ impl ConnectionAuth {
         self.negotiated_caps.iter().any(|c| c == cap)
     }
 
-    fn mark_authenticated(&mut self, device_id: String, token: String) {
+    fn mark_authenticated(&mut self, state: &ServiceState, device_id: String, token: String) {
+        if self.counted_connected {
+            if let Some(prev) = self.authenticated_device_id.as_deref() {
+                if prev != device_id {
+                    state.on_peer_disconnected(prev);
+                    self.counted_connected = false;
+                }
+            }
+        }
+        if !self.counted_connected {
+            state.on_peer_connected(&device_id);
+            self.counted_connected = true;
+        }
         self.authenticated_device_id = Some(device_id);
         self.session_token = Some(token);
         // Release pre-auth slot immediately after successful authentication
@@ -797,6 +996,7 @@ async fn handle_connection(
             server_signature: server_sig,
             proto: Some(ProtocolVersion::CURRENT),
             caps: Some(auth.server_caps.clone()),
+            device_cert: state.trust_circle.certificate_for(&state.device_id),
             app_version: Some(app_version),
         },
     );
@@ -1238,10 +1438,15 @@ async fn handle_connection(
                                             break;
                                         }
 
-                                        // Permission Model v2: enforce per-capability consent or active PC-initiated session
+                                        // Permission Model v2: enforce permanent permission or per-device active PC session grant
                                         let stream_denied = match stream_kind.as_str() {
                                             "screen_out" => {
-                                                if !peer_perms.screen && !state.screen.is_active() {
+                                                if !peer_perms.screen
+                                                    && !state.session_grants.is_granted_to(
+                                                        SessionCapability::Screen,
+                                                        &authed_id,
+                                                    )
+                                                {
                                                     Some("permission_denied:screen")
                                                 } else {
                                                     None
@@ -1249,7 +1454,10 @@ async fn handle_connection(
                                             }
                                             "camera_in" => {
                                                 if !peer_perms.camera
-                                                    && !state.camera_session_granted.load(Ordering::SeqCst)
+                                                    && !state.session_grants.is_granted_to(
+                                                        SessionCapability::Camera,
+                                                        &authed_id,
+                                                    )
                                                 {
                                                     Some("permission_denied:camera")
                                                 } else {
@@ -1258,7 +1466,10 @@ async fn handle_connection(
                                             }
                                             "mic_in" => {
                                                 if !peer_perms.mic
-                                                    && !state.mic_session_granted.load(Ordering::SeqCst)
+                                                    && !state.session_grants.is_granted_to(
+                                                        SessionCapability::Mic,
+                                                        &authed_id,
+                                                    )
                                                 {
                                                     Some("permission_denied:mic")
                                                 } else {
@@ -1266,7 +1477,12 @@ async fn handle_connection(
                                                 }
                                             }
                                             "audio_out" => {
-                                                if !peer_perms.audio && !state.audio.status().active {
+                                                if !peer_perms.audio
+                                                    && !state.session_grants.is_granted_to(
+                                                        SessionCapability::Audio,
+                                                        &authed_id,
+                                                    )
+                                                {
                                                     Some("permission_denied:audio")
                                                 } else {
                                                     None
@@ -1611,7 +1827,9 @@ async fn handle_connection(
                 }
                 outbound = outbound_rx.recv(), if auth.bulk_upload.is_none() && auth.camera_in_gen.is_none() && auth.mic_in_gen.is_none() => {
                     if let Some(authed_id) = auth.authenticated_device_id.as_deref() {
-                        if !state.pairing.is_trusted(authed_id) {
+                        if !state.pairing.is_trusted(authed_id)
+                            || state.trust_circle.is_revoked(authed_id)
+                        {
                             break;
                         }
                         if let Ok(serialized) = outbound {
@@ -1621,6 +1839,13 @@ async fn handle_connection(
                                     .peer_permissions(authed_id)
                                     .map(|p| p.clipboard)
                                     .unwrap_or(false)
+                            } else if serialized.contains("\"trust_circle_sync\"") {
+                                if auth.skip_circle_syncs > 0 {
+                                    auth.skip_circle_syncs -= 1;
+                                    false
+                                } else {
+                                    auth.has_cap("trust_circle")
+                                }
                             } else {
                                 true
                             };
@@ -1657,6 +1882,9 @@ async fn handle_connection(
         state.sessions.revoke(&token);
     }
     if let Some(authed_id) = auth.authenticated_device_id.as_deref() {
+        if auth.counted_connected && state.on_peer_disconnected(authed_id) {
+            state.session_grants.revoke_for_device(authed_id);
+        }
         // Hardened casting: revoke cast tokens tied to this peer when its control socket closes
         state.media_registry.revoke_for_device(authed_id);
     }
@@ -1680,46 +1908,118 @@ async fn process_envelope_async(
     };
 
     match envelope.event {
-        EcosystemEvent::AuthResponse { signature } => {
-            let reply = match state.pairing.verify_trusted_peer_signature(
-                &source_device_id,
-                &channel_binding,
-                &signature,
-            ) {
-                Ok(peer) => {
-                    if let Some(prev) = auth.session_token.take() {
-                        state.sessions.revoke(&prev);
-                    }
-                    let token = state.sessions.issue(&peer.device_id);
-                    auth.mark_authenticated(peer.device_id.clone(), token.clone());
-                    state
-                        .pairing
-                        .update_peer_app_version(&peer.device_id, auth.peer_app_version.clone());
-                    println!(
-                        "[Ecosystem][Auth] Mutually authenticated peer: {} ({}, proto {}.{}, caps {:?})",
-                        peer.device_name,
-                        peer.device_id,
-                        auth.negotiated_proto.major,
-                        auth.negotiated_proto.minor,
-                        auth.negotiated_caps
-                    );
-                    EcosystemEvent::AuthResult {
-                        authenticated: true,
-                        session_token: Some(token),
-                        negotiated_caps: Some(auth.negotiated_caps.clone()),
-                        reason: None,
-                    }
+        EcosystemEvent::AuthResponse {
+            signature,
+            device_cert,
+        } => {
+            let reply = if state.trust_circle.is_revoked(&source_device_id) {
+                state.pairing.revoke_peer(&source_device_id);
+                state.sessions.revoke_device(&source_device_id);
+                state.media_registry.revoke_for_device(&source_device_id);
+                state.session_grants.revoke_for_device(&source_device_id);
+                eprintln!(
+                    "[Ecosystem][Auth] Blocked revoked Trust Circle peer {}",
+                    source_device_id
+                );
+                EcosystemEvent::AuthResult {
+                    authenticated: false,
+                    session_token: None,
+                    negotiated_caps: None,
+                    reason: Some("Device revoked by Trust Circle CRL".to_string()),
                 }
-                Err(reason) => {
-                    eprintln!(
-                        "[Ecosystem][Auth] Rejected auth_response from {}: {}",
-                        source_device_id, reason
-                    );
-                    EcosystemEvent::AuthResult {
-                        authenticated: false,
-                        session_token: None,
-                        negotiated_caps: None,
-                        reason: Some(reason),
+            } else {
+                let auth_outcome = match state.pairing.verify_trusted_peer_signature(
+                    &source_device_id,
+                    &channel_binding,
+                    &signature,
+                ) {
+                    Ok(peer) => {
+                        if let Some(ref cert) = device_cert {
+                            let _ = state
+                                .trust_circle
+                                .verify_peer_certificate(cert, &source_device_id);
+                        }
+                        Ok((peer, false))
+                    }
+                    Err(pair_err) => {
+                        if let Some(cert) = device_cert {
+                            match state
+                                .trust_circle
+                                .verify_peer_certificate(&cert, &source_device_id)
+                            {
+                                Ok(()) => match verify_ed25519_signature(
+                                    &cert.device_pubkey,
+                                    &channel_binding,
+                                    &signature,
+                                ) {
+                                    Ok(_) => Ok((
+                                        state.pairing.admit_circle_peer(
+                                            cert.device_id,
+                                            cert.device_name,
+                                            cert.device_type,
+                                            cert.device_pubkey,
+                                            timestamp,
+                                            auth.peer_app_version.clone(),
+                                        ),
+                                        true,
+                                    )),
+                                    Err(sig_err) => Err(sig_err),
+                                },
+                                Err(cert_err) => Err(cert_err),
+                            }
+                        } else {
+                            Err(pair_err)
+                        }
+                    }
+                };
+
+                match auth_outcome {
+                    Ok((peer, via_circle)) => {
+                        if let Some(prev) = auth.session_token.take() {
+                            state.sessions.revoke(&prev);
+                        }
+                        let token = state.sessions.issue(&peer.device_id);
+                        auth.mark_authenticated(state, peer.device_id.clone(), token.clone());
+                        state
+                            .pairing
+                            .update_peer_app_version(&peer.device_id, auth.peer_app_version.clone());
+                        if via_circle {
+                            println!(
+                                "[Ecosystem][Auth] Authenticated peer via Trust Circle certificate: {} ({}, proto {}.{}, caps {:?})",
+                                peer.device_name,
+                                peer.device_id,
+                                auth.negotiated_proto.major,
+                                auth.negotiated_proto.minor,
+                                auth.negotiated_caps
+                            );
+                        } else {
+                            println!(
+                                "[Ecosystem][Auth] Mutually authenticated peer: {} ({}, proto {}.{}, caps {:?})",
+                                peer.device_name,
+                                peer.device_id,
+                                auth.negotiated_proto.major,
+                                auth.negotiated_proto.minor,
+                                auth.negotiated_caps
+                            );
+                        }
+                        EcosystemEvent::AuthResult {
+                            authenticated: true,
+                            session_token: Some(token),
+                            negotiated_caps: Some(auth.negotiated_caps.clone()),
+                            reason: None,
+                        }
+                    }
+                    Err(reason) => {
+                        eprintln!(
+                            "[Ecosystem][Auth] Rejected auth_response from {}: {}",
+                            source_device_id, reason
+                        );
+                        EcosystemEvent::AuthResult {
+                            authenticated: false,
+                            session_token: None,
+                            negotiated_caps: None,
+                            reason: Some(reason),
+                        }
                     }
                 }
             };
@@ -1751,6 +2051,7 @@ async fn process_envelope_async(
                                 public_key: None,
                                 session_token: None,
                                 negotiated_caps: None,
+                                trust_circle_sync: None,
                                 reason: Some(reason),
                             },
                         )
@@ -1780,6 +2081,7 @@ async fn process_envelope_async(
                                 public_key: None,
                                 session_token: None,
                                 negotiated_caps: None,
+                                trust_circle_sync: None,
                                 reason: Some("Pairing denied by user on PC".to_string()),
                             },
                         )
@@ -1796,6 +2098,7 @@ async fn process_envelope_async(
                                 public_key: None,
                                 session_token: None,
                                 negotiated_caps: None,
+                                trust_circle_sync: None,
                                 reason: Some("Pairing confirmation timed out on PC".to_string()),
                             },
                         )
@@ -1814,11 +2117,42 @@ async fn process_envelope_async(
                 granted_perms,
                 auth.peer_app_version.clone(),
             );
+            let _cert = state.trust_circle.issue_certificate(
+                &peer.device_id,
+                &peer.device_name,
+                &peer.device_type,
+                &peer.public_key,
+            );
+            let circle_sync = state.trust_circle.build_sync_payload();
+            if let Ok(certs_val) = circle_sync
+                .certificates
+                .iter()
+                .map(serde_json::to_value)
+                .collect::<Result<Vec<_>, _>>()
+            {
+                let gossip = WireEnvelope::new(
+                    state.device_id.clone(),
+                    EcosystemEvent::TrustCircleSync {
+                        circle_id: circle_sync.circle_id.clone(),
+                        circle_pubkey: circle_sync.circle_pubkey.clone(),
+                        certificates: certs_val,
+                        crl_version: circle_sync.crl_version,
+                        revoked_device_ids: circle_sync.revoked_device_ids.clone(),
+                        crl_signature: circle_sync.crl_signature.clone(),
+                    },
+                );
+                if let Ok(json) = serde_json::to_string(&gossip) {
+                    if state.outbound_tx.send(json).is_ok() {
+                        auth.skip_circle_syncs += 1;
+                    }
+                }
+            }
+
             if let Some(prev) = auth.session_token.take() {
                 state.sessions.revoke(&prev);
             }
             let token = state.sessions.issue(&peer.device_id);
-            auth.mark_authenticated(peer.device_id.clone(), token.clone());
+            auth.mark_authenticated(state, peer.device_id.clone(), token.clone());
             println!(
                 "[Ecosystem] Approved & paired peer: {} ({}, fp: {})",
                 peer.device_name, peer.device_id, peer.fingerprint
@@ -1831,6 +2165,7 @@ async fn process_envelope_async(
                         public_key: Some(state.pairing.public_key_b64()),
                         session_token: Some(token),
                         negotiated_caps: Some(auth.negotiated_caps.clone()),
+                        trust_circle_sync: Some(circle_sync),
                         reason: None,
                     },
                 )
@@ -1891,10 +2226,25 @@ async fn process_envelope_async(
                 | EcosystemEvent::TextInput { .. }
                 | EcosystemEvent::KeyAction { .. }
                 | EcosystemEvent::LaunchApp { .. }
-                | EcosystemEvent::RemotePointer { .. }
-                | EcosystemEvent::TvVoiceSearch { .. } => {
+                | EcosystemEvent::RemotePointer { .. } => {
                     if !perms.input {
                         Some("permission_denied:input")
+                    } else {
+                        None
+                    }
+                }
+                EcosystemEvent::TvVoiceSearch {
+                    ref action,
+                    ref mic_source,
+                    ..
+                } => {
+                    if !perms.input {
+                        Some("permission_denied:input")
+                    } else if (action == "start_pc_mic"
+                        || (action == "listen" && mic_source.as_deref() == Some("pc")))
+                        && !perms.mic
+                    {
+                        Some("permission_denied:mic")
                     } else {
                         None
                     }
@@ -1922,15 +2272,29 @@ async fn process_envelope_async(
                         None
                     }
                 }
-                EcosystemEvent::DisplayStreamControl { action, .. } if action == "start" => {
-                    if !perms.screen {
+                EcosystemEvent::DisplayStreamControl { ref action, .. } => {
+                    if action == "start" {
+                        if !perms.screen {
+                            Some("permission_denied:screen")
+                        } else {
+                            None
+                        }
+                    } else if !perms.screen
+                        && !state
+                            .session_grants
+                            .is_granted_to(SessionCapability::Screen, &source_device_id)
+                    {
                         Some("permission_denied:screen")
                     } else {
                         None
                     }
                 }
                 EcosystemEvent::CameraCapture { .. } => {
-                    if !perms.camera && !state.camera_session_granted.load(Ordering::SeqCst) {
+                    if !perms.camera
+                        && !state
+                            .session_grants
+                            .is_granted_to(SessionCapability::Camera, &source_device_id)
+                    {
                         Some("permission_denied:camera")
                     } else {
                         None
@@ -1938,7 +2302,11 @@ async fn process_envelope_async(
                 }
                 EcosystemEvent::StorageListRequest { .. }
                 | EcosystemEvent::StorageListResponse { .. } => {
-                    if !perms.storage && !state.storage_session_granted.load(Ordering::SeqCst) {
+                    if !perms.storage
+                        && !state
+                            .session_grants
+                            .is_granted_to(SessionCapability::Storage, &source_device_id)
+                    {
                         Some("permission_denied:storage")
                     } else {
                         None
@@ -2335,6 +2703,11 @@ async fn process_envelope_async(
                                 }
                             }
                         }
+                        if !state.camera.status().active {
+                            state
+                                .session_grants
+                                .revoke_if_owner(SessionCapability::Camera, &source_device_id);
+                        }
                     } else {
                         let _ = state.outbound_tx.send(raw_json.to_string());
                     }
@@ -2379,6 +2752,7 @@ async fn process_envelope_async(
                             rms_db,
                             app_hint,
                             message,
+                            perms.mic,
                             state.device_id.clone(),
                             state.outbound_tx.clone(),
                             state.adb_tx.clone(),
@@ -2386,12 +2760,156 @@ async fn process_envelope_async(
                         .await;
                 }
 
+                EcosystemEvent::TrustCircleSync {
+                    circle_id,
+                    circle_pubkey,
+                    certificates,
+                    crl_version,
+                    revoked_device_ids,
+                    crl_signature,
+                } => {
+                    let parsed_certs: Vec<crate::trust_circle::DeviceCertificate> = certificates
+                        .into_iter()
+                        .filter_map(|v| serde_json::from_value(v).ok())
+                        .collect();
+                    let payload = TrustCircleSyncPayload {
+                        circle_id,
+                        circle_pubkey,
+                        certificates: parsed_certs,
+                        crl_version,
+                        revoked_device_ids,
+                        crl_signature,
+                    };
+                    match state.trust_circle.apply_incoming_sync(&payload) {
+                        Ok((revoked, changed)) => {
+                            for rev_id in &revoked {
+                                state.pairing.revoke_peer(rev_id);
+                                state.sessions.revoke_device(rev_id);
+                                state.media_registry.revoke_for_device(rev_id);
+                                state.session_grants.revoke_for_device(rev_id);
+                            }
+                            if changed && state.outbound_tx.send(raw_json.to_string()).is_ok() {
+                                auth.skip_circle_syncs += 1;
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[Ecosystem][TrustCircle] Rejected trust_circle_sync from {}: {}",
+                                source_device_id, err
+                            );
+                        }
+                    }
+                }
+
+                EcosystemEvent::MediaState {
+                    player,
+                    status,
+                    title,
+                    artist,
+                    album,
+                    volume,
+                    can_next,
+                    can_prev,
+                    target,
+                    package_name,
+                    position_ms,
+                    muted,
+                } => {
+                    if target.as_deref() == Some("tv") {
+                        let is_volume_only = player == "Android TV"
+                            && status == "stopped"
+                            && title.is_empty();
+                        let merged_event = {
+                            let mut guard = state.tv_media.lock().ok();
+                            if is_volume_only {
+                                if let Some(ref mut existing) = guard.as_deref_mut().and_then(|o| o.as_mut()) {
+                                    if let Some(v) = volume {
+                                        let clamped = v.clamp(0.0, 1.0);
+                                        existing.volume = Some(clamped);
+                                        if let Some(max_v) = existing.volume_max {
+                                            existing.volume_index =
+                                                Some((clamped * max_v as f32).round() as u32);
+                                        }
+                                    }
+                                    if let Some(m) = muted {
+                                        existing.muted = m;
+                                    }
+                                    Some(EcosystemEvent::MediaState {
+                                        player: existing.player.clone(),
+                                        status: existing.status.clone(),
+                                        title: existing.title.clone(),
+                                        artist: existing.artist.clone(),
+                                        album: existing.album.clone(),
+                                        volume: existing.volume,
+                                        can_next: Some(existing.can_next),
+                                        can_prev: Some(existing.can_prev),
+                                        target: Some("tv".to_string()),
+                                        package_name: existing.package_name.clone(),
+                                        position_ms: existing.position_ms,
+                                        muted: Some(existing.muted),
+                                    })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                if let Some(ref mut slot) = guard.as_deref_mut() {
+                                    **slot = Some(TvMediaStateInfo {
+                                        target: "tv".to_string(),
+                                        player: player.clone(),
+                                        package_name: package_name.clone(),
+                                        status: status.clone(),
+                                        title: title.clone(),
+                                        artist: artist.clone(),
+                                        album: album.clone(),
+                                        volume: volume.map(|v| v.clamp(0.0, 1.0)),
+                                        volume_index: None,
+                                        volume_max: Some(100),
+                                        muted: muted.unwrap_or(false),
+                                        position_ms,
+                                        can_next: can_next.unwrap_or(true),
+                                        can_prev: can_prev.unwrap_or(true),
+                                    });
+                                }
+                                None
+                            }
+                        };
+                        if let Some(ev) = merged_event {
+                            let env = WireEnvelope::new(state.device_id.clone(), ev);
+                            if let Ok(serialized) = serde_json::to_string(&env) {
+                                let _ = state.outbound_tx.send(serialized);
+                            }
+                        } else {
+                            if let Ok(mut guard) = state.tv_media.lock() {
+                                if guard.is_none() && is_volume_only {
+                                    *guard = Some(TvMediaStateInfo {
+                                        target: "tv".to_string(),
+                                        player,
+                                        package_name,
+                                        status,
+                                        title,
+                                        artist,
+                                        album,
+                                        volume: volume.map(|v| v.clamp(0.0, 1.0)),
+                                        volume_index: volume.map(|v| (v.clamp(0.0, 1.0) * 100.0).round() as u32),
+                                        volume_max: Some(100),
+                                        muted: muted.unwrap_or(false),
+                                        position_ms,
+                                        can_next: can_next.unwrap_or(false),
+                                        can_prev: can_prev.unwrap_or(false),
+                                    });
+                                }
+                            }
+                            let _ = state.outbound_tx.send(raw_json.to_string());
+                        }
+                    } else {
+                        let _ = state.outbound_tx.send(raw_json.to_string());
+                    }
+                }
+
                 EcosystemEvent::RemotePointer { .. }
                 | EcosystemEvent::DeviceQuickAction { .. }
                 | EcosystemEvent::StorageListRequest { .. }
-                | EcosystemEvent::TrustCircleSync { .. }
                 | EcosystemEvent::NotificationAction { .. }
-                | EcosystemEvent::MediaState { .. }
                 | EcosystemEvent::AudioStreamControl { .. }
                 | EcosystemEvent::MicStreamControl { .. }
                 | EcosystemEvent::CameraStreamControl { .. }
@@ -2409,6 +2927,7 @@ async fn process_envelope_async(
                         state.screen.start(fps, quality);
                     } else {
                         state.screen.stop();
+                        state.session_grants.revoke(SessionCapability::Screen);
                     }
                 }
 
@@ -2824,6 +3343,7 @@ mod tests {
                 "phone-xfer",
                 EcosystemEvent::AuthResponse {
                     signature: BASE64.encode(client_key.sign(bch1.channel_binding()).to_bytes()),
+                    device_cert: None,
                 },
             );
             send_enc(&mut bulk1, &mut bch1, &auth_env).await;
@@ -2871,6 +3391,7 @@ mod tests {
             "phone-xfer",
             EcosystemEvent::AuthResponse {
                 signature: BASE64.encode(client_key.sign(bch2.channel_binding()).to_bytes()),
+                device_cert: None,
             },
         );
         send_enc(&mut bulk2, &mut bch2, &auth_env2).await;
@@ -2939,5 +3460,631 @@ mod tests {
         assert!(format!("{:?}", err).contains("403"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn pair_test_peer(
+        addr: SocketAddr,
+        device_id: &str,
+        device_name: &str,
+        device_type: &str,
+        pin: &str,
+    ) -> (
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        SecureChannel,
+        SigningKey,
+    ) {
+        let client_key = SigningKey::generate(&mut OsRng);
+        let pub_b64 = BASE64.encode(client_key.verifying_key().to_bytes());
+        let (mut ws, _) = connect_async(format!("ws://{}/", addr)).await.unwrap();
+        let mut ch = client_handshake_v11(
+            &mut ws,
+            device_id,
+            vec!["input".into(), "storage_browser".into(), "tv_voice_search".into()],
+        )
+        .await;
+        let pair_req = WireEnvelope::new(
+            device_id,
+            EcosystemEvent::PairRequest {
+                pin: pin.to_string(),
+                device_name: device_name.into(),
+                device_type: device_type.into(),
+                public_key: pub_b64,
+                signature: BASE64.encode(client_key.sign(ch.channel_binding()).to_bytes()),
+            },
+        );
+        send_enc(&mut ws, &mut ch, &pair_req).await;
+        let pair_resp = recv_enc(&mut ws, &mut ch).await;
+        assert!(matches!(
+            pair_resp.event,
+            EcosystemEvent::PairResponse { accepted: true, .. }
+        ));
+        (ws, ch, client_key)
+    }
+
+    async fn auth_test_peer(
+        addr: SocketAddr,
+        device_id: &str,
+        client_key: &SigningKey,
+    ) -> (
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        SecureChannel,
+    ) {
+        let (mut ws, _) = connect_async(format!("ws://{}/", addr)).await.unwrap();
+        let mut ch = client_handshake_v11(
+            &mut ws,
+            device_id,
+            vec!["input".into(), "storage_browser".into(), "tv_voice_search".into()],
+        )
+        .await;
+        let auth_env = WireEnvelope::new(
+            device_id,
+            EcosystemEvent::AuthResponse {
+                signature: BASE64.encode(client_key.sign(ch.channel_binding()).to_bytes()),
+                device_cert: None,
+            },
+        );
+        send_enc(&mut ws, &mut ch, &auth_env).await;
+        let res = recv_enc(&mut ws, &mut ch).await;
+        assert!(matches!(
+            res.event,
+            EcosystemEvent::AuthResult { authenticated: true, .. }
+        ));
+        (ws, ch)
+    }
+
+    #[tokio::test]
+    async fn session_grant_store_is_device_scoped_and_revokes_cleanly() {
+        let (state, _input_rx, _adb_rx, dir) = test_state();
+        state.pairing.set_require_confirmation(false);
+        let pin = state.pairing.enable_pairing_mode(120);
+        let k1 = SigningKey::generate(&mut OsRng);
+        let k2 = SigningKey::generate(&mut OsRng);
+        state.pairing.commit_paired_peer(
+            "phone-1".into(),
+            "Pixel 1".into(),
+            "phone".into(),
+            BASE64.encode(k1.verifying_key().to_bytes()),
+            "fp1".into(),
+            1,
+            crate::pairing::PeerPermissions::default(),
+            None,
+        );
+        state.pairing.commit_paired_peer(
+            "phone-2".into(),
+            "Pixel 2".into(),
+            "phone".into(),
+            BASE64.encode(k2.verifying_key().to_bytes()),
+            "fp2".into(),
+            2,
+            crate::pairing::PeerPermissions::default(),
+            None,
+        );
+        let _ = pin;
+
+        // With 2 offline paired phones and no explicit ID, resolution refuses ambiguity
+        assert!(state.resolve_session_target(None, Some("phone")).is_err());
+        // With 1 connected phone, auto-resolves unambiguously
+        state.on_peer_connected("phone-1");
+        assert_eq!(
+            state.resolve_session_target(None, Some("phone")).as_deref(),
+            Ok("phone-1")
+        );
+        // Explicit selection wins
+        assert_eq!(
+            state
+                .resolve_session_target(Some("phone-2"), Some("phone"))
+                .as_deref(),
+            Ok("phone-2")
+        );
+        // Unknown explicit peer is rejected
+        assert!(state
+            .resolve_session_target(Some("unknown"), Some("phone"))
+            .is_err());
+
+        // Per-device session grant isolation + owner-checked revocation
+        state.session_grants.grant(SessionCapability::Camera, "phone-1");
+        state.session_grants.grant(SessionCapability::Mic, "phone-2");
+        assert!(state
+            .session_grants
+            .is_granted_to(SessionCapability::Camera, "phone-1"));
+        assert!(!state
+            .session_grants
+            .is_granted_to(SessionCapability::Camera, "phone-2"));
+        state
+            .session_grants
+            .revoke_if_owner(SessionCapability::Camera, "phone-2");
+        assert!(state
+            .session_grants
+            .is_granted_to(SessionCapability::Camera, "phone-1"));
+
+        state.on_peer_connected("phone-1"); // refcount = 2
+        assert!(!state.on_peer_disconnected("phone-1"));
+        assert!(state.on_peer_disconnected("phone-1"));
+        state.session_grants.revoke_for_device("phone-1");
+        assert!(!state
+            .session_grants
+            .is_granted_to(SessionCapability::Camera, "phone-1"));
+        assert!(state
+            .session_grants
+            .is_granted_to(SessionCapability::Mic, "phone-2"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_grant_for_peer_a_blocks_peer_b_on_all_streams_and_storage() {
+        let (state, _input_rx, _adb_rx, dir) = test_state();
+        state.pairing.set_require_confirmation(false);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            loop {
+                if let Ok((stream, peer_addr)) = listener.accept().await {
+                    let st = Arc::clone(&server_state);
+                    tokio::spawn(async move {
+                        let _ = handle_connection(stream, peer_addr, st, None).await;
+                    });
+                }
+            }
+        });
+
+        let pin_a = state.pairing.enable_pairing_mode(120);
+        let (mut ws_a, mut ch_a, key_a) =
+            pair_test_peer(addr, "phone-a", "Pixel A", "phone", &pin_a).await;
+        let pin_b = state.pairing.enable_pairing_mode(120);
+        let (mut ws_b, mut ch_b, key_b) =
+            pair_test_peer(addr, "phone-b", "Pixel B", "phone", &pin_b).await;
+
+        // Simulate global screen active while session grants belong strictly to phone-a
+        state.screen.set_active_for_test(true);
+        state.session_grants.grant(SessionCapability::Screen, "phone-a");
+        state.session_grants.grant(SessionCapability::Camera, "phone-a");
+        state.session_grants.grant(SessionCapability::Mic, "phone-a");
+        state.session_grants.grant(SessionCapability::Audio, "phone-a");
+        state.session_grants.grant(SessionCapability::Storage, "phone-a");
+
+        for (seq_idx, kind) in ["screen_out", "camera_in", "mic_in", "audio_out"]
+            .iter()
+            .enumerate()
+        {
+            // Each denied stream_open closes that socket intentionally, so connect fresh per stream check
+            let (mut sb, mut sc) = auth_test_peer(addr, "phone-b", &key_b).await;
+            let mut req = WireEnvelope::new(
+                "phone-b",
+                EcosystemEvent::StreamOpen {
+                    stream_kind: (*kind).to_string(),
+                    sample_rate: None,
+                    channels: None,
+                    width: None,
+                    height: None,
+                    fps: None,
+                    rotation: None,
+                    mirror: None,
+                    token: None,
+                    codec: None,
+                },
+            );
+            req.seq = Some((seq_idx + 1) as u64);
+            send_enc(&mut sb, &mut sc, &req).await;
+            let resp = recv_enc(&mut sb, &mut sc).await;
+            let expected_reason = match *kind {
+                "screen_out" => "permission_denied:screen",
+                "camera_in" => "permission_denied:camera",
+                "mic_in" => "permission_denied:mic",
+                _ => "permission_denied:audio",
+            };
+            assert!(
+                matches!(
+                    resp.event,
+                    EcosystemEvent::Error { ref code, ref message, .. }
+                        if code == E_FORBIDDEN && message == expected_reason
+                ),
+                "peer B must not attach to {}, got {:?}",
+                kind,
+                resp.event
+            );
+        }
+
+        // Peer B must also be blocked from Peer A's temporary storage & screen stop controls
+        let mut st_req_b = WireEnvelope::new(
+            "phone-b",
+            EcosystemEvent::StorageListRequest {
+                request_id: "req-b".into(),
+                action: "list".into(),
+                folder: "camera".into(),
+                rel_path: None,
+                limit: Some(10),
+            },
+        );
+        st_req_b.seq = Some(50);
+        send_enc(&mut ws_b, &mut ch_b, &st_req_b).await;
+        let st_resp_b = recv_enc(&mut ws_b, &mut ch_b).await;
+        assert!(matches!(
+            st_resp_b.event,
+            EcosystemEvent::Ack { ref status, error: Some(ref err), .. }
+                if status == "error" && err == "permission_denied:storage"
+        ));
+
+        let mut stop_screen_b = WireEnvelope::new(
+            "phone-b",
+            EcosystemEvent::DisplayStreamControl {
+                action: "stop".into(),
+                fps: 30,
+                quality: 75,
+                codec: None,
+            },
+        );
+        stop_screen_b.seq = Some(51);
+        send_enc(&mut ws_b, &mut ch_b, &stop_screen_b).await;
+        let stop_screen_resp_b = recv_enc(&mut ws_b, &mut ch_b).await;
+        assert!(matches!(
+            stop_screen_resp_b.event,
+            EcosystemEvent::Ack { ref status, error: Some(ref err), .. }
+                if status == "error" && err == "permission_denied:screen"
+        ));
+
+        // Peer A (the bound grantee) IS permitted for both storage and mic_in stream
+        let mut st_req_a = WireEnvelope::new(
+            "phone-a",
+            EcosystemEvent::StorageListRequest {
+                request_id: "req-a".into(),
+                action: "list".into(),
+                folder: "camera".into(),
+                rel_path: None,
+                limit: Some(10),
+            },
+        );
+        st_req_a.seq = Some(60);
+        send_enc(&mut ws_a, &mut ch_a, &st_req_a).await;
+        let st_resp_a = recv_enc(&mut ws_a, &mut ch_a).await;
+        assert!(matches!(
+            st_resp_a.event,
+            EcosystemEvent::Ack { ref status, .. } if status == "ok"
+        ));
+
+        let (mut sa, mut ca) = auth_test_peer(addr, "phone-a", &key_a).await;
+        let mut mic_open_a = WireEnvelope::new(
+            "phone-a",
+            EcosystemEvent::StreamOpen {
+                stream_kind: "mic_in".into(),
+                sample_rate: None,
+                channels: None,
+                width: None,
+                height: None,
+                fps: None,
+                rotation: None,
+                mirror: None,
+                token: None,
+                codec: None,
+            },
+        );
+        mic_open_a.seq = Some(61);
+        send_enc(&mut sa, &mut ca, &mic_open_a).await;
+        let mic_resp_a = recv_enc(&mut sa, &mut ca).await;
+        assert!(matches!(
+            mic_resp_a.event,
+            EcosystemEvent::Ack { ref status, .. } if status == "ok"
+        ));
+
+        state.mic.end_incoming_stream();
+        state.screen.set_active_for_test(false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tv_voice_search_pc_mic_requires_mic_permission() {
+        let (state, _input_rx, _adb_rx, dir) = test_state();
+        state.pairing.set_require_confirmation(false);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            loop {
+                if let Ok((stream, peer_addr)) = listener.accept().await {
+                    let st = Arc::clone(&server_state);
+                    tokio::spawn(async move {
+                        let _ = handle_connection(stream, peer_addr, st, None).await;
+                    });
+                }
+            }
+        });
+
+        let pin = state.pairing.enable_pairing_mode(120);
+        let (mut ws, mut ch, _key) =
+            pair_test_peer(addr, "phone-v", "Pixel V", "phone", &pin).await;
+
+        // Default paired phone has input=true, mic=false
+        for (idx, (action, mic_source)) in [
+            ("start_pc_mic", None),
+            ("listen", Some("pc")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut req = WireEnvelope::new(
+                "phone-v",
+                EcosystemEvent::TvVoiceSearch {
+                    action: action.into(),
+                    session_id: None,
+                    query: None,
+                    language: None,
+                    mic_source: mic_source.map(str::to_string),
+                    rms_db: None,
+                    audio_pcm_b64: None,
+                    sample_rate: None,
+                    app_hint: None,
+                    message: None,
+                },
+            );
+            req.seq = Some((idx + 1) as u64);
+            send_enc(&mut ws, &mut ch, &req).await;
+            let resp = recv_enc(&mut ws, &mut ch).await;
+            assert!(
+                matches!(
+                    resp.event,
+                    EcosystemEvent::Ack { ref status, error: Some(ref err), .. }
+                        if status == "error" && err == "permission_denied:mic"
+                ),
+                "action={} without mic perm must fail, got {:?}",
+                action,
+                resp.event
+            );
+        }
+
+        // Sending a phone-recognized transcript ("submit") only requires input permission
+        let mut submit_req = WireEnvelope::new(
+            "phone-v",
+            EcosystemEvent::TvVoiceSearch {
+                action: "submit".into(),
+                session_id: None,
+                query: Some("test documentary".into()),
+                language: None,
+                mic_source: Some("phone".into()),
+                rms_db: Some(-18.0),
+                audio_pcm_b64: None,
+                sample_rate: None,
+                app_hint: None,
+                message: None,
+            },
+        );
+        submit_req.seq = Some(3);
+        send_enc(&mut ws, &mut ch, &submit_req).await;
+        let submit_resp = recv_enc(&mut ws, &mut ch).await;
+        assert!(matches!(
+            submit_resp.event,
+            EcosystemEvent::Ack { ref status, .. } if status == "ok"
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn trust_circle_certificate_authenticates_unpaired_peer_with_least_privilege() {
+        let (state, _input_rx, _adb_rx, dir) = test_state();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            loop {
+                if let Ok((stream, peer_addr)) = listener.accept().await {
+                    let st = Arc::clone(&server_state);
+                    tokio::spawn(async move {
+                        let _ = handle_connection(stream, peer_addr, st, None).await;
+                    });
+                }
+            }
+        });
+
+        let client_key = SigningKey::generate(&mut OsRng);
+        let pub_b64 = BASE64.encode(client_key.verifying_key().to_bytes());
+        // Issue circle cert without calling commit_paired_peer!
+        let cert = state.trust_circle.issue_certificate(
+            "phone-circle-1",
+            "Circle Pixel",
+            "phone",
+            &pub_b64,
+        );
+        assert!(!state.pairing.is_trusted("phone-circle-1"));
+
+        let (mut ws, _) = connect_async(format!("ws://{}/", addr)).await.unwrap();
+        let _beacon = ws.next().await.unwrap().unwrap();
+        let chal_env: WireEnvelope =
+            serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        let (srv_nonce, srv_eph_pub, srv_pub_b64, srv_hh, srv_cert) = match chal_env.event {
+            EcosystemEvent::AuthChallenge {
+                nonce,
+                ephemeral_pubkey,
+                server_pubkey,
+                proto,
+                caps,
+                device_cert,
+                ..
+            } => (
+                BASE64.decode(nonce).unwrap(),
+                BASE64.decode(ephemeral_pubkey).unwrap(),
+                server_pubkey,
+                hello_caps_hash(proto.unwrap(), &caps.unwrap()),
+                device_cert.expect("server must present its circle certificate"),
+            ),
+            other => panic!("expected auth_challenge, got {:?}", other),
+        };
+        assert_eq!(srv_cert.circle_pubkey, state.trust_circle.circle_pubkey());
+        assert_eq!(srv_cert.device_id, state.device_id);
+
+        let cli_eph = EphemeralKeypair::generate();
+        let cli_nonce = generate_challenge_nonce();
+        let caps = vec!["input".to_string(), "trust_circle".to_string()];
+        let cli_hh = hello_caps_hash(ProtocolVersion::CURRENT, &caps);
+        let kex = WireEnvelope::new(
+            "phone-circle-1",
+            EcosystemEvent::KeyExchange {
+                ephemeral_pubkey: cli_eph.public_b64(),
+                client_nonce: BASE64.encode(cli_nonce),
+                proto: Some(ProtocolVersion::CURRENT),
+                caps: Some(caps),
+                app_version: Some("1.7.0".into()),
+            },
+        );
+        ws.send(Message::Text(serde_json::to_string(&kex).unwrap()))
+            .await
+            .unwrap();
+        let srv_ed_pub: [u8; 32] = BASE64.decode(&srv_pub_b64).unwrap().try_into().unwrap();
+        let mut ch = cli_eph
+            .derive_channel(
+                false,
+                &chal_env.device_id,
+                &srv_ed_pub,
+                &srv_nonce.try_into().unwrap(),
+                &cli_nonce,
+                &srv_eph_pub.try_into().unwrap(),
+                Some(&srv_hh),
+                Some(&cli_hh),
+            )
+            .unwrap();
+
+        let auth_env = WireEnvelope::new(
+            "phone-circle-1",
+            EcosystemEvent::AuthResponse {
+                signature: BASE64.encode(client_key.sign(ch.channel_binding()).to_bytes()),
+                device_cert: Some(cert),
+            },
+        );
+        send_enc(&mut ws, &mut ch, &auth_env).await;
+        let auth_res = recv_enc(&mut ws, &mut ch).await;
+        assert!(matches!(
+            auth_res.event,
+            EcosystemEvent::AuthResult { authenticated: true, .. }
+        ));
+
+        let admitted = state
+            .pairing
+            .peer_permissions("phone-circle-1")
+            .expect("circle peer admitted with default least-privilege perms");
+        assert!(!admitted.screen && !admitted.camera && !admitted.mic && !admitted.storage);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn trust_circle_crl_revocation_blocks_certificate_and_pairwise_auth() {
+        let (state, _input_rx, _adb_rx, dir) = test_state();
+        state.pairing.set_require_confirmation(false);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            loop {
+                if let Ok((stream, peer_addr)) = listener.accept().await {
+                    let st = Arc::clone(&server_state);
+                    tokio::spawn(async move {
+                        let _ = handle_connection(stream, peer_addr, st, None).await;
+                    });
+                }
+            }
+        });
+
+        let pin = state.pairing.enable_pairing_mode(120);
+        let (mut _ws_tv, mut _ch_tv, key_tv) =
+            pair_test_peer(addr, "tv-circle", "Living TV", "tv", &pin).await;
+        let tv_cert = state
+            .trust_circle
+            .certificate_for("tv-circle")
+            .expect("pairing must auto-issue trust circle certificate");
+
+        // Revoke via Trust Circle CRL (even though tv-circle was paired pairwise)
+        let crl_payload = state.trust_circle.revoke_member("tv-circle");
+        assert!(crl_payload.revoked_device_ids.contains(&"tv-circle".to_string()));
+        state.pairing.revoke_peer("tv-circle");
+
+        let (mut ws2, _) = connect_async(format!("ws://{}/", addr)).await.unwrap();
+        let mut ch2 = client_handshake_v11(&mut ws2, "tv-circle", vec!["input".into()]).await;
+        let auth_env = WireEnvelope::new(
+            "tv-circle",
+            EcosystemEvent::AuthResponse {
+                signature: BASE64.encode(key_tv.sign(ch2.channel_binding()).to_bytes()),
+                device_cert: Some(tv_cert),
+            },
+        );
+        send_enc(&mut ws2, &mut ch2, &auth_env).await;
+        let auth_res = recv_enc(&mut ws2, &mut ch2).await;
+        assert!(matches!(
+            auth_res.event,
+            EcosystemEvent::AuthResult { authenticated: false, reason: Some(ref r), .. }
+                if r.contains("revoked")
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn restored_trust_circle_backup_authenticates_existing_member_on_new_pc() {
+        let (src_state, _ir1, _ar1, src_dir) = test_state();
+        let phone_key = SigningKey::generate(&mut OsRng);
+        let phone_pub = BASE64.encode(phone_key.verifying_key().to_bytes());
+        let phone_cert = src_state.trust_circle.issue_certificate(
+            "phone-backup-1",
+            "My Pixel",
+            "phone",
+            &phone_pub,
+        );
+        let backup = src_state
+            .trust_circle
+            .export_encrypted_backup("recovery passphrase 99")
+            .unwrap();
+
+        // Brand-new PC with completely different identity keys imports the encrypted backup
+        let (dst_state, _ir2, _ar2, dst_dir) = test_state();
+        dst_state
+            .trust_circle
+            .import_encrypted_backup(
+                &backup,
+                "recovery passphrase 99",
+                &dst_state.device_id,
+                &dst_state.device_name,
+                &dst_state.pairing.public_key_b64(),
+            )
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_state = Arc::clone(&dst_state);
+        tokio::spawn(async move {
+            loop {
+                if let Ok((stream, peer_addr)) = listener.accept().await {
+                    let st = Arc::clone(&server_state);
+                    tokio::spawn(async move {
+                        let _ = handle_connection(stream, peer_addr, st, None).await;
+                    });
+                }
+            }
+        });
+
+        let (mut ws, _) = connect_async(format!("ws://{}/", addr)).await.unwrap();
+        let mut ch = client_handshake_v11(&mut ws, "phone-backup-1", vec!["input".into()]).await;
+        let auth_env = WireEnvelope::new(
+            "phone-backup-1",
+            EcosystemEvent::AuthResponse {
+                signature: BASE64.encode(phone_key.sign(ch.channel_binding()).to_bytes()),
+                device_cert: Some(phone_cert),
+            },
+        );
+        send_enc(&mut ws, &mut ch, &auth_env).await;
+        let auth_res = recv_enc(&mut ws, &mut ch).await;
+        assert!(matches!(
+            auth_res.event,
+            EcosystemEvent::AuthResult { authenticated: true, .. }
+        ));
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&dst_dir);
     }
 }

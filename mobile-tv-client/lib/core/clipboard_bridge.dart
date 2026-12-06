@@ -329,6 +329,79 @@ class PlatformBridge {
     }
   }
 
+  Future<bool> disableAccessibilityService() async {
+    try {
+      return await _channel.invokeMethod<bool>('disableAccessibilityService') ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> getUniversalControlEnabled() async {
+    try {
+      return await _channel.invokeMethod<bool>('getUniversalControlEnabled') ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> setUniversalControlEnabled(bool enabled) async {
+    try {
+      return await _channel.invokeMethod<bool>(
+            'setUniversalControlEnabled',
+            {'enabled': enabled},
+          ) ??
+          enabled;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> setActiveRemoteTarget(String target) async {
+    try {
+      await _channel.invokeMethod('setActiveRemoteTarget', {'target': target});
+    } catch (_) {}
+  }
+
+  Future<void> updateRemoteMediaSession(
+    Map<String, dynamic> media, {
+    required String target,
+  }) async {
+    try {
+      await _channel.invokeMethod('updateRemoteMediaSession', {
+        'target': target,
+        'player': (media['player'] as String?) ?? '',
+        'status': (media['status'] as String?) ?? 'stopped',
+        'title': (media['title'] as String?) ?? '',
+        'artist': (media['artist'] as String?) ?? '',
+        'volume': (media['volume'] as num?)?.toDouble(),
+        'muted': media['muted'] == true,
+        'positionMs': (media['position_ms'] as num?)?.toInt() ?? 0,
+      });
+    } catch (_) {}
+  }
+
+  Future<bool> isPhoneStatePermissionGranted() async {
+    try {
+      return await _channel
+              .invokeMethod<bool>('isPhoneStatePermissionGranted') ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> requestPhoneStatePermission() async {
+    try {
+      return await _channel.invokeMethod<bool>('requestPhoneStatePermission') ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<void> openAccessibilitySettings() async {
     try {
       await _channel.invokeMethod('openAccessibilitySettings');
@@ -450,6 +523,60 @@ class PlatformBridge {
       return raw == null ? null : Map<String, dynamic>.from(raw);
     } catch (_) {
       return null;
+    }
+  }
+
+  Future<Map<String, dynamic>?> getMyDeviceCertificate(String deviceId) async {
+    try {
+      final raw = await _channel.invokeMethod<String>(
+        'getMyDeviceCertificate',
+        {'deviceId': deviceId},
+      );
+      if (raw == null || raw.isEmpty) return null;
+      return Map<String, dynamic>.from(jsonDecode(raw) as Map);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<List<String>?> applyTrustCircleSync(Map<String, dynamic> payload) async {
+    try {
+      final raw = await _channel.invokeMethod<List>(
+        'applyTrustCircleSync',
+        {'payloadJson': jsonEncode(payload)},
+      );
+      return raw?.map((e) => e.toString()).toList();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<bool> verifyServerCertificate(
+    String serverDeviceId,
+    String serverPubkey,
+    Map<String, dynamic> deviceCert,
+  ) async {
+    try {
+      return await _channel.invokeMethod<bool>('verifyServerCertificate', {
+            'serverDeviceId': serverDeviceId,
+            'serverPubkey': serverPubkey,
+            'certJson': jsonEncode(deviceCert),
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> isCircleRevoked(String deviceId) async {
+    try {
+      return await _channel.invokeMethod<bool>(
+            'isCircleRevoked',
+            {'deviceId': deviceId},
+          ) ??
+          false;
+    } catch (_) {
+      return false;
     }
   }
 

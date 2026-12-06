@@ -22,6 +22,8 @@ pub struct TvVoiceStatus {
     pub mic_mode: String,
     pub active_mic: Option<String>,
     pub auto_detect_tv: bool,
+    pub pc_mic_consent: bool,
+    pub pc_mic_recording: bool,
     pub language: String,
     pub session_id: Option<String>,
     pub partial_transcript: String,
@@ -63,6 +65,8 @@ struct TvVoiceInner {
     mic_mode: String,
     active_mic: Option<String>,
     auto_detect_tv: bool,
+    pc_mic_consent: bool,
+    pc_mic_recording: bool,
     language: String,
     partial_transcript: String,
     last_query: Option<String>,
@@ -76,7 +80,19 @@ struct TvVoiceInner {
 pub struct TvVoiceManager {
     pc_mic_available: bool,
     local_stt_engine: Option<String>,
+    native_notify: bool,
     inner: Mutex<TvVoiceInner>,
+}
+
+/// Pure security gate deciding whether PC microphone capture (`parec` / `pw-record`)
+/// may start for the given mode, local consent setting, and caller `mic` permission.
+pub fn can_use_pc_mic(
+    mode: &str,
+    pc_mic_available: bool,
+    pc_mic_consent: bool,
+    caller_mic_authorized: bool,
+) -> bool {
+    matches!(mode, "pc" | "auto") && pc_mic_available && pc_mic_consent && caller_mic_authorized
 }
 
 impl Default for TvVoiceManager {
@@ -269,14 +285,21 @@ pub fn detect_tv_voice_prompt_active(focus_dump: &str, record_dump: &str) -> boo
 
 impl TvVoiceManager {
     pub fn new() -> Self {
+        Self::new_with_notify(false)
+    }
+
+    pub fn new_with_notify(native_notify: bool) -> Self {
         Self {
             pc_mic_available: detect_pc_mic_tool().is_some(),
             local_stt_engine: detect_local_stt_engine(),
+            native_notify,
             inner: Mutex::new(TvVoiceInner {
                 state: "idle".to_string(),
-                mic_mode: "auto".to_string(),
+                mic_mode: "phone".to_string(),
                 active_mic: None,
-                auto_detect_tv: true,
+                auto_detect_tv: false,
+                pc_mic_consent: false,
+                pc_mic_recording: false,
                 language: "auto".to_string(),
                 partial_transcript: String::new(),
                 last_query: None,
@@ -296,6 +319,8 @@ impl TvVoiceManager {
             mic_mode: g.mic_mode.clone(),
             active_mic: g.active_mic.clone(),
             auto_detect_tv: g.auto_detect_tv,
+            pc_mic_consent: g.pc_mic_consent,
+            pc_mic_recording: g.pc_mic_recording,
             language: g.language.clone(),
             session_id: g.active.as_ref().map(|a| a.session_id.clone()),
             partial_transcript: g.partial_transcript.clone(),
@@ -326,9 +351,22 @@ impl TvVoiceManager {
         mic_mode: Option<String>,
         auto_detect_tv: Option<bool>,
         language: Option<String>,
+        pc_mic_consent: Option<bool>,
     ) -> TvVoiceStatus {
         {
             let mut g = self.inner.lock().expect("tv_voice mutex poisoned");
+            if let Some(consent) = pc_mic_consent {
+                g.pc_mic_consent = consent;
+                if !consent {
+                    if g.mic_mode == "pc" {
+                        g.mic_mode = "phone".to_string();
+                    }
+                    if let Some(ref mut act) = g.active {
+                        act.cancel_pc.store(true, Ordering::SeqCst);
+                    }
+                    g.pc_mic_recording = false;
+                }
+            }
             if let Some(m) = mic_mode {
                 let norm = match m.as_str() {
                     "phone" | "pc" | "auto" => m,
@@ -354,7 +392,8 @@ impl TvVoiceManager {
         device_id: String,
         mic_mode_override: Option<String>,
         language_override: Option<String>,
-        _initiator: &str,
+        initiator: &str,
+        caller_mic_authorized: bool,
         outbound_tx: broadcast::Sender<String>,
         adb_tx: mpsc::UnboundedSender<DeviceCommand>,
     ) -> TvVoiceStatus {
@@ -362,23 +401,59 @@ impl TvVoiceManager {
         let cancel_pc = Arc::new(AtomicBool::new(false));
         let stop_pc = Arc::new(AtomicBool::new(false));
 
-        let (mode, lang) = {
+        let (mode, lang, pc_consent_snapshot) = {
             let mut g = self.inner.lock().expect("tv_voice mutex poisoned");
             if let Some(prev) = g.active.take() {
                 prev.cancel_pc.store(true, Ordering::SeqCst);
             }
-            let mode = match mic_mode_override.as_deref() {
+            g.pc_mic_recording = false;
+            let requested_mode = match mic_mode_override.as_deref() {
                 Some("phone") => "phone".to_string(),
                 Some("pc") => "pc".to_string(),
                 Some("auto") => "auto".to_string(),
                 _ => g.mic_mode.clone(),
             };
-            let effective_mode = if mode == "pc" && !self.pc_mic_available {
-                "phone".to_string()
-            } else if mode == "auto" && !self.pc_mic_available {
+            let pc_allowed = can_use_pc_mic(
+                &requested_mode,
+                self.pc_mic_available,
+                g.pc_mic_consent,
+                caller_mic_authorized,
+            );
+            if requested_mode == "pc" && !pc_allowed {
+                g.state = "error".to_string();
+                g.active_mic = None;
+                g.active = None;
+                g.partial_transcript.clear();
+                g.last_error = Some(if !self.pc_mic_available {
+                    "PC microphone capture tool (parec/pw-record) not available".to_string()
+                } else if !g.pc_mic_consent {
+                    "PC microphone is opt-in — enable 'Allow PC Mic' in TV Voice Search first"
+                        .to_string()
+                } else {
+                    "PC microphone requires Mic permission for the requesting device".to_string()
+                });
+                return TvVoiceStatus {
+                    state: g.state.clone(),
+                    mic_mode: g.mic_mode.clone(),
+                    active_mic: g.active_mic.clone(),
+                    auto_detect_tv: g.auto_detect_tv,
+                    pc_mic_consent: g.pc_mic_consent,
+                    pc_mic_recording: g.pc_mic_recording,
+                    language: g.language.clone(),
+                    session_id: None,
+                    partial_transcript: g.partial_transcript.clone(),
+                    last_query: g.last_query.clone(),
+                    last_error: g.last_error.clone(),
+                    pc_rms_db: g.pc_rms_db,
+                    phone_rms_db: g.phone_rms_db,
+                    pc_mic_available: self.pc_mic_available,
+                    local_stt_engine: self.local_stt_engine.clone(),
+                };
+            }
+            let effective_mode = if requested_mode == "auto" && !pc_allowed {
                 "phone".to_string()
             } else {
-                mode
+                requested_mode
             };
             let lang = language_override
                 .as_deref()
@@ -411,7 +486,7 @@ impl TvVoiceManager {
                 stop_pc: Arc::clone(&stop_pc),
             });
 
-            (effective_mode, lang)
+            (effective_mode, lang, g.pc_mic_consent)
         };
 
         if mode == "phone" || mode == "auto" {
@@ -435,14 +510,16 @@ impl TvVoiceManager {
             }
         }
 
-        if (mode == "pc" || mode == "auto") && self.pc_mic_available {
+        if can_use_pc_mic(&mode, self.pc_mic_available, pc_consent_snapshot, caller_mic_authorized)
+        {
             let mgr = Arc::clone(self);
             let sid = session_id.clone();
             let dev = device_id.clone();
+            let init_label = initiator.to_string();
             let out = outbound_tx.clone();
             let adb = adb_tx.clone();
             tokio::spawn(async move {
-                mgr.run_pc_capture_task(sid, cancel_pc, stop_pc, dev, out, adb)
+                mgr.run_pc_capture_task(sid, init_label, cancel_pc, stop_pc, dev, out, adb)
                     .await;
             });
         }
@@ -457,6 +534,7 @@ impl TvVoiceManager {
     ) -> TvVoiceStatus {
         let sid_opt = {
             let mut g = self.inner.lock().expect("tv_voice mutex poisoned");
+            g.pc_mic_recording = false;
             if let Some(ref mut act) = g.active {
                 act.stop_pc.store(true, Ordering::SeqCst);
                 act.cancel_pc.store(true, Ordering::SeqCst);
@@ -499,12 +577,49 @@ impl TvVoiceManager {
     async fn run_pc_capture_task(
         self: Arc<Self>,
         session_id: String,
+        initiator: String,
         cancel_pc: Arc<AtomicBool>,
         stop_pc: Arc<AtomicBool>,
         device_id: String,
         outbound_tx: broadcast::Sender<String>,
         adb_tx: mpsc::UnboundedSender<DeviceCommand>,
     ) {
+        struct PcRecordingGuard {
+            mgr: Arc<TvVoiceManager>,
+        }
+        impl Drop for PcRecordingGuard {
+            fn drop(&mut self) {
+                if let Ok(mut g) = self.mgr.inner.lock() {
+                    g.pc_mic_recording = false;
+                }
+            }
+        }
+
+        let consent_ok = {
+            let mut g = self.inner.lock().expect("tv_voice mutex poisoned");
+            let active_matches = g
+                .active
+                .as_ref()
+                .map(|a| a.session_id == session_id && !a.completed)
+                .unwrap_or(false);
+            if !g.pc_mic_consent || !active_matches {
+                false
+            } else {
+                g.pc_mic_recording = true;
+                true
+            }
+        };
+        if !consent_ok {
+            return;
+        }
+
+        let _rec_guard = PcRecordingGuard {
+            mgr: Arc::clone(&self),
+        };
+        if self.native_notify {
+            crate::desktop_notify::notify_pc_mic_recording(initiator);
+        }
+
         let mgr_ref = Arc::clone(&self);
         let sid_ref = session_id.clone();
         let res = tokio::task::spawn_blocking(move || {
@@ -520,6 +635,8 @@ impl TvVoiceManager {
             })
         })
         .await;
+
+        drop(_rec_guard);
 
         let (pcm_opt, peak_db, err_opt) = match res {
             Ok(Ok((pcm, peak))) => (Some(pcm), Some(peak), None),
@@ -557,6 +674,7 @@ impl TvVoiceManager {
         rms_db: Option<f32>,
         app_hint: Option<String>,
         message: Option<String>,
+        caller_mic_authorized: bool,
         device_id: String,
         outbound_tx: broadcast::Sender<String>,
         adb_tx: mpsc::UnboundedSender<DeviceCommand>,
@@ -568,6 +686,7 @@ impl TvVoiceManager {
                     Some("pc".to_string()),
                     language,
                     "phone_ui",
+                    caller_mic_authorized,
                     outbound_tx,
                     adb_tx,
                 );
@@ -578,6 +697,7 @@ impl TvVoiceManager {
                     mic_source,
                     language,
                     "phone_ui",
+                    caller_mic_authorized,
                     outbound_tx,
                     adb_tx,
                 );
@@ -1291,5 +1411,62 @@ mod tests {
             "  mCurrentFocus=Window{123 u0 com.google.android.youtube.tv/.MainActivity}",
             "03-01 (rec) start client=com.google.android.youtube.tv\n03-02 (rec) stop client=com.google.android.youtube.tv"
         ));
+    }
+
+    #[test]
+    fn defaults_require_opt_in_for_auto_detect_and_pc_mic() {
+        let mgr = TvVoiceManager::new();
+        let st = mgr.status();
+        assert!(!st.auto_detect_tv);
+        assert!(!st.pc_mic_consent);
+        assert!(!st.pc_mic_recording);
+        assert_eq!(st.mic_mode, "phone");
+        assert!(!mgr.should_auto_detect());
+    }
+
+    #[tokio::test]
+    async fn pc_mic_gate_blocks_without_consent_or_mic_permission() {
+        assert!(!can_use_pc_mic("pc", true, false, true));
+        assert!(!can_use_pc_mic("pc", true, true, false));
+        assert!(!can_use_pc_mic("auto", true, false, true));
+        assert!(!can_use_pc_mic("auto", true, true, false));
+        assert!(!can_use_pc_mic("phone", true, true, true));
+        assert!(can_use_pc_mic("pc", true, true, true));
+        assert!(can_use_pc_mic("auto", true, true, true));
+
+        let mgr = Arc::new(TvVoiceManager::new());
+        let (out_tx, mut out_rx) = broadcast::channel(8);
+        let (adb_tx, _adb_rx) = mpsc::unbounded_channel();
+
+        // Explicit PC mode without consent or caller permission must fail closed without emitting listen
+        let st_err = mgr.start_session(
+            "pc-1".into(),
+            Some("pc".into()),
+            None,
+            "phone_ui",
+            false,
+            out_tx.clone(),
+            adb_tx.clone(),
+        );
+        assert_eq!(st_err.state, "error");
+        assert!(!st_err.pc_mic_recording);
+        assert!(st_err.last_error.is_some());
+        assert!(out_rx.try_recv().is_err());
+
+        // Auto mode without caller mic permission downgrades safely to Phone-only
+        let st_auto = mgr.start_session(
+            "pc-1".into(),
+            Some("auto".into()),
+            None,
+            "phone_ui",
+            false,
+            out_tx.clone(),
+            adb_tx.clone(),
+        );
+        assert_eq!(st_auto.state, "listening");
+        assert_eq!(st_auto.active_mic.as_deref(), Some("phone"));
+        assert!(!st_auto.pc_mic_recording);
+
+        mgr.stop_session("pc-1".into(), out_tx);
     }
 }

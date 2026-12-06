@@ -87,6 +87,9 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   List<String> _trustedSsids = const [];
   String _currentSsid = '';
   bool _networkAllowed = true;
+  bool _universalControlOptIn = false;
+  bool _accessibilityEnabled = false;
+  bool _phoneStateGranted = false;
 
   StreamSubscription? _peersSub;
   StreamSubscription? _pcConnSub;
@@ -114,7 +117,22 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
 
   Future<void> _refreshPermissionsAndReconnect() async {
     final enabled = await widget.platformBridge.isNotificationAccessEnabled();
-    if (mounted) setState(() => _notifAccessEnabled = enabled);
+    final ucOptIn = await widget.platformBridge.getUniversalControlEnabled();
+    var accEnabled = await widget.platformBridge.isAccessibilityEnabled();
+    if (!ucOptIn && accEnabled) {
+      await widget.platformBridge.disableAccessibilityService();
+      accEnabled = false;
+    }
+    final phoneStateOk =
+        await widget.platformBridge.isPhoneStatePermissionGranted();
+    if (mounted) {
+      setState(() {
+        _notifAccessEnabled = enabled;
+        _universalControlOptIn = ucOptIn;
+        _accessibilityEnabled = accEnabled;
+        _phoneStateGranted = phoneStateOk;
+      });
+    }
     if (_pcPeer != null && !_pcWs.isConnected) _pcWs.connect(_pcPeer!.wsUri);
     if (_tvPeer != null && !_tvWs.isConnected) _tvWs.connect(_tvPeer!.wsUri);
   }
@@ -150,6 +168,9 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
       if (clamped != 0) _keyboardBarOpen = false;
     });
     unawaited(widget.platformBridge.setLastActiveTab(clamped));
+    unawaited(
+      widget.platformBridge.setActiveRemoteTarget(clamped == 1 ? 'tv' : 'pc'),
+    );
   }
 
   Future<void> _activateScene(String scene) async {
@@ -169,6 +190,36 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     }
   }
 
+  Future<void> _applyTrustCirclePayload(Map<String, dynamic> syncMap) async {
+    final revokedList = await widget.platformBridge.applyTrustCircleSync(syncMap);
+    if (revokedList == null) return;
+    final revokedSet = revokedList.toSet();
+    for (final revId in revokedSet) {
+      await _pairing.revokeTrustedPeer(revId);
+      if (_pcPeer?.deviceId == revId) {
+        _pcWs.disconnect();
+      }
+      if (_tvPeer?.deviceId == revId) {
+        _tvWs.disconnect();
+      }
+    }
+    final certs = (syncMap['certificates'] as List?) ?? const [];
+    for (final raw in certs) {
+      if (raw is Map) {
+        final devId = raw['device_id']?.toString() ?? '';
+        final devPub = raw['device_pubkey']?.toString() ?? '';
+        if (devId.isNotEmpty &&
+            devPub.isNotEmpty &&
+            devId != _deviceId &&
+            !revokedSet.contains(devId)) {
+          await _pairing.saveTrustedPeer(devId, devPub);
+          await widget.platformBridge.savePinnedServerKey(devId, devPub);
+        }
+      }
+    }
+    await _reloadTrustCache();
+  }
+
   Future<void> _reloadTrustCache() async {
     final ids = await _pairing.listTrustedDeviceIds();
     final fps = await _pairing.listTrustedFingerprints();
@@ -186,9 +237,12 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     _privateSeed = await _pairing.getOrCreatePrivateSeedBase64();
     _transferService = TransferService(deviceId: _deviceId, pairing: _pairing);
     final savedTab = await widget.platformBridge.getLastActiveTab();
+    final clampedTab = savedTab.clamp(0, 2);
     if (mounted) {
-      setState(() => _tabIndex = savedTab.clamp(0, 2));
+      setState(() => _tabIndex = clampedTab);
     }
+    await widget.platformBridge
+        .setActiveRemoteTarget(clampedTab == 1 ? 'tv' : 'pc');
     await _refreshAutomationSettings();
     await _reloadTrustCache();
     await widget.platformBridge.startClipboardService(
@@ -197,6 +251,16 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     );
     _notifAccessEnabled =
         await widget.platformBridge.isNotificationAccessEnabled();
+    _universalControlOptIn =
+        await widget.platformBridge.getUniversalControlEnabled();
+    _accessibilityEnabled =
+        await widget.platformBridge.isAccessibilityEnabled();
+    if (!_universalControlOptIn && _accessibilityEnabled) {
+      await widget.platformBridge.disableAccessibilityService();
+      _accessibilityEnabled = false;
+    }
+    _phoneStateGranted =
+        await widget.platformBridge.isPhoneStatePermissionGranted();
 
     _peersSub = _discovery.peersStream.listen(_onPeersDiscovered);
     _sharedFilesSub = widget.platformBridge.sharedFilesStream.listen(_onSharedFilesReceived);
@@ -714,8 +778,29 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
       }
 
       final pendingPin = isTv ? _pendingTvPin : _pendingPcPin;
-      final pinnedKey = await _pairing.getPinnedPeerPublicKey(msg.deviceId);
+      if (await widget.platformBridge.isCircleRevoked(msg.deviceId)) {
+        await _pairing.revokeTrustedPeer(msg.deviceId);
+        ws.disconnect();
+        _showToast('Security alert: device revoked by Trust Circle');
+        return;
+      }
+      var pinnedKey = await _pairing.getPinnedPeerPublicKey(msg.deviceId);
       final expectedPeer = isTv ? _tvPeer : _pcPeer;
+      final rawCert = msg.fields['device_cert'];
+      if (pinnedKey == null && pendingPin == null && rawCert is Map) {
+        final certMap = Map<String, dynamic>.from(rawCert);
+        final circleOk = await widget.platformBridge.verifyServerCertificate(
+          msg.deviceId,
+          srvPubB64,
+          certMap,
+        );
+        if (circleOk) {
+          await _pairing.saveTrustedPeer(msg.deviceId, srvPubB64);
+          await widget.platformBridge.savePinnedServerKey(msg.deviceId, srvPubB64);
+          await _reloadTrustCache();
+          pinnedKey = srvPubB64;
+        }
+      }
       if (pinnedKey != null && pinnedKey != srvPubB64) {
         ws.disconnect();
         _showToast('Security alert: server identity key changed!');
@@ -772,10 +857,12 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           ),
         );
       } else {
+        final myCert = await widget.platformBridge.getMyDeviceCertificate(_deviceId);
         ws.send(
           EcosystemMessage.authResponse(
             deviceId: _deviceId,
             signature: signature,
+            deviceCert: myCert,
           ),
         );
       }
@@ -802,7 +889,12 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
       if (accepted && peerKey != null && stablePeerId.isNotEmpty) {
         await _pairing.saveTrustedPeer(stablePeerId, peerKey);
         await widget.platformBridge.savePinnedServerKey(stablePeerId, peerKey);
-        await _reloadTrustCache();
+        final rawSync = msg.fields['trust_circle_sync'];
+        if (rawSync is Map) {
+          await _applyTrustCirclePayload(Map<String, dynamic>.from(rawSync));
+        } else {
+          await _reloadTrustCache();
+        }
         if (mounted) {
           setState(() {
             if (isTv) {
@@ -820,15 +912,36 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
       }
     } else if (msg.type == 'media_state') {
       final target = (msg.fields['target'] as String?) ?? (isTv ? 'tv' : 'pc');
+      final incomingPlayer = (msg.fields['player'] as String?) ?? '';
+      final incomingStatus = (msg.fields['status'] as String?) ?? 'stopped';
+      final incomingTitle = (msg.fields['title'] as String?) ?? '';
+      final isTvVolumeOnlyPush = target == 'tv' &&
+          incomingPlayer == 'Android TV' &&
+          incomingStatus == 'stopped' &&
+          incomingTitle.isEmpty &&
+          _tvMedia != null;
+      final mergedMedia = isTvVolumeOnlyPush
+          ? <String, dynamic>{
+              ..._tvMedia!,
+              if (msg.fields['volume'] != null) 'volume': msg.fields['volume'],
+              if (msg.fields['muted'] != null) 'muted': msg.fields['muted'],
+            }
+          : Map<String, dynamic>.from(msg.fields);
       if (mounted) {
         setState(() {
           if (target == 'tv') {
-            _tvMedia = Map<String, dynamic>.from(msg.fields);
+            _tvMedia = mergedMedia;
           } else {
-            _pcMedia = Map<String, dynamic>.from(msg.fields);
+            _pcMedia = mergedMedia;
           }
         });
       }
+      unawaited(
+        widget.platformBridge.updateRemoteMediaSession(
+          mergedMedia,
+          target: target,
+        ),
+      );
     } else if (msg.type == 'camera_stream_control' && !isTv) {
       final action = (msg.fields['action'] as String?) ?? '';
       final facing = (msg.fields['facing'] as String?) ?? 'back';
@@ -986,6 +1099,8 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           if (mounted) setState(() => _voiceStatus = 'idle');
         }
       }
+    } else if (msg.type == 'trust_circle_sync') {
+      await _applyTrustCirclePayload(Map<String, dynamic>.from(msg.fields));
     } else if (msg.type == 'error') {
       final code = (msg.fields['code'] as String?) ?? 'ERROR';
       final errMsg = (msg.fields['message'] as String?) ?? 'Protocol error';
@@ -1364,7 +1479,71 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                     ],
                   ],
                 ),
-              const SizedBox(height: 16),
+                const SizedBox(height: 10),
+                Container(
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(22),
+                  ),
+                  child: SwitchListTile.adaptive(
+                    contentPadding:
+                        const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+                    title: const Text(
+                      'Universal Control (Wi-Fi Cursor)',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w800,
+                        color: Color(0xFF3A0B00),
+                      ),
+                    ),
+                    subtitle: Text(
+                      _universalControlOptIn
+                          ? (_accessibilityEnabled
+                              ? 'Active — turn off to invoke disableSelf() for banking app RASP safety.'
+                              : 'Opt-in enabled — enable in Android Accessibility settings when needed.')
+                          : 'Opt-in cursor injection. Turning off calls disableSelf() for banking app (RASP) safety.',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: Color(0xFF6B4A3F),
+                      ),
+                    ),
+                    value: _universalControlOptIn,
+                    onChanged: (val) async {
+                      if (!val) {
+                        await widget.platformBridge
+                            .setUniversalControlEnabled(false);
+                        await widget.platformBridge
+                            .disableAccessibilityService();
+                        if (mounted) {
+                          setState(() {
+                            _universalControlOptIn = false;
+                            _accessibilityEnabled = false;
+                          });
+                          setSheetState(() {});
+                          _showToast(
+                            'Universal Control disabled — Accessibility service deregistered',
+                          );
+                        }
+                      } else {
+                        await widget.platformBridge
+                            .setUniversalControlEnabled(true);
+                        final accEnabled = await widget.platformBridge
+                            .isAccessibilityEnabled();
+                        if (mounted) {
+                          setState(() {
+                            _universalControlOptIn = true;
+                            _accessibilityEnabled = accEnabled;
+                          });
+                          setSheetState(() {});
+                        }
+                        if (!accEnabled) {
+                          await widget.platformBridge
+                              .openAccessibilitySettings();
+                        }
+                      }
+                    },
+                  ),
+                ),
+                const SizedBox(height: 16),
               _peerTile(
                 icon: Icons.computer_rounded,
                 title: _pcPeer?.name ?? 'Linux PC',
@@ -1721,26 +1900,33 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                   ActionChip(
                     backgroundColor: const Color(0xFFFFE8C8),
                     side: BorderSide.none,
-                    avatar: const Icon(
-                      Icons.touch_app_rounded,
+                    avatar: Icon(
+                      _phoneStateGranted
+                          ? Icons.phone_in_talk_rounded
+                          : Icons.phone_disabled_rounded,
                       size: 18,
-                      color: Color(0xFF422600),
+                      color: const Color(0xFF422600),
                     ),
-                    label: const Text(
-                      'Wi-Fi Cursor Access',
-                      style: TextStyle(
+                    label: Text(
+                      _phoneStateGranted
+                          ? 'Call Auto-Pause On'
+                          : 'Call Auto-Pause',
+                      style: const TextStyle(
                         fontWeight: FontWeight.w700,
                         color: Color(0xFF422600),
                       ),
                     ),
                     onPressed: () async {
-                      Navigator.pop(ctx);
-                      final enabled =
-                          await widget.platformBridge.isAccessibilityEnabled();
-                      if (enabled) {
-                        _showToast('Wi-Fi Universal Control Accessibility active!');
-                      } else {
-                        await widget.platformBridge.openAccessibilitySettings();
+                      final ok = await widget.platformBridge
+                          .requestPhoneStatePermission();
+                      if (mounted) {
+                        setState(() => _phoneStateGranted = ok);
+                        setSheetState(() {});
+                        _showToast(
+                          ok
+                              ? 'Call Auto-Pause enabled for active PC/TV media'
+                              : 'Grant Phone permission to auto-pause on incoming calls',
+                        );
                       }
                     },
                   ),

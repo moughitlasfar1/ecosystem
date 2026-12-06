@@ -1,8 +1,9 @@
 use serde::Serialize;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::broadcast;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::{broadcast, mpsc};
 
 use crate::protocol::{EcosystemEvent, WireEnvelope};
 
@@ -14,11 +15,50 @@ pub struct MediaStateInfo {
     pub artist: Option<String>,
     pub album: Option<String>,
     pub volume: Option<f32>,
+    pub muted: Option<bool>,
     pub can_next: bool,
     pub can_prev: bool,
 }
 
-/// Queries the default PipeWire/PulseAudio sink volume as a 0.0..=1.0 float.
+/// Parses `pactl get-sink-volume @DEFAULT_SINK@` stdout into a scalar volume (`0.0..=1.5`).
+pub fn parse_pactl_volume_output(text: &str) -> Option<f32> {
+    // Example: "Volume: front-left: 42598 /  65% / -11.22 dB, ..."
+    for tok in text.split_whitespace() {
+        if let Some(pct_str) = tok.strip_suffix('%') {
+            if let Ok(pct) = pct_str.parse::<f32>() {
+                return Some((pct / 100.0).clamp(0.0, 1.5));
+            }
+        }
+    }
+    None
+}
+
+/// Parses `pactl get-sink-mute @DEFAULT_SINK@` stdout (`Mute: yes` / `Mute: no`).
+pub fn parse_pactl_mute_output(text: &str) -> Option<bool> {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.contains("yes") {
+        Some(true)
+    } else if lower.contains("no") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Returns true only for `pactl subscribe` sink change events (e.g. `Event 'change' on sink #54`),
+/// ignoring `sink-input` or unrelated client events.
+pub fn is_pactl_sink_change_event(line: &str) -> bool {
+    let trimmed = line.trim();
+    let has_change = trimmed.contains("'change'") || trimmed.contains(" change ");
+    if !has_change {
+        return false;
+    }
+    trimmed.contains(" on sink #")
+        || trimmed.ends_with(" on sink")
+        || trimmed.contains(" on sink ")
+}
+
+/// Queries the default audio output volume as a `0.0..=1.0` float (`0.0..=1.5` before clamp).
 pub fn query_sink_volume() -> Option<f32> {
     #[cfg(target_os = "linux")]
     {
@@ -29,94 +69,134 @@ pub fn query_sink_volume() -> Option<f32> {
         if !out.status.success() {
             return None;
         }
-        let text = String::from_utf8_lossy(&out.stdout);
-        // Example: "Volume: front-left: 42598 /  65% / -11.22 dB, ..."
-        for tok in text.split_whitespace() {
-            if let Some(pct_str) = tok.strip_suffix('%') {
-                if let Ok(pct) = pct_str.parse::<f32>() {
-                    return Some((pct / 100.0).clamp(0.0, 1.5));
-                }
-            }
-        }
+        return parse_pactl_volume_output(&String::from_utf8_lossy(&out.stdout));
     }
-    None
-}
-
-/// Queries the active MPRIS2 media player via `playerctl`.
-pub fn query_current_media() -> Option<MediaStateInfo> {
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "windows")]
     {
-        let status_out = Command::new("playerctl").arg("status").output().ok()?;
-        if !status_out.status.success() {
-            return None;
-        }
-        let raw_status = String::from_utf8_lossy(&status_out.stdout)
-            .trim()
-            .to_ascii_lowercase();
-        let status = match raw_status.as_str() {
-            "playing" => "playing",
-            "paused" => "paused",
-            _ => "stopped",
-        }
-        .to_string();
-
-        let meta_out = Command::new("playerctl")
-            .args([
-                "metadata",
-                "--format",
-                "{{playerName}}\t{{title}}\t{{artist}}\t{{album}}",
-            ])
-            .output()
-            .ok()?;
-        if !meta_out.status.success() {
-            return None;
-        }
-        let line = String::from_utf8_lossy(&meta_out.stdout);
-        let parts: Vec<&str> = line.trim_end_matches('\n').split('\t').collect();
-        let player = parts.first().copied().unwrap_or("Media").trim().to_string();
-        let title = parts.get(1).copied().unwrap_or("").trim().to_string();
-        if title.is_empty() && status == "stopped" {
-            return None;
-        }
-        let artist = parts
-            .get(2)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-        let album = parts
-            .get(3)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-
-        let volume = query_sink_volume().map(|v| v.clamp(0.0, 1.0));
-
-        return Some(MediaStateInfo {
-            player: if player.is_empty() {
-                "Media".to_string()
-            } else {
-                player
-            },
-            status,
-            title: if title.is_empty() {
-                "Unknown track".to_string()
-            } else {
-                title
-            },
-            artist,
-            album,
-            volume,
-            can_next: true,
-            can_prev: true,
-        });
+        return crate::windows_bridge::query_master_volume();
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         None
     }
 }
 
-/// Executes a bidirectional MPRIS2 / PipeWire media control command.
+/// Queries whether the default audio output sink is muted.
+pub fn query_sink_muted() -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let out = Command::new("pactl")
+            .args(["get-sink-mute", "@DEFAULT_SINK@"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        return parse_pactl_mute_output(&String::from_utf8_lossy(&out.stdout));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return crate::windows_bridge::query_master_mute();
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+/// Queries the active MPRIS2 media player via `playerctl` (or Windows SMTC),
+/// plus default sink volume/mute state.
+pub fn query_current_media() -> Option<MediaStateInfo> {
+    #[cfg(target_os = "linux")]
+    {
+        let volume = query_sink_volume().map(|v| v.clamp(0.0, 1.0));
+        let muted = query_sink_muted();
+
+        if let Some(status_out) = Command::new("playerctl").arg("status").output().ok() {
+            if status_out.status.success() {
+                let raw_status = String::from_utf8_lossy(&status_out.stdout)
+                    .trim()
+                    .to_ascii_lowercase();
+                let status = match raw_status.as_str() {
+                    "playing" => "playing",
+                    "paused" => "paused",
+                    _ => "stopped",
+                }
+                .to_string();
+
+                if let Ok(meta_out) = Command::new("playerctl")
+                    .args([
+                        "metadata",
+                        "--format",
+                        "{{playerName}}\t{{title}}\t{{artist}}\t{{album}}",
+                    ])
+                    .output()
+                {
+                    if meta_out.status.success() {
+                        let line = String::from_utf8_lossy(&meta_out.stdout);
+                        let parts: Vec<&str> = line.trim_end_matches('\n').split('\t').collect();
+                        let player = parts.first().copied().unwrap_or("Media").trim().to_string();
+                        let title = parts.get(1).copied().unwrap_or("").trim().to_string();
+                        if !title.is_empty() || status != "stopped" {
+                            let artist = parts
+                                .get(2)
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty())
+                                .map(String::from);
+                            let album = parts
+                                .get(3)
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty())
+                                .map(String::from);
+
+                            return Some(MediaStateInfo {
+                                player: if player.is_empty() {
+                                    "Media".to_string()
+                                } else {
+                                    player
+                                },
+                                status,
+                                title: if title.is_empty() {
+                                    "Unknown track".to_string()
+                                } else {
+                                    title
+                                },
+                                artist,
+                                album,
+                                volume,
+                                muted,
+                                can_next: true,
+                                can_prev: true,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        return volume.map(|vol| MediaStateInfo {
+            player: "System Audio".to_string(),
+            status: "stopped".to_string(),
+            title: String::new(),
+            artist: None,
+            album: None,
+            volume: Some(vol),
+            muted,
+            can_next: false,
+            can_prev: false,
+        });
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return crate::windows_bridge::query_current_media();
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+/// Executes a bidirectional MPRIS2 / PipeWire (Linux) or SMTC / CoreAudio (Windows) media control command.
 pub fn handle_media_control(action: &str, volume: Option<f32>) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
@@ -138,10 +218,14 @@ pub fn handle_media_control(action: &str, volume: Option<f32>) -> Result<(), Str
             other => Err(format!("Unsupported media_control action: {}", other)),
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        return crate::windows_bridge::handle_media_control(action, volume);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = (action, volume);
-        Err("MPRIS2 media control is only implemented on Linux".to_string())
+        Err("Media control is only implemented on Linux and Windows".to_string())
     }
 }
 
@@ -158,54 +242,197 @@ fn run_cmd(bin: &str, args: &[&str]) -> Result<(), String> {
     }
 }
 
-/// Background MPRIS2 poller that broadcasts `media_state` to authenticated peers on change.
+fn broadcast_media_state(
+    device_id: &str,
+    current_media: &Arc<Mutex<Option<MediaStateInfo>>>,
+    last_state: &mut Option<MediaStateInfo>,
+    outbound_tx: &broadcast::Sender<String>,
+    queried: Option<MediaStateInfo>,
+) {
+    if queried == *last_state {
+        return;
+    }
+    *last_state = queried.clone();
+
+    if let Ok(mut guard) = current_media.lock() {
+        *guard = queried.clone();
+    }
+
+    let Some(info) = queried else {
+        return;
+    };
+
+    let envelope = WireEnvelope::new(
+        device_id.to_string(),
+        EcosystemEvent::MediaState {
+            player: info.player,
+            status: info.status,
+            title: info.title,
+            artist: info.artist,
+            album: info.album,
+            volume: info.volume,
+            can_next: Some(info.can_next),
+            can_prev: Some(info.can_prev),
+            target: Some("pc".to_string()),
+            package_name: None,
+            position_ms: None,
+            muted: info.muted,
+        },
+    );
+    if let Ok(serialized) = serde_json::to_string(&envelope) {
+        let _ = outbound_tx.send(serialized);
+    }
+}
+
+/// Event-driven PipeWire + MPRIS2 watcher on Linux (`pactl subscribe` + `playerctl --follow`),
+/// replacing the legacy `pactl get-sink-volume` polling loop.
 pub async fn start_mpris_watcher(
     device_id: String,
     current_media: Arc<Mutex<Option<MediaStateInfo>>>,
     outbound_tx: broadcast::Sender<String>,
 ) {
-    let mut last_state: Option<MediaStateInfo> = None;
-    let mut interval = tokio::time::interval(Duration::from_millis(1500));
+    #[cfg(target_os = "linux")]
+    {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<()>();
 
-    loop {
-        interval.tick().await;
-        let queried = tokio::task::spawn_blocking(query_current_media)
+        // 1) Asynchronous `pactl subscribe` PipeWire/PulseAudio sink event listener.
+        let pactl_tx = event_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                let child = tokio::process::Command::new("pactl")
+                    .arg("subscribe")
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn();
+
+                match child {
+                    Ok(mut proc) => {
+                        if let Some(stdout) = proc.stdout.take() {
+                            let mut lines = BufReader::new(stdout).lines();
+                            while let Ok(Some(line)) = lines.next_line().await {
+                                if is_pactl_sink_change_event(&line) {
+                                    let _ = pactl_tx.send(());
+                                }
+                            }
+                        }
+                        let _ = proc.wait().await;
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        continue;
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+
+        // 2) Asynchronous `playerctl --follow` MPRIS2 track & playback listener.
+        let playerctl_tx = event_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                let child = tokio::process::Command::new("playerctl")
+                    .args([
+                        "--follow",
+                        "metadata",
+                        "--format",
+                        "{{status}}\t{{playerName}}\t{{title}}\t{{artist}}\t{{album}}",
+                    ])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn();
+
+                match child {
+                    Ok(mut proc) => {
+                        if let Some(stdout) = proc.stdout.take() {
+                            let mut lines = BufReader::new(stdout).lines();
+                            while let Ok(Some(_)) = lines.next_line().await {
+                                let _ = playerctl_tx.send(());
+                            }
+                        }
+                        let _ = proc.wait().await;
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        continue;
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+
+        let mut last_state: Option<MediaStateInfo> = None;
+        let initial = tokio::task::spawn_blocking(query_current_media)
             .await
             .ok()
             .flatten();
-
-        if queried == last_state {
-            continue;
-        }
-        last_state = queried.clone();
-
-        if let Ok(mut guard) = current_media.lock() {
-            *guard = queried.clone();
-        }
-
-        let Some(info) = queried else {
-            continue;
-        };
-
-        let envelope = WireEnvelope::new(
-            device_id.clone(),
-            EcosystemEvent::MediaState {
-                player: info.player,
-                status: info.status,
-                title: info.title,
-                artist: info.artist,
-                album: info.album,
-                volume: info.volume,
-                can_next: Some(info.can_next),
-                can_prev: Some(info.can_prev),
-                target: Some("pc".to_string()),
-                package_name: None,
-                position_ms: None,
-                muted: None,
-            },
+        broadcast_media_state(
+            &device_id,
+            &current_media,
+            &mut last_state,
+            &outbound_tx,
+            initial,
         );
-        if let Ok(serialized) = serde_json::to_string(&envelope) {
-            let _ = outbound_tx.send(serialized);
+
+        while event_rx.recv().await.is_some() {
+            // Coalesce rapid consecutive sink/MPRIS events within a short window.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            while event_rx.try_recv().is_ok() {}
+
+            let queried = tokio::task::spawn_blocking(query_current_media)
+                .await
+                .ok()
+                .flatten();
+            broadcast_media_state(
+                &device_id,
+                &current_media,
+                &mut last_state,
+                &outbound_tx,
+                queried,
+            );
         }
+        return;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows_bridge::start_windows_media_watcher(
+            device_id,
+            current_media,
+            outbound_tx,
+        )
+        .await;
+        return;
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (device_id, current_media, outbound_tx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pactl_volume_and_mute_outputs() {
+        let vol_out = "Volume: front-left: 42598 /  65% / -11.22 dB,   front-right: 42598 /  65% / -11.22 dB";
+        let v = parse_pactl_volume_output(vol_out).unwrap();
+        assert!((v - 0.65).abs() < 0.001);
+
+        assert_eq!(parse_pactl_mute_output("Mute: yes\n"), Some(true));
+        assert_eq!(parse_pactl_mute_output("Mute: no\n"), Some(false));
+        assert_eq!(parse_pactl_mute_output(""), None);
+    }
+
+    #[test]
+    fn detects_only_sink_change_events_from_pactl_subscribe() {
+        assert!(is_pactl_sink_change_event("Event 'change' on sink #54"));
+        assert!(is_pactl_sink_change_event("Event 'change' on sink #0"));
+        assert!(!is_pactl_sink_change_event("Event 'change' on sink-input #91"));
+        assert!(!is_pactl_sink_change_event("Event 'new' on sink #54"));
+        assert!(!is_pactl_sink_change_event("Event 'remove' on client #12"));
     }
 }

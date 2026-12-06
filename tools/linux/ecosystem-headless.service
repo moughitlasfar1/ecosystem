@@ -1,0 +1,11 @@
+[Unit]
+Description=Ecosystem Headless Node Daemon
+After=network.target sound.target
+
+[Service]
+ExecStart=%h/.local/bin/ecosystem_headless_server
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target

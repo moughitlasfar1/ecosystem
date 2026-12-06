@@ -4,14 +4,17 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.database.ContentObserver
 import android.media.AudioManager
 import android.media.MediaScannerConnection
+import android.net.Uri
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.view.KeyEvent
 import android.widget.Toast
 import org.json.JSONArray
@@ -130,11 +133,31 @@ class LocalPeerServer(
     )
 
     private val transfers = java.util.concurrent.ConcurrentHashMap<String, PendingTransfer>()
-    private val defaultTvCaps = listOf("cast", "clipboard", "files.v2", "input", "media_control", "notifications", "tv_voice_search")
+    private val defaultTvCaps = listOf(
+        "cast",
+        "clipboard",
+        "files.v2",
+        "input",
+        "media_control",
+        "notifications",
+        "trust_circle",
+        "tv_voice_search"
+    )
+
+    private class ActiveClient(
+        val socket: Socket,
+        val output: OutputStream,
+        val session: ConnectionSession,
+        val writeLock: Any = Any()
+    )
 
     private val executor = Executors.newCachedThreadPool()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val clients = CopyOnWriteArrayList<Socket>()
+    private val activeClients = CopyOnWriteArrayList<ActiveClient>()
+    private var volumeObserver: ContentObserver? = null
+    private val volumeStateLock = Any()
+    private var lastObservedVolumeIndex: Int = -1
+    private var lastObservedMuted: Boolean = false
 
     @Volatile
     private var running = false
@@ -153,10 +176,12 @@ class LocalPeerServer(
         persistFastInputTokenFile()
         executor.execute { runWsServer() }
         registerMdns()
+        registerVolumeObserver()
     }
 
     fun stop() {
         running = false
+        unregisterVolumeObserver()
         unregisterMdns()
         try { wsServerSocket?.close() } catch (_: Exception) {}
         synchronized(fastLock) {
@@ -164,10 +189,97 @@ class LocalPeerServer(
             fastSocket = null
             fastWriter = null
         }
-        for (c in clients) {
-            try { c.close() } catch (_: Exception) {}
+        for (c in activeClients) {
+            try { c.socket.close() } catch (_: Exception) {}
         }
-        clients.clear()
+        activeClients.clear()
+    }
+
+    private fun registerVolumeObserver() {
+        try {
+            val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            synchronized(volumeStateLock) {
+                lastObservedVolumeIndex = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+                lastObservedMuted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    audio.isStreamMute(AudioManager.STREAM_MUSIC)
+                } else {
+                    lastObservedVolumeIndex == 0
+                }
+            }
+            val observer = object : ContentObserver(mainHandler) {
+                override fun onChange(selfChange: Boolean, uri: Uri?) {
+                    super.onChange(selfChange, uri)
+                    if (running) {
+                        executor.execute { pushTvVolumeIfChanged() }
+                    }
+                }
+            }
+            volumeObserver = observer
+            context.contentResolver.registerContentObserver(
+                Settings.System.CONTENT_URI,
+                true,
+                observer
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unregisterVolumeObserver() {
+        try {
+            volumeObserver?.let { context.contentResolver.unregisterContentObserver(it) }
+        } catch (_: Exception) {
+        }
+        volumeObserver = null
+    }
+
+    private fun pushTvVolumeIfChanged() {
+        try {
+            val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val cur = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            val muted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                audio.isStreamMute(AudioManager.STREAM_MUSIC)
+            } else {
+                cur == 0
+            }
+            synchronized(volumeStateLock) {
+                if (cur == lastObservedVolumeIndex && muted == lastObservedMuted) {
+                    return
+                }
+                lastObservedVolumeIndex = cur
+                lastObservedMuted = muted
+            }
+            val payload = QuickActionHelpers.buildTvVolumeMediaStatePayload(
+                deviceId = deviceId,
+                timestampMs = System.currentTimeMillis(),
+                volume = (cur.toFloat() / max.toFloat()).coerceIn(0f, 1f),
+                muted = muted
+            )
+            for (client in activeClients) {
+                sendEncryptedPush(client, payload)
+            }
+            EcosystemClipboardService.sendRawJson(payload)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun sendEncryptedPush(client: ActiveClient, plaintextJson: String) {
+        synchronized(client.writeLock) {
+            val ch = client.session.channel ?: return
+            if (client.session.authenticatedDeviceId == null || client.socket.isClosed) return
+            try {
+                val (encCounter, encCt) = ch.encryptText(plaintextJson)
+                val wrapped = JSONObject()
+                    .put("type", "encrypted_frame")
+                    .put("device_id", deviceId)
+                    .put("timestamp", System.currentTimeMillis())
+                    .put("counter", encCounter)
+                    .put("ciphertext", encCt)
+                    .toString()
+                writeWsText(client.output, wrapped)
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun persistFastInputTokenFile() {
@@ -263,7 +375,8 @@ class LocalPeerServer(
             output.write(handshake.toByteArray(Charsets.US_ASCII))
             output.flush()
 
-            clients.add(socket)
+            val activeClient = ActiveClient(socket, output, session)
+            activeClients.add(activeClient)
 
             // 1) Announce device metadata with real SHA-256 fingerprint
             val beacon = JSONObject()
@@ -275,7 +388,7 @@ class LocalPeerServer(
                 .put("ip", getLocalIpv4())
                 .put("port", WS_PORT)
                 .put("fingerprint", security.fingerprint())
-                .put("app_version", "1.6.0")
+                .put("app_version", "1.7.0")
                 .toString()
             writeWsText(output, beacon)
 
@@ -283,7 +396,7 @@ class LocalPeerServer(
             val srvSig = security.signServerHandshake(
                 deviceId, session.serverNonce, eph.publicBytes, srvHelloHash
             )
-            val challenge = JSONObject()
+            val challengeJson = JSONObject()
                 .put("type", "auth_challenge")
                 .put("device_id", deviceId)
                 .put("timestamp", System.currentTimeMillis())
@@ -293,8 +406,9 @@ class LocalPeerServer(
                 .put("server_signature", srvSig)
                 .put("proto", JSONObject().put("major", 1).put("minor", 1))
                 .put("caps", JSONArray(defaultTvCaps))
-                .put("app_version", "1.6.0")
-                .toString()
+                .put("app_version", "1.7.0")
+            security.myCertificateJson(deviceId)?.let { challengeJson.put("device_cert", it) }
+            val challenge = challengeJson.toString()
             writeWsText(output, challenge)
 
             while (running && !socket.isClosed) {
@@ -413,15 +527,17 @@ class LocalPeerServer(
 
                         val reply = handleIncomingMessage(decrypted, session, activeCh.channelBinding, counter)
                         if (reply != null) {
-                            val (encCounter, encCt) = activeCh.encryptText(reply)
-                            val wrapped = JSONObject()
-                                .put("type", "encrypted_frame")
-                                .put("device_id", deviceId)
-                                .put("timestamp", System.currentTimeMillis())
-                                .put("counter", encCounter)
-                                .put("ciphertext", encCt)
-                                .toString()
-                            writeWsText(output, wrapped)
+                            synchronized(activeClient.writeLock) {
+                                val (encCounter, encCt) = activeCh.encryptText(reply)
+                                val wrapped = JSONObject()
+                                    .put("type", "encrypted_frame")
+                                    .put("device_id", deviceId)
+                                    .put("timestamp", System.currentTimeMillis())
+                                    .put("counter", encCounter)
+                                    .put("ciphertext", encCt)
+                                    .toString()
+                                writeWsText(output, wrapped)
+                            }
                         }
                     }
                     0x8 -> break // Close
@@ -432,7 +548,7 @@ class LocalPeerServer(
         } finally {
             try { session.activeBulkFile?.close() } catch (_: Exception) {}
             security.policy.revokeSessionToken(session.sessionToken)
-            clients.remove(socket)
+            activeClients.removeIf { it.socket === socket }
             try { socket.close() } catch (_: Exception) {}
         }
     }
@@ -474,8 +590,25 @@ class LocalPeerServer(
         when (type) {
             "auth_response" -> {
                 val sig = obj.optString("signature", "")
-                val ok = sourceDeviceId.isNotBlank() &&
-                    security.policy.verifyTrustedPeer(sourceDeviceId, channelBinding, sig)
+                if (sourceDeviceId.isNotBlank() && security.trustCircle.isRevoked(sourceDeviceId)) {
+                    security.revokePeer(sourceDeviceId)
+                    return JSONObject()
+                        .put("type", "auth_result")
+                        .put("device_id", deviceId)
+                        .put("timestamp", System.currentTimeMillis())
+                        .put("authenticated", false)
+                        .put("reason", "Device revoked by Trust Circle CRL")
+                        .toString()
+                }
+                val ok = sourceDeviceId.isNotBlank() && (
+                    security.policy.verifyTrustedPeer(sourceDeviceId, channelBinding, sig) ||
+                        security.verifyAndAdmitCirclePeer(
+                            sourceDeviceId,
+                            channelBinding,
+                            sig,
+                            obj.optJSONObject("device_cert")
+                        )
+                    )
                 return if (ok) {
                     security.policy.revokeSessionToken(session.sessionToken)
                     val token = security.policy.issueSessionToken(sourceDeviceId)
@@ -539,9 +672,13 @@ class LocalPeerServer(
             "auth_result", "pair_response", "error", "ack" -> return null
         }
 
-        // Strict authentication + live trust check
+        // Strict authentication + live trust & CRL check
         val authedId = session.authenticatedDeviceId
-        if (authedId == null || authedId != sourceDeviceId || !security.policy.isTrusted(authedId)) {
+        if (authedId == null ||
+            authedId != sourceDeviceId ||
+            !security.policy.isTrusted(authedId) ||
+            security.trustCircle.isRevoked(authedId)
+        ) {
             if (obj.has("seq")) {
                 return JSONObject()
                     .put("type", "ack")
@@ -754,6 +891,10 @@ class LocalPeerServer(
                         executeDirectVoiceSearchOnTv(query, appHint)
                     }
                 }
+            }
+
+            "trust_circle_sync" -> {
+                security.applyTrustCircleSync(obj)
             }
 
             else -> {

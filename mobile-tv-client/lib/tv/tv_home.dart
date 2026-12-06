@@ -164,6 +164,33 @@ class _TvHomeScreenState extends State<TvHomeScreen>
     }
   }
 
+  Future<void> _applyTvTrustCirclePayload(Map<String, dynamic> syncMap) async {
+    final revokedList = await widget.platformBridge.applyTrustCircleSync(syncMap);
+    if (revokedList == null) return;
+    final revokedSet = revokedList.toSet();
+    for (final revId in revokedSet) {
+      await _pairing.revokeTrustedPeer(revId);
+      if (_hub?.deviceId == revId) {
+        _wsClient.disconnect();
+      }
+    }
+    final certs = (syncMap['certificates'] as List?) ?? const [];
+    for (final raw in certs) {
+      if (raw is Map) {
+        final devId = raw['device_id']?.toString() ?? '';
+        final devPub = raw['device_pubkey']?.toString() ?? '';
+        if (devId.isNotEmpty &&
+            devPub.isNotEmpty &&
+            devId != _deviceId &&
+            !revokedSet.contains(devId)) {
+          await _pairing.saveTrustedPeer(devId, devPub);
+          await widget.platformBridge.savePinnedServerKey(devId, devPub);
+        }
+      }
+    }
+    await _refreshLocalServerInfo();
+  }
+
   Future<void> _linkToHub(DiscoveredPeer peer, {String? pin}) async {
     if (pin != null && pin.length == 6) {
       _pendingHubPin = pin;
@@ -233,7 +260,26 @@ class _TvHomeScreenState extends State<TvHomeScreen>
         return;
       }
 
-      final pinnedKey = await _pairing.getPinnedPeerPublicKey(msg.deviceId);
+      if (await widget.platformBridge.isCircleRevoked(msg.deviceId)) {
+        await _pairing.revokeTrustedPeer(msg.deviceId);
+        _wsClient.disconnect();
+        return;
+      }
+      var pinnedKey = await _pairing.getPinnedPeerPublicKey(msg.deviceId);
+      final rawCert = msg.fields['device_cert'];
+      if (pinnedKey == null && _pendingHubPin == null && rawCert is Map) {
+        final certMap = Map<String, dynamic>.from(rawCert);
+        final circleOk = await widget.platformBridge.verifyServerCertificate(
+          msg.deviceId,
+          srvPubB64,
+          certMap,
+        );
+        if (circleOk) {
+          await _pairing.saveTrustedPeer(msg.deviceId, srvPubB64);
+          await widget.platformBridge.savePinnedServerKey(msg.deviceId, srvPubB64);
+          pinnedKey = srvPubB64;
+        }
+      }
       if (pinnedKey != null && pinnedKey != srvPubB64) {
         _wsClient.disconnect();
         return;
@@ -278,10 +324,12 @@ class _TvHomeScreenState extends State<TvHomeScreen>
           ),
         );
       } else {
+        final myCert = await widget.platformBridge.getMyDeviceCertificate(_deviceId);
         _wsClient.send(
           EcosystemMessage.authResponse(
             deviceId: _deviceId,
             signature: sig,
+            deviceCert: myCert,
           ),
         );
       }
@@ -297,11 +345,17 @@ class _TvHomeScreenState extends State<TvHomeScreen>
       if (accepted && peerKey != null && msg.deviceId.isNotEmpty) {
         await _pairing.saveTrustedPeer(msg.deviceId, peerKey);
         await widget.platformBridge.savePinnedServerKey(msg.deviceId, peerKey);
+        final rawSync = msg.fields['trust_circle_sync'];
+        if (rawSync is Map) {
+          await _applyTvTrustCirclePayload(Map<String, dynamic>.from(rawSync));
+        }
         if (mounted) {
           setState(() => _authenticated = true);
           await _refreshLocalServerInfo();
         }
       }
+    } else if (msg.type == 'trust_circle_sync') {
+      await _applyTvTrustCirclePayload(Map<String, dynamic>.from(msg.fields));
     } else if (msg.type == 'cast_intent') {
       final url = msg.fields['url'] as String?;
       final title = (msg.fields['title'] as String?) ?? 'LAN Media Stream';

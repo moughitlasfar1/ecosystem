@@ -21,12 +21,14 @@ pub mod tv_voice;
 pub mod universal_control;
 #[cfg(target_os = "linux")]
 pub mod wayland_ei;
+pub mod windows_bridge;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::Serialize;
 use tauri::State;
+use tauri_plugin_autostart::ManagerExt;
 use tokio::sync::broadcast;
 
 use crate::audio_bridge::AudioSinkStatus;
@@ -39,6 +41,7 @@ use crate::mic_bridge::MicStatus;
 use crate::mpris_bridge::MediaStateInfo;
 use crate::network_listener::{
     DeviceTelemetryInfo, HandoffItem, MirroredNotification, PhoneStorageSnapshot, ServiceState,
+    SessionCapability, SessionGrantsSnapshot,
 };
 use crate::pairing::{
     FileConsentMode, PairedPeer, PairingManager, PeerPermissions, PendingPairInfo,
@@ -106,6 +109,8 @@ pub struct HubStatus {
     pub camera: CameraStatus,
     pub display_stream: DisplayStreamStatus,
     pub universal_control: UniversalControlInfo,
+    pub session_grants: SessionGrantsSnapshot,
+    pub connected_peer_ids: Vec<String>,
     pub active_transfers: Vec<TransferSummary>,
     pub pending_transfers: Vec<PendingTransferPrompt>,
 }
@@ -130,7 +135,7 @@ fn build_pairing_uri(
 }
 
 #[tauri::command]
-fn get_hub_status(ctx: State<'_, AppContext>) -> HubStatus {
+fn get_hub_status(app: tauri::AppHandle, ctx: State<'_, AppContext>) -> HubStatus {
     let ip = local_ip_address::local_ip()
         .map(|addr| addr.to_string())
         .unwrap_or_else(|_| "127.0.0.1".to_string());
@@ -146,6 +151,7 @@ fn get_hub_status(ctx: State<'_, AppContext>) -> HubStatus {
 
     let clipboard_history = ctx.service_state.list_clipboard_history();
     let guest_remote = ctx.guest_remote.status(&ip, MEDIA_PORT);
+    let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
 
     HubStatus {
         device_id: ctx.device_id.clone(),
@@ -158,7 +164,7 @@ fn get_hub_status(ctx: State<'_, AppContext>) -> HubStatus {
         input_ready: ctx.service_state.is_input_ready(),
         fingerprint,
         keyring_backend: ctx.pairing.keyring_backend(),
-        autostart_enabled: autostart_desktop_path().map(|p| p.exists()).unwrap_or(false),
+        autostart_enabled,
         pairing_open,
         pairing_remaining_secs: remaining,
         pairing_pin: pin,
@@ -181,6 +187,8 @@ fn get_hub_status(ctx: State<'_, AppContext>) -> HubStatus {
         camera: ctx.service_state.camera.status(),
         display_stream: ctx.service_state.screen.status(),
         universal_control: ctx.service_state.universal_control.status(),
+        session_grants: ctx.service_state.session_grants.snapshot(),
+        connected_peer_ids: ctx.service_state.connected_peer_ids(),
         active_transfers: ctx.transfers.list_transfers(),
         pending_transfers: ctx.transfers.list_pending_prompts(),
     }
@@ -305,11 +313,78 @@ fn sync_trust_circle(ctx: State<'_, AppContext>) -> TrustCircleStatus {
     ctx.trust_circle.status()
 }
 
+#[derive(Serialize)]
+struct TrustCircleBackupResult {
+    path: String,
+    bundle_json: String,
+    circle_id: String,
+    crl_version: u64,
+}
+
+#[tauri::command]
+fn export_trust_circle_backup(
+    ctx: State<'_, AppContext>,
+    passphrase: String,
+) -> Result<TrustCircleBackupResult, String> {
+    let bundle_json = ctx.trust_circle.export_encrypted_backup(&passphrase)?;
+    let st = ctx.trust_circle.status();
+    let safe_id: String = st
+        .circle_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    let filename = format!("trust-circle-backup-{}.eco-circle.json", safe_id);
+    let dir = media_server::received_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let dest = dir.join(&filename);
+    std::fs::write(&dest, &bundle_json).map_err(|e| format!("Failed to save backup: {}", e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(&dest) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o600);
+            let _ = std::fs::set_permissions(&dest, perms);
+        }
+    }
+    Ok(TrustCircleBackupResult {
+        path: dest.to_string_lossy().to_string(),
+        bundle_json,
+        circle_id: st.circle_id,
+        crl_version: st.crl_version,
+    })
+}
+
+#[tauri::command]
+fn import_trust_circle_backup(
+    ctx: State<'_, AppContext>,
+    backup_json: String,
+    passphrase: String,
+) -> Result<TrustCircleStatus, String> {
+    let st = ctx.trust_circle.import_encrypted_backup(
+        &backup_json,
+        &passphrase,
+        &ctx.device_id,
+        &ctx.device_name,
+        &ctx.pairing.public_key_b64(),
+    )?;
+    let sync_payload = ctx.trust_circle.build_sync_payload();
+    for rev_id in &sync_payload.revoked_device_ids {
+        ctx.pairing.revoke_peer(rev_id);
+        ctx.sessions.revoke_device(rev_id);
+        ctx.media_registry.revoke_for_device(rev_id);
+        ctx.service_state.session_grants.revoke_for_device(rev_id);
+    }
+    broadcast_trust_circle_sync(&ctx.device_id, &ctx.trust_circle, &ctx.outbound_tx);
+    Ok(st)
+}
+
 #[tauri::command]
 fn revoke_peer(ctx: State<'_, AppContext>, device_id: String) -> bool {
     let removed = ctx.pairing.revoke_peer(&device_id);
     ctx.sessions.revoke_device(&device_id);
     ctx.media_registry.revoke_for_device(&device_id);
+    ctx.service_state.session_grants.revoke_for_device(&device_id);
     let _ = ctx.trust_circle.revoke_member(&device_id);
     broadcast_trust_circle_sync(&ctx.device_id, &ctx.trust_circle, &ctx.outbound_tx);
     removed
@@ -481,6 +556,7 @@ fn start_tv_voice_search(
         mic_mode,
         language,
         "pc_hub",
+        true,
         ctx.outbound_tx.clone(),
         ctx.service_state.adb_tx.clone(),
     )
@@ -499,10 +575,11 @@ fn set_tv_voice_config(
     mic_mode: Option<String>,
     auto_detect_tv: Option<bool>,
     language: Option<String>,
+    pc_mic_consent: Option<bool>,
 ) -> TvVoiceStatus {
     ctx.service_state
         .tv_voice
-        .set_config(mic_mode, auto_detect_tv, language)
+        .set_config(mic_mode, auto_detect_tv, language, pc_mic_consent)
 }
 
 #[tauri::command]
@@ -518,8 +595,22 @@ async fn submit_tv_voice_query(
 }
 
 #[tauri::command]
-fn start_audio_sink(ctx: State<'_, AppContext>, target: Option<String>) -> Result<AudioSinkStatus, String> {
+fn start_audio_sink(
+    ctx: State<'_, AppContext>,
+    target: Option<String>,
+    target_device_id: Option<String>,
+) -> Result<AudioSinkStatus, String> {
+    let preferred_type = match target.as_deref() {
+        Some("tv") => Some("tv"),
+        _ => Some("phone"),
+    };
+    let peer_id = ctx
+        .service_state
+        .resolve_session_target(target_device_id.as_deref(), preferred_type)?;
     let status = ctx.service_state.audio.start(target.clone())?;
+    ctx.service_state
+        .session_grants
+        .grant(SessionCapability::Audio, &peer_id);
     let env = WireEnvelope::new(
         ctx.device_id.clone(),
         EcosystemEvent::AudioStreamControl {
@@ -538,6 +629,9 @@ fn start_audio_sink(ctx: State<'_, AppContext>, target: Option<String>) -> Resul
 
 #[tauri::command]
 fn stop_audio_sink(ctx: State<'_, AppContext>) -> AudioSinkStatus {
+    ctx.service_state
+        .session_grants
+        .revoke(SessionCapability::Audio);
     ctx.service_state.audio.stop();
     let env = WireEnvelope::new(
         ctx.device_id.clone(),
@@ -556,10 +650,16 @@ fn stop_audio_sink(ctx: State<'_, AppContext>) -> AudioSinkStatus {
 }
 
 #[tauri::command]
-fn start_continuity_mic(ctx: State<'_, AppContext>) -> MicStatus {
+fn start_continuity_mic(
+    ctx: State<'_, AppContext>,
+    target_device_id: Option<String>,
+) -> Result<MicStatus, String> {
+    let peer_id = ctx
+        .service_state
+        .resolve_session_target(target_device_id.as_deref(), Some("phone"))?;
     ctx.service_state
-        .mic_session_granted
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+        .session_grants
+        .grant(SessionCapability::Mic, &peer_id);
     let env = WireEnvelope::new(
         ctx.device_id.clone(),
         EcosystemEvent::MicStreamControl {
@@ -572,14 +672,14 @@ fn start_continuity_mic(ctx: State<'_, AppContext>) -> MicStatus {
     if let Ok(json) = serde_json::to_string(&env) {
         let _ = ctx.outbound_tx.send(json);
     }
-    ctx.service_state.mic.status()
+    Ok(ctx.service_state.mic.status())
 }
 
 #[tauri::command]
 fn stop_continuity_mic(ctx: State<'_, AppContext>) -> MicStatus {
     ctx.service_state
-        .mic_session_granted
-        .store(false, std::sync::atomic::Ordering::SeqCst);
+        .session_grants
+        .revoke(SessionCapability::Mic);
     ctx.service_state.mic.end_incoming_stream();
     let env = WireEnvelope::new(
         ctx.device_id.clone(),
@@ -600,10 +700,14 @@ fn stop_continuity_mic(ctx: State<'_, AppContext>) -> MicStatus {
 fn start_continuity_camera(
     ctx: State<'_, AppContext>,
     facing: Option<String>,
-) -> CameraStatus {
+    target_device_id: Option<String>,
+) -> Result<CameraStatus, String> {
+    let peer_id = ctx
+        .service_state
+        .resolve_session_target(target_device_id.as_deref(), Some("phone"))?;
     ctx.service_state
-        .camera_session_granted
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+        .session_grants
+        .grant(SessionCapability::Camera, &peer_id);
     let face = facing.unwrap_or_else(|| ctx.service_state.camera.current_facing());
     ctx.service_state.camera.set_facing(face.clone());
     let env = WireEnvelope::new(
@@ -620,14 +724,14 @@ fn start_continuity_camera(
     if let Ok(json) = serde_json::to_string(&env) {
         let _ = ctx.outbound_tx.send(json);
     }
-    ctx.service_state.camera.status()
+    Ok(ctx.service_state.camera.status())
 }
 
 #[tauri::command]
 fn stop_continuity_camera(ctx: State<'_, AppContext>) -> CameraStatus {
     ctx.service_state
-        .camera_session_granted
-        .store(false, std::sync::atomic::Ordering::SeqCst);
+        .session_grants
+        .revoke(SessionCapability::Camera);
     ctx.service_state.camera.end_incoming_stream();
     let env = WireEnvelope::new(
         ctx.device_id.clone(),
@@ -681,27 +785,39 @@ fn start_display_stream(
     ctx: State<'_, AppContext>,
     fps: Option<u32>,
     quality: Option<u32>,
-) -> DisplayStreamStatus {
+    target_device_id: Option<String>,
+) -> Result<DisplayStreamStatus, String> {
+    let peer_id = ctx
+        .service_state
+        .resolve_session_target(target_device_id.as_deref(), Some("phone"))?;
     let f = fps.unwrap_or(8);
     let q = quality.unwrap_or(72);
     let status = ctx.service_state.screen.start(f, q);
-    let env = WireEnvelope::new(
-        ctx.device_id.clone(),
-        EcosystemEvent::DisplayStreamControl {
-            action: "start".to_string(),
-            fps: f,
-            quality: q,
-            codec: Some("mjpeg".to_string()),
-        },
-    );
-    if let Ok(json) = serde_json::to_string(&env) {
-        let _ = ctx.outbound_tx.send(json);
+    if status.active {
+        ctx.service_state
+            .session_grants
+            .grant(SessionCapability::Screen, &peer_id);
+        let env = WireEnvelope::new(
+            ctx.device_id.clone(),
+            EcosystemEvent::DisplayStreamControl {
+                action: "start".to_string(),
+                fps: f,
+                quality: q,
+                codec: Some("mjpeg".to_string()),
+            },
+        );
+        if let Ok(json) = serde_json::to_string(&env) {
+            let _ = ctx.outbound_tx.send(json);
+        }
     }
-    status
+    Ok(status)
 }
 
 #[tauri::command]
 fn stop_display_stream(ctx: State<'_, AppContext>) -> DisplayStreamStatus {
+    ctx.service_state
+        .session_grants
+        .revoke(SessionCapability::Screen);
     ctx.service_state.screen.stop();
     let env = WireEnvelope::new(
         ctx.device_id.clone(),
@@ -1038,51 +1154,20 @@ fn list_received_files() -> Vec<SharedFileEntry> {
     media_server::list_received_files()
 }
 
-fn autostart_desktop_path() -> Option<PathBuf> {
-    #[cfg(target_os = "linux")]
-    {
-        let base = std::env::var("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .ok()?;
-        Some(base.join("autostart").join("ecosystem-pc.desktop"))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
+#[tauri::command]
+fn get_autostart_enabled(app: tauri::AppHandle) -> bool {
+    app.autolaunch().is_enabled().unwrap_or(false)
 }
 
 #[tauri::command]
-fn get_autostart_enabled() -> bool {
-    autostart_desktop_path().map(|p| p.exists()).unwrap_or(false)
-}
-
-#[tauri::command]
-fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
-    let Some(path) = autostart_desktop_path() else {
-        return Err("Autostart desktop entry is supported on Linux only".to_string());
-    };
+fn set_autostart_enabled(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
+    let autolaunch = app.autolaunch();
     if enabled {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let exe = std::env::current_exe()
-            .ok()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|| "ecosystem-pc".to_string());
-        let desktop = format!(
-            "[Desktop Entry]\nType=Application\nName=Ecosystem PC Hub\nComment=Cross-device LAN Continuity Hub\nExec={}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
-            exe
-        );
-        std::fs::write(&path, desktop).map_err(|e| e.to_string())?;
-        Ok(true)
-    } else {
-        if path.exists() {
-            std::fs::remove_file(&path).map_err(|e| e.to_string())?;
-        }
-        Ok(false)
+        autolaunch.enable().map_err(|e| e.to_string())?;
+    } else if autolaunch.is_enabled().unwrap_or(false) {
+        autolaunch.disable().map_err(|e| e.to_string())?;
     }
+    autolaunch.is_enabled().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1110,10 +1195,14 @@ fn request_phone_capture(
     ctx: State<'_, AppContext>,
     mode: Option<String>,
     facing: Option<String>,
+    target_device_id: Option<String>,
 ) -> Result<(), String> {
+    let peer_id = ctx
+        .service_state
+        .resolve_session_target(target_device_id.as_deref(), Some("phone"))?;
     ctx.service_state
-        .camera_session_granted
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+        .session_grants
+        .grant(SessionCapability::Camera, &peer_id);
     let env = WireEnvelope::new(
         ctx.device_id.clone(),
         EcosystemEvent::CameraCapture {
@@ -1149,10 +1238,14 @@ fn request_phone_storage_list(
     ctx: State<'_, AppContext>,
     folder: String,
     limit: Option<u32>,
+    target_device_id: Option<String>,
 ) -> Result<String, String> {
+    let peer_id = ctx
+        .service_state
+        .resolve_session_target(target_device_id.as_deref(), Some("phone"))?;
     ctx.service_state
-        .storage_session_granted
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+        .session_grants
+        .grant(SessionCapability::Storage, &peer_id);
     let req_id = uuid::Uuid::new_v4().to_string();
     let env = WireEnvelope::new(
         ctx.device_id.clone(),
@@ -1174,7 +1267,14 @@ fn pull_phone_storage_file(
     ctx: State<'_, AppContext>,
     folder: String,
     rel_path: String,
+    target_device_id: Option<String>,
 ) -> Result<String, String> {
+    let peer_id = ctx
+        .service_state
+        .resolve_session_target(target_device_id.as_deref(), Some("phone"))?;
+    ctx.service_state
+        .session_grants
+        .grant(SessionCapability::Storage, &peer_id);
     let req_id = uuid::Uuid::new_v4().to_string();
     let env = WireEnvelope::new(
         ctx.device_id.clone(),
@@ -1519,17 +1619,6 @@ pub fn run() {
     .map_err(|err| eprintln!("[Ecosystem][mDNS] Failed to advertise: {:?}", err))
     .ok();
 
-    let service_state = Arc::new(ServiceState::new(
-        device_id.clone(),
-        device_name.clone(),
-        WS_PORT,
-        Arc::clone(&pairing),
-        Arc::clone(&sessions),
-        Arc::clone(&transfers),
-        media_registry.clone(),
-        outbound_tx.clone(),
-    ));
-
     let trust_circle = Arc::new(TrustCircleManager::new(
         &device_id,
         &device_name,
@@ -1551,6 +1640,18 @@ pub fn run() {
         }
     }
 
+    let service_state = Arc::new(ServiceState::new(
+        device_id.clone(),
+        device_name.clone(),
+        WS_PORT,
+        Arc::clone(&pairing),
+        Arc::clone(&trust_circle),
+        Arc::clone(&sessions),
+        Arc::clone(&transfers),
+        media_registry.clone(),
+        outbound_tx.clone(),
+    ));
+
     let app_ctx = AppContext {
         device_id: device_id.clone(),
         device_name,
@@ -1568,6 +1669,10 @@ pub fn run() {
     let guest_remote_for_server = Arc::clone(&app_ctx.guest_remote);
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
         .manage(app_ctx)
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -1637,6 +1742,8 @@ pub fn run() {
             install_kde_launcher,
             run_ecosystem_doctor,
             sync_trust_circle,
+            export_trust_circle_backup,
+            import_trust_circle_backup,
             toggle_pin_clipboard_item,
             apply_clipboard_history_item,
             clear_unpinned_clipboard_history,
@@ -1697,6 +1804,7 @@ pub fn run() {
             let tv_media_device = device_id.clone();
             let tv_media_state = Arc::clone(&service_state.tv_media);
             let tv_voice_mgr = Arc::clone(&service_state.tv_voice);
+            let tv_media_pairing = Arc::clone(&service_state.pairing);
             let tv_media_adb = service_state.adb_tx.clone();
             let tv_media_tx = outbound_tx.clone();
             let tv_media_notify = Arc::clone(&service_state.tv_media_refresh);
@@ -1705,6 +1813,7 @@ pub fn run() {
                     tv_media_device,
                     tv_media_state,
                     tv_voice_mgr,
+                    tv_media_pairing,
                     tv_media_adb,
                     tv_media_tx,
                     tv_media_notify,

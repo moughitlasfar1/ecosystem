@@ -16,6 +16,7 @@
     PendingTransferPrompt,
     SharedFileEntry,
     TransferSummary,
+    TrustCircleBackupResult,
     UpdateCheckResult,
   } from './lib/types';
 
@@ -43,6 +44,7 @@
   let receivedFiles: SharedFileEntry[] = $state([]);
   let activeTarget = $state<'tv' | 'phone'>('tv');
   let selectedPeerType = $state<'phone' | 'tv'>('phone');
+  let selectedStudioPeerId = $state<string>('');
 
   let remoteText = $state('');
   let tvVoiceManualQuery = $state('');
@@ -78,6 +80,11 @@
   let checkingUpdates = $state(false);
   let doctorReport = $state<DoctorReport | null>(null);
   let runningDoctor = $state(false);
+  let circlePanelMode = $state<'none' | 'backup' | 'restore'>('none');
+  let circleBackupPassphrase = $state('');
+  let circleBackupResult = $state<TrustCircleBackupResult | null>(null);
+  let circleRestoreJson = $state('');
+  let circleRestorePassphrase = $state('');
 
   let qrDataUrl = $state('');
   let lastQrUri = '';
@@ -216,6 +223,33 @@
     if (!status) return undefined;
     const match = status.paired_peers.find((p) => p.device_type === selectedPeerType);
     return match ?? status.paired_peers[0];
+  }
+
+  function peerLabel(deviceId?: string | null): string {
+    if (!deviceId) return '';
+    const found = status?.paired_peers.find((p) => p.device_id === deviceId);
+    return found ? found.device_name : deviceId.slice(0, 12);
+  }
+
+  function isPeerConnected(deviceId: string): boolean {
+    return status?.connected_peer_ids?.includes(deviceId) ?? false;
+  }
+
+  function resolveTargetPeerId(preferredType?: 'phone' | 'tv'): string | null {
+    const peers = status?.paired_peers ?? [];
+    if (selectedStudioPeerId) {
+      const explicit = peers.find((p) => p.device_id === selectedStudioPeerId);
+      if (explicit && (!preferredType || explicit.device_type === preferredType)) {
+        return explicit.device_id;
+      }
+    }
+    const candidates = preferredType
+      ? peers.filter((p) => p.device_type === preferredType)
+      : peers;
+    const connected = candidates.filter((p) => isPeerConnected(p.device_id));
+    if (connected.length === 1) return connected[0].device_id;
+    if (connected.length > 1) return null;
+    return candidates.length === 1 ? candidates[0].device_id : null;
   }
 
   function activeDeviceCount(): number {
@@ -1168,12 +1202,14 @@
     micMode?: string;
     autoDetectTv?: boolean;
     language?: string;
+    pcMicConsent?: boolean;
   }) {
     try {
       await invoke('set_tv_voice_config', {
         micMode: patch.micMode ?? null,
         autoDetectTv: patch.autoDetectTv ?? null,
         language: patch.language ?? null,
+        pcMicConsent: patch.pcMicConsent ?? null,
       });
       await refreshStatus();
     } catch (err) {
@@ -1213,7 +1249,8 @@
         await invoke('stop_audio_sink');
         showToast('PipeWire audio sink stopped');
       } else {
-        await invoke('start_audio_sink', { target: audioTarget });
+        const targetDeviceId = resolveTargetPeerId(audioTarget);
+        await invoke('start_audio_sink', { target: audioTarget, targetDeviceId });
         showToast(`Created "Ecosystem_Audio" sink -> ${audioTarget === 'tv' ? 'Android TV' : 'Phone'}`);
       }
       await refreshStatus();
@@ -1229,7 +1266,11 @@
         cameraPreview = '';
         showToast('Continuity Camera stopped');
       } else {
-        await invoke('start_continuity_camera', { facing: status?.camera?.facing ?? 'back' });
+        const targetDeviceId = resolveTargetPeerId('phone');
+        await invoke('start_continuity_camera', {
+          facing: status?.camera?.facing ?? 'back',
+          targetDeviceId,
+        });
         showToast('Requested Continuity Camera from Phone');
       }
       await refreshStatus();
@@ -1249,7 +1290,8 @@
         await invoke('stop_continuity_mic');
         showToast('Continuity Mic stopped');
       } else {
-        await invoke('start_continuity_mic');
+        const targetDeviceId = resolveTargetPeerId('phone');
+        await invoke('start_continuity_mic', { targetDeviceId });
         showToast('Created "Ecosystem_Mic" virtual microphone — requesting Phone mic');
       }
       await refreshStatus();
@@ -1259,14 +1301,19 @@
   }
 
   async function toggleSidecarDisplay() {
-    if (status?.display_stream?.active) {
-      await invoke('stop_display_stream');
-      showToast('Sidecar display stream stopped');
-    } else {
-      await invoke('start_display_stream', { fps: 60, quality: 76 });
-      showToast('Sidecar 60 fps display streaming — open Sidecar Display on Phone');
+    try {
+      if (status?.display_stream?.active) {
+        await invoke('stop_display_stream');
+        showToast('Sidecar display stream stopped');
+      } else {
+        const targetDeviceId = resolveTargetPeerId('phone');
+        await invoke('start_display_stream', { fps: 60, quality: 76, targetDeviceId });
+        showToast('Sidecar 60 fps display streaming — open Sidecar Display on Phone');
+      }
+      await refreshStatus();
+    } catch (err) {
+      showToast(String(err));
     }
-    await refreshStatus();
   }
 
   async function engageUniversalControl(el?: HTMLElement) {
@@ -1422,7 +1469,8 @@
 
   async function captureFromPhone(mode: 'photo' | 'document') {
     try {
-      await invoke('request_phone_capture', { mode, facing: 'back' });
+      const targetDeviceId = resolveTargetPeerId('phone');
+      await invoke('request_phone_capture', { mode, facing: 'back', targetDeviceId });
       showToast(
         mode === 'document'
           ? 'Scanning document from Phone — will copy to clipboard & Downloads'
@@ -1446,7 +1494,8 @@
     storageFolder = folder;
     loadingStorage = true;
     try {
-      await invoke('request_phone_storage_list', { folder, limit: 40 });
+      const targetDeviceId = resolveTargetPeerId('phone');
+      await invoke('request_phone_storage_list', { folder, limit: 40, targetDeviceId });
       setTimeout(async () => {
         await refreshStatus();
         loadingStorage = false;
@@ -1459,7 +1508,8 @@
 
   async function pullFromPhone(folder: string, relPath: string) {
     try {
-      await invoke('pull_phone_storage_file', { folder, relPath });
+      const targetDeviceId = resolveTargetPeerId('phone');
+      await invoke('pull_phone_storage_file', { folder, relPath, targetDeviceId });
       showToast(`Pulling ${relPath} over AEAD encrypted channel...`);
     } catch (err) {
       showToast(String(err));
@@ -1517,6 +1567,48 @@
     }
   }
 
+  async function exportCircleBackup() {
+    if (circleBackupPassphrase.length < 8) {
+      showToast('Passphrase must be at least 8 characters');
+      return;
+    }
+    try {
+      circleBackupResult = await invoke<TrustCircleBackupResult>('export_trust_circle_backup', {
+        passphrase: circleBackupPassphrase,
+      });
+      circleBackupPassphrase = '';
+      showToast('Encrypted Trust Circle root backup saved (0600)');
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  async function copyCircleBundle() {
+    if (!circleBackupResult?.bundle_json) return;
+    await navigator.clipboard.writeText(circleBackupResult.bundle_json);
+    showToast('Encrypted Trust Circle backup copied to clipboard');
+  }
+
+  async function restoreCircleBackup() {
+    if (!circleRestoreJson.trim()) {
+      showToast('Paste an encrypted Trust Circle backup JSON first');
+      return;
+    }
+    try {
+      await invoke('import_trust_circle_backup', {
+        backupJson: circleRestoreJson,
+        passphrase: circleRestorePassphrase,
+      });
+      circleRestorePassphrase = '';
+      circleRestoreJson = '';
+      circlePanelMode = 'none';
+      await refreshStatus();
+      showToast('Restored Trust Circle root key and broadcasted updated sync ✓');
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
   async function sendDroppedFiles(target: 'phone' | 'tv' | 'cast') {
     const files = [...droppedPaths];
     droppedPaths = [];
@@ -1545,7 +1637,12 @@
     const timer = setInterval(refreshStatus, 1500);
     const voicePollTimer = setInterval(() => {
       const vst = status?.tv_voice?.state;
-      if (vst === 'listening' || vst === 'transcribing' || vst === 'searching') {
+      if (
+        vst === 'listening' ||
+        vst === 'transcribing' ||
+        vst === 'searching' ||
+        status?.tv_voice?.pc_mic_recording
+      ) {
         refreshStatus();
       }
     }, 350);
@@ -1868,6 +1965,24 @@
 
   <!-- Main Workspace -->
   <main class="workspace">
+    {#if status?.tv_voice?.pc_mic_recording}
+      <div class="pc-mic-banner" role="status" aria-live="polite">
+        <div class="pc-mic-banner-left">
+          <span class="rec-dot" aria-hidden="true"></span>
+          <strong>PC MICROPHONE ACTIVE · TV Voice Search</strong>
+          <div class="meter-track" style="width: 110px;">
+            <div class="meter-fill rec" style={`width:${rmsToPct(status.tv_voice.pc_rms_db)}%`}></div>
+          </div>
+          <span class="file-meta">
+            {typeof status.tv_voice.pc_rms_db === 'number'
+              ? `${status.tv_voice.pc_rms_db.toFixed(0)} dBFS`
+              : 'Listening'}
+          </span>
+        </div>
+        <button class="btn-coral-sm" onclick={toggleTvVoiceSearch}>⏹ Stop Mic</button>
+      </div>
+    {/if}
+
     {#if activeTab === 'hub'}
       <header class="hero">
         <div>
@@ -2467,7 +2582,21 @@
             >
               {tvv.auto_detect_tv ? '✓ Auto-listen on TV' : 'Auto-listen on TV'}
             </button>
+
+            <button
+              class="btn-soft"
+              class:active-chip={tvv.pc_mic_consent}
+              onclick={() => updateTvVoiceConfig({ pcMicConsent: !tvv.pc_mic_consent })}
+            >
+              {tvv.pc_mic_consent ? '✓ Allow PC Mic' : 'Allow PC Mic (Off)'}
+            </button>
           </div>
+
+          {#if tvv.mic_mode !== 'phone' && !tvv.pc_mic_consent}
+            <div class="file-meta" style="margin-top: 8px; color: #9a5b13;">
+              Enable "Allow PC Mic" to use this PC's microphone (otherwise Phone Mic only).
+            </div>
+          {/if}
 
           {#if voiceBusy}
             <div class="tv-voice-meters">
@@ -2784,6 +2913,16 @@
           <div class="eyebrow">AUDIO, CAMERA & SIDECAR</div>
           <h2>Continuity Studio</h2>
         </div>
+        {#if (status?.paired_peers?.length ?? 0) > 0}
+          <select class="media-select" aria-label="Target device for Continuity session" bind:value={selectedStudioPeerId}>
+            <option value="">Auto (single connected device)</option>
+            {#each status!.paired_peers as p}
+              <option value={p.device_id}>
+                {p.device_name} ({p.device_type}){isPeerConnected(p.device_id) ? ' · Online' : ''}
+              </option>
+            {/each}
+          </select>
+        {/if}
       </header>
 
       <div class="control-layout">
@@ -2792,7 +2931,9 @@
           <div class="card-top">
             <h3>PipeWire Audio Sink</h3>
             <span class="device-badge badge-indigo">
-              {status?.audio_sink?.active ? 'Live · 48kHz PCM' : 'Idle'}
+              {status?.audio_sink?.active
+                ? `Live · 48kHz${status?.session_grants?.audio_device_id ? ` · ${peerLabel(status.session_grants.audio_device_id)}` : ''}`
+                : 'Idle'}
             </span>
           </div>
           <p class="muted-copy">
@@ -2817,7 +2958,11 @@
           <div class="card-top">
             <h3>Continuity Microphone</h3>
             <span class="device-badge badge-indigo">
-              {status?.mic?.active ? `Live · ${status.mic.chunks_received} pkts` : 'Idle'}
+              {status?.mic?.active
+                ? `Live · ${status.mic.chunks_received} pkts`
+                : status?.session_grants?.mic_device_id
+                  ? `Granted · ${peerLabel(status.session_grants.mic_device_id)}`
+                  : 'Idle'}
             </span>
           </div>
           <p class="muted-copy">
@@ -2838,7 +2983,11 @@
           <div class="card-top">
             <h3>Continuity Camera</h3>
             <span class="device-badge badge-indigo">
-              {status?.camera?.v4l2_ready ? status.camera.v4l2_device : 'Preview only'}
+              {#if status?.session_grants?.camera_device_id}
+                {peerLabel(status.session_grants.camera_device_id)} · {status?.camera?.v4l2_ready ? status.camera.v4l2_device : 'Preview'}
+              {:else}
+                {status?.camera?.v4l2_ready ? status.camera.v4l2_device : 'Preview only'}
+              {/if}
             </span>
           </div>
           <p class="muted-copy">
@@ -2929,7 +3078,7 @@
             <h3>Sidecar Display</h3>
             <span class="device-badge badge-indigo">
               {status?.display_stream?.active
-                ? `Live · ${status.display_stream.fps} fps · ${status.display_stream.backend ?? 'pipewire'}`
+                ? `Live · ${status.display_stream.fps} fps · ${status?.session_grants?.screen_device_id ? peerLabel(status.session_grants.screen_device_id) : (status.display_stream.backend ?? 'pipewire')}`
                 : status?.display_stream?.hw_encoder
                   ? `60 fps · HW ${status.display_stream.hw_encoder}`
                   : 'Standby · 60 fps'}
@@ -3063,10 +3212,27 @@
 
       <div class="surface-card">
         <div class="card-top">
-          <h3>Wireless Phone Storage Browser</h3>
-          <button class="btn-soft" disabled={loadingStorage} onclick={() => browsePhoneFolder(storageFolder)}>
-            {loadingStorage ? 'Loading...' : 'Refresh Phone'}
-          </button>
+          <div>
+            <h3>Wireless Phone Storage Browser</h3>
+            {#if status?.session_grants?.storage_device_id}
+              <div class="file-meta">Session granted to: {peerLabel(status.session_grants.storage_device_id)}</div>
+            {/if}
+          </div>
+          <div class="pill-row">
+            {#if (status?.paired_peers?.filter((p) => p.device_type === 'phone').length ?? 0) > 1}
+              <select class="media-select" aria-label="Phone device for storage browser" bind:value={selectedStudioPeerId}>
+                <option value="">Auto (connected Phone)</option>
+                {#each status!.paired_peers.filter((p) => p.device_type === 'phone') as p}
+                  <option value={p.device_id}>
+                    {p.device_name}{isPeerConnected(p.device_id) ? ' · Online' : ''}
+                  </option>
+                {/each}
+              </select>
+            {/if}
+            <button class="btn-soft" disabled={loadingStorage} onclick={() => browsePhoneFolder(storageFolder)}>
+              {loadingStorage ? 'Loading...' : 'Refresh Phone'}
+            </button>
+          </div>
         </div>
         <div class="pill-row" style="margin-bottom: 12px;">
           {#each ['camera', 'screenshots', 'downloads', 'documents'] as folder}
@@ -3186,18 +3352,79 @@
         </div>
       </div>
 
-      <div class="surface-card" style="display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap;">
-        <div>
-          <h3 style="margin: 0 0 4px;">Trust Circle (Root-Signed Certificates & Gossip CRL)</h3>
-          <div class="file-meta">
-            {#if status?.trust_circle}
-              ID: <code>{status.trust_circle.circle_id}</code> · {status.trust_circle.member_count} signed member(s) · CRL v{status.trust_circle.crl_version} ({status.trust_circle.revoked_count} revoked)
-            {:else}
-              Initializing Trust Circle root identity...
-            {/if}
+      <div class="surface-card">
+        <div class="card-top">
+          <div>
+            <h3 style="margin: 0 0 4px;">Trust Circle (Root-Signed Certificates & Gossip CRL)</h3>
+            <div class="file-meta">
+              {#if status?.trust_circle}
+                ID: <code>{status.trust_circle.circle_id}</code> · {status.trust_circle.member_count} signed member(s) · CRL v{status.trust_circle.crl_version} ({status.trust_circle.revoked_count} revoked)
+              {:else}
+                Initializing Trust Circle root identity...
+              {/if}
+            </div>
+          </div>
+          <div class="pill-row">
+            <button
+              class="btn-soft"
+              onclick={() => (circlePanelMode = circlePanelMode === 'backup' ? 'none' : 'backup')}
+            >Backup Root</button>
+            <button
+              class="btn-soft"
+              onclick={() => (circlePanelMode = circlePanelMode === 'restore' ? 'none' : 'restore')}
+            >Restore Root</button>
+            <button class="btn-primary-sm" onclick={syncTrustCircle}>Sync Circle Now</button>
           </div>
         </div>
-        <button class="btn-primary-sm" onclick={syncTrustCircle}>Sync Circle Now</button>
+
+        {#if status?.trust_circle?.members && status.trust_circle.members.length > 0}
+          <div class="pill-row" style="margin-top: 10px;">
+            {#each status.trust_circle.members as member}
+              <span class="device-badge badge-indigo">
+                {member.device_name} · {member.device_type} · #{member.serial}
+              </span>
+            {/each}
+          </div>
+        {/if}
+
+        {#if circlePanelMode === 'backup'}
+          <div style="margin-top: 12px; display: flex; flex-direction: column; gap: 8px;">
+            <div class="text-send-row">
+              <input
+                type="password"
+                bind:value={circleBackupPassphrase}
+                placeholder="Backup passphrase (min 8 characters)..."
+              />
+              <button class="btn-primary-sm" onclick={exportCircleBackup}>Export Encrypted Backup</button>
+            </div>
+            {#if circleBackupResult}
+              <div class="file-meta">
+                Saved encrypted root (PBKDF2 + ChaCha20-Poly1305, <code>0600</code>): <code>{circleBackupResult.path}</code>
+              </div>
+              <div class="pill-row">
+                <button class="btn-teal-sm" onclick={copyCircleBundle}>Copy Encrypted Bundle</button>
+                <button class="btn-soft" onclick={() => openDownloadedPath(circleBackupResult!.path)}>Reveal File</button>
+              </div>
+            {/if}
+          </div>
+        {:else if circlePanelMode === 'restore'}
+          <div style="margin-top: 12px; display: flex; flex-direction: column; gap: 8px;">
+            <textarea
+              rows="4"
+              style="width: 100%; font-family: monospace; font-size: 12px; border-radius: 12px; padding: 10px; border: 1px solid #d0d5dd;"
+              bind:value={circleRestoreJson}
+              placeholder="Paste encrypted Trust Circle backup JSON..."
+            ></textarea>
+            <div class="text-send-row">
+              <input
+                type="password"
+                bind:value={circleRestorePassphrase}
+                placeholder="Backup passphrase..."
+              />
+              <button class="btn-coral-sm" onclick={restoreCircleBackup}>Restore Root & Sync</button>
+            </div>
+          </div>
+        {/if}
       </div>
 
       <!-- Time-Limited Guest Browser Remote -->
@@ -4422,6 +4649,41 @@
     height: 100%;
     background: var(--m3-primary);
     transition: width 100ms ease-out;
+  }
+
+  .meter-fill.rec {
+    background: #d92d20;
+  }
+
+  .pc-mic-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 10px 16px;
+    border-radius: 18px;
+    background: #fef3f2;
+    border: 1.5px solid #f04438;
+    color: #7a271a;
+    margin-bottom: 14px;
+  }
+
+  .pc-mic-banner-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 13px;
+  }
+
+  .rec-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 999px;
+    background: #d92d20;
+    box-shadow: 0 0 0 4px rgba(217, 45, 32, 0.22);
+    flex-shrink: 0;
   }
 
   .media-title {

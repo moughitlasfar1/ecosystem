@@ -40,6 +40,7 @@ class MainActivity : FlutterActivity() {
     private var pendingCameraFacing: String = "back"
     private var pendingMicResult: MethodChannel.Result? = null
     private var pendingVoiceResult: MethodChannel.Result? = null
+    private var pendingPhoneStateResult: MethodChannel.Result? = null
     private var pendingVoiceSessionId: String = ""
     private var pendingVoiceLanguage: String? = null
     private val pendingSharedPaths = mutableListOf<String>()
@@ -382,6 +383,74 @@ class MainActivity : FlutterActivity() {
                     result.success(EcosystemAccessibilityService.isEnabled())
                 }
 
+                "disableAccessibilityService" -> {
+                    result.success(EcosystemAccessibilityService.disableActiveService())
+                }
+
+                "getUniversalControlEnabled" -> {
+                    result.success(EcosystemClipboardService.isUniversalControlOptIn(this))
+                }
+
+                "setUniversalControlEnabled" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    result.success(EcosystemClipboardService.setUniversalControlOptIn(this, enabled))
+                }
+
+                "setActiveRemoteTarget" -> {
+                    val target = call.argument<String>("target") ?: "pc"
+                    EcosystemClipboardService.setActiveRemoteTarget(this, target)
+                    result.success(true)
+                }
+
+                "updateRemoteMediaSession" -> {
+                    val target = call.argument<String>("target") ?: "pc"
+                    val player = call.argument<String>("player") ?: ""
+                    val status = call.argument<String>("status") ?: "stopped"
+                    val title = call.argument<String>("title") ?: ""
+                    val artist = call.argument<String>("artist") ?: ""
+                    val volume = call.argument<Number>("volume")?.toDouble()
+                    val muted = call.argument<Boolean>("muted") ?: false
+                    val positionMs = call.argument<Number>("positionMs")?.toLong() ?: 0L
+                    EcosystemMediaSessionService.updateFromMediaState(
+                        context = this,
+                        target = target,
+                        player = player,
+                        status = status,
+                        title = title,
+                        artist = artist,
+                        volume = volume,
+                        muted = muted,
+                        positionMs = positionMs
+                    )
+                    result.success(true)
+                }
+
+                "isPhoneStatePermissionGranted" -> {
+                    val granted = ContextCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.READ_PHONE_STATE
+                    ) == PackageManager.PERMISSION_GRANTED
+                    result.success(granted)
+                }
+
+                "requestPhoneStatePermission" -> {
+                    val granted = ContextCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.READ_PHONE_STATE
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (granted) {
+                        result.success(true)
+                    } else {
+                        pendingPhoneStateResult?.success(false)
+                        pendingPhoneStateResult = result
+                        ActivityCompat.requestPermissions(
+                            this,
+                            arrayOf(Manifest.permission.READ_PHONE_STATE),
+                            8905
+                        )
+                    }
+                }
+
                 "openAccessibilitySettings" -> {
                     startActivity(
                         Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
@@ -434,6 +503,35 @@ class MainActivity : FlutterActivity() {
 
                 "getLastActiveTab" -> {
                     result.success(EcosystemClipboardService.getLastActiveTab(this))
+                }
+
+                "getMyDeviceCertificate" -> {
+                    val devId = call.argument<String>("deviceId") ?: ""
+                    result.success(EcosystemClipboardService.getMyDeviceCertificateJson(this, devId))
+                }
+
+                "applyTrustCircleSync" -> {
+                    val json = call.argument<String>("payloadJson") ?: ""
+                    result.success(EcosystemClipboardService.applyTrustCircleSyncJson(this, json))
+                }
+
+                "verifyServerCertificate" -> {
+                    val serverId = call.argument<String>("serverDeviceId") ?: ""
+                    val serverPub = call.argument<String>("serverPubkey") ?: ""
+                    val certJson = call.argument<String>("certJson") ?: ""
+                    result.success(
+                        EcosystemClipboardService.verifyServerCertificateJson(
+                            this,
+                            serverId,
+                            serverPub,
+                            certJson
+                        )
+                    )
+                }
+
+                "isCircleRevoked" -> {
+                    val devId = call.argument<String>("deviceId") ?: ""
+                    result.success(EcosystemClipboardService.isCircleRevoked(this, devId))
                 }
 
                 else -> result.notImplemented()
@@ -504,6 +602,12 @@ class MainActivity : FlutterActivity() {
             } else {
                 cb?.success(false)
             }
+        } else if (requestCode == 8905) {
+            val cb = pendingPhoneStateResult
+            pendingPhoneStateResult = null
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED
+            cb?.success(granted)
         }
     }
 

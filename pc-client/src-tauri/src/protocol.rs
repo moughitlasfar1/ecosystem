@@ -4,6 +4,8 @@ use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+use crate::trust_circle::{DeviceCertificate, TrustCircleSyncPayload};
+
 pub const PROTOCOL_MAJOR: u32 = 1;
 pub const PROTOCOL_MINOR: u32 = 1;
 pub const SUPPORTED_PROTOCOL_RANGE: &str = "1.0..1.1";
@@ -166,6 +168,8 @@ pub enum EcosystemEvent {
         proto: Option<ProtocolVersion>,
         #[serde(skip_serializing_if = "Option::is_none")]
         caps: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_cert: Option<DeviceCertificate>,
         #[serde(skip_serializing_if = "Option::is_none")]
         app_version: Option<String>,
     },
@@ -186,7 +190,11 @@ pub enum EcosystemEvent {
     EncryptedFrame { counter: u64, ciphertext: String },
 
     #[serde(rename = "auth_response")]
-    AuthResponse { signature: String },
+    AuthResponse {
+        signature: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_cert: Option<DeviceCertificate>,
+    },
 
     #[serde(rename = "auth_result")]
     AuthResult {
@@ -217,6 +225,8 @@ pub enum EcosystemEvent {
         session_token: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         negotiated_caps: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trust_circle_sync: Option<TrustCircleSyncPayload>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },

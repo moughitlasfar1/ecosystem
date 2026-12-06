@@ -65,12 +65,21 @@ class EcosystemClipboardService : Service() {
         const val KEY_TRUSTED_WIFI_ONLY = "trusted_wifi_only"
         const val KEY_TRUSTED_WIFI_SSIDS = "trusted_wifi_ssids"
         const val KEY_LAST_ACTIVE_TAB = "last_active_tab"
+        const val KEY_UNIVERSAL_CONTROL_OPT_IN = "universal_control_opt_in"
+        const val KEY_ACTIVE_REMOTE_TARGET = "active_remote_target"
+        const val EXTRA_BOOT_START = "ecosystem_boot_start"
 
         @Volatile
         var lastRemoteText: String? = null
 
         @Volatile
         var lastRemoteHash: String? = null
+
+        @Volatile
+        var activeRemoteTarget: String = "pc"
+
+        @Volatile
+        var bootLaunchInProgress: Boolean = false
 
         fun sha256Hex(bytes: ByteArray): String {
             val md = MessageDigest.getInstance("SHA-256")
@@ -79,6 +88,125 @@ class EcosystemClipboardService : Service() {
 
         @Volatile
         private var instance: EcosystemClipboardService? = null
+
+        fun isUniversalControlOptIn(context: Context): Boolean {
+            return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_UNIVERSAL_CONTROL_OPT_IN, false)
+        }
+
+        fun setUniversalControlOptIn(context: Context, enabled: Boolean): Boolean {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_UNIVERSAL_CONTROL_OPT_IN, enabled)
+                .apply()
+            if (!enabled) {
+                EcosystemAccessibilityService.disableActiveService()
+            }
+            return enabled
+        }
+
+        fun getActiveRemoteTarget(context: Context): String {
+            val stored = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_ACTIVE_REMOTE_TARGET, null)
+            val resolved = if (stored == "tv") "tv" else if (stored == "pc") "pc" else activeRemoteTarget
+            activeRemoteTarget = resolved
+            return resolved
+        }
+
+        fun setActiveRemoteTarget(context: Context, target: String) {
+            val clean = if (target == "tv") "tv" else "pc"
+            activeRemoteTarget = clean
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_ACTIVE_REMOTE_TARGET, clean)
+                .apply()
+        }
+
+        fun hasAuthenticatedPeer(target: String? = null): Boolean {
+            val svc = instance ?: return false
+            return when (target) {
+                "tv" -> {
+                    val tv = svc.peers["tv"]
+                    val pc = svc.peers["pc"]
+                    (tv?.connected == true && tv.authenticated) ||
+                        (pc?.connected == true && pc.authenticated)
+                }
+                "pc" -> {
+                    val pc = svc.peers["pc"]
+                    pc?.connected == true && pc.authenticated
+                }
+                else -> svc.peers.values.any { it.connected && it.authenticated }
+            }
+        }
+
+        fun sendMediaControl(
+            context: Context,
+            action: String,
+            volume: Float? = null,
+            target: String? = null
+        ): Boolean {
+            val svc = instance ?: return false
+            val resolvedTarget = (target ?: getActiveRemoteTarget(context)).let {
+                if (it == "tv") "tv" else "pc"
+            }
+            val peer = if (resolvedTarget == "tv") {
+                val directTv = svc.peers["tv"]
+                if (directTv != null && directTv.connected && directTv.authenticated &&
+                    directTv.socket != null && directTv.channel != null
+                ) {
+                    directTv
+                } else {
+                    svc.peers["pc"]
+                }
+            } else {
+                svc.peers["pc"]
+            }
+            if (peer == null || !peer.connected || !peer.authenticated) return false
+            val ws = peer.socket ?: return false
+            val ch = peer.channel ?: return false
+            val payload = QuickActionHelpers.buildMediaControlPayload(
+                deviceId = currentDeviceId(context),
+                timestampMs = System.currentTimeMillis(),
+                action = action,
+                volume = volume,
+                target = resolvedTarget
+            )
+            return svc.sendEncrypted(ws, ch, payload)
+        }
+
+        fun sendKeyAction(
+            context: Context,
+            key: String,
+            longPress: Boolean = false,
+            target: String? = null
+        ): Boolean {
+            val svc = instance ?: return false
+            val resolvedTarget = (target ?: getActiveRemoteTarget(context)).let {
+                if (it == "tv") "tv" else "pc"
+            }
+            val peer = if (resolvedTarget == "tv") {
+                val directTv = svc.peers["tv"]
+                if (directTv != null && directTv.connected && directTv.authenticated &&
+                    directTv.socket != null && directTv.channel != null
+                ) {
+                    directTv
+                } else {
+                    svc.peers["pc"]
+                }
+            } else {
+                svc.peers["pc"]
+            }
+            if (peer == null || !peer.connected || !peer.authenticated) return false
+            val ws = peer.socket ?: return false
+            val ch = peer.channel ?: return false
+            val payload = QuickActionHelpers.buildKeyActionPayload(
+                deviceId = currentDeviceId(context),
+                timestampMs = System.currentTimeMillis(),
+                key = key,
+                longPress = longPress
+            )
+            return svc.sendEncrypted(ws, ch, payload)
+        }
 
         fun sendRawJson(json: String): Boolean {
             return instance?.broadcastToAllPeers(json) ?: false
@@ -150,6 +278,42 @@ class EcosystemClipboardService : Service() {
         fun savePinnedServerKey(context: Context, serverDeviceId: String, serverPublicKeyB64: String) {
             val sec = instance?.securityStore ?: DeviceSecurityStore(context)
             sec.savePinnedServerKey(serverDeviceId, serverPublicKeyB64)
+        }
+
+        fun getMyDeviceCertificateJson(context: Context, deviceId: String): String? {
+            val sec = instance?.securityStore ?: DeviceSecurityStore(context)
+            return sec.myCertificateJson(deviceId)?.toString()
+        }
+
+        fun applyTrustCircleSyncJson(context: Context, payloadJson: String): List<String>? {
+            val obj = try {
+                JSONObject(payloadJson)
+            } catch (_: Exception) {
+                return null
+            }
+            val sec = instance?.securityStore ?: DeviceSecurityStore(context)
+            val res = sec.applyTrustCircleSync(obj)
+            return res.getOrNull()
+        }
+
+        fun verifyServerCertificateJson(
+            context: Context,
+            serverDeviceId: String,
+            serverPubkeyB64: String,
+            certJson: String
+        ): Boolean {
+            val obj = try {
+                JSONObject(certJson)
+            } catch (_: Exception) {
+                return false
+            }
+            val sec = instance?.securityStore ?: DeviceSecurityStore(context)
+            return sec.verifyServerCertificate(serverDeviceId, serverPubkeyB64, obj)
+        }
+
+        fun isCircleRevoked(context: Context, deviceId: String): Boolean {
+            val sec = instance?.securityStore ?: DeviceSecurityStore(context)
+            return sec.trustCircle.isRevoked(deviceId)
         }
 
         fun syncIdentity(context: Context, deviceId: String, privateSeedB64: String?) {
@@ -499,19 +663,11 @@ class EcosystemClipboardService : Service() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        activeRemoteTarget = getActiveRemoteTarget(this)
         securityStore = DeviceSecurityStore(this)
         ensureNotificationChannel()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val hasMic = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
-            val fgsTypes = if (hasMic) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-            }
+            val fgsTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
             startForeground(NOTIFICATION_ID, buildNotification("Encrypted mesh ready"), fgsTypes)
         } else {
             startForeground(NOTIFICATION_ID, buildNotification("Encrypted mesh ready"))
@@ -535,6 +691,25 @@ class EcosystemClipboardService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val isBootStart = (intent?.getBooleanExtra(EXTRA_BOOT_START, false) == true) || bootLaunchInProgress
+        bootLaunchInProgress = false
+        if (!isBootStart && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val hasMic = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (hasMic) {
+                try {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        buildNotification("Encrypted mesh ready"),
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    )
+                } catch (_: Exception) {
+                }
+            }
+        }
         if (intent?.action == FindDeviceAlarm.ACTION_STOP_RING) {
             FindDeviceAlarm.stop(this)
             return START_STICKY
@@ -649,6 +824,7 @@ class EcosystemClipboardService : Service() {
                 state.authenticated = false
                 state.channel = null
                 EcosystemAccessibilityService.instance?.hideCursor()
+                EcosystemMediaSessionService.onTargetDisconnected(this@EcosystemClipboardService, role)
                 refreshStatusNotification()
                 scheduleReconnect(role, state)
             }
@@ -658,6 +834,7 @@ class EcosystemClipboardService : Service() {
                 state.authenticated = false
                 state.channel = null
                 EcosystemAccessibilityService.instance?.hideCursor()
+                EcosystemMediaSessionService.onTargetDisconnected(this@EcosystemClipboardService, role)
                 refreshStatusNotification()
                 scheduleReconnect(role, state)
             }
@@ -706,15 +883,17 @@ class EcosystemClipboardService : Service() {
     }
 
     private fun sendEncrypted(ws: WebSocket, ch: SecureChannelKt, plaintextJson: String): Boolean {
-        val (counter, ct) = ch.encryptText(plaintextJson)
-        val frame = JSONObject()
-            .put("type", "encrypted_frame")
-            .put("device_id", currentDeviceId(this))
-            .put("timestamp", System.currentTimeMillis())
-            .put("counter", counter)
-            .put("ciphertext", ct)
-            .toString()
-        return ws.send(frame)
+        synchronized(ch) {
+            val (counter, ct) = ch.encryptText(plaintextJson)
+            val frame = JSONObject()
+                .put("type", "encrypted_frame")
+                .put("device_id", currentDeviceId(this))
+                .put("timestamp", System.currentTimeMillis())
+                .put("counter", counter)
+                .put("ciphertext", ct)
+                .toString()
+            return ws.send(frame)
+        }
     }
 
     private fun broadcastToAllPeers(json: String): Boolean {
@@ -744,9 +923,19 @@ class EcosystemClipboardService : Service() {
                 val srvPub = CryptoPrimitives.decodeBase64(srvPubB64) ?: return
                 val srvSig = outer.optString("server_signature", "")
 
-                // Mutual authentication: require pinned server Ed25519 key + valid signature (with v1.1 hello hash)!
+                // Mutual authentication: check CRL revocation, then pinned key OR valid root-signed Trust Circle cert!
+                if (securityStore.trustCircle.isRevoked(serverId)) {
+                    ws.close(4003, "Revoked server identity")
+                    return
+                }
                 val pinned = securityStore.getPinnedServerKey(serverId)
-                if (pinned == null || !CryptoPrimitives.constantTimeEquals(pinned, srvPubB64)) {
+                val trustedByPin = pinned != null && CryptoPrimitives.constantTimeEquals(pinned, srvPubB64)
+                val trustedByCircle = pinned == null && securityStore.verifyServerCertificate(
+                    serverId,
+                    srvPubB64,
+                    outer.optJSONObject("device_cert")
+                )
+                if (!trustedByPin && !trustedByCircle) {
                     ws.close(4003, "Unpinned server identity")
                     return
                 }
@@ -791,6 +980,7 @@ class EcosystemClipboardService : Service() {
                     "quick_actions",
                     "storage_browser",
                     "telemetry",
+                    "trust_circle",
                     "tv_voice_search",
                     "universal_control"
                 )
@@ -810,7 +1000,7 @@ class EcosystemClipboardService : Service() {
                     .put("client_nonce", CryptoPrimitives.encodeBase64(cliNonce))
                     .put("proto", JSONObject().put("major", 1).put("minor", 1))
                     .put("caps", JSONArray(myCaps))
-                    .put("app_version", "1.6.0")
+                    .put("app_version", "1.7.0")
                     .toString()
                 ws.send(kex)
 
@@ -827,14 +1017,17 @@ class EcosystemClipboardService : Service() {
                 state.channel = ch
 
                 // Sign channel_binding inside the encrypted AEAD channel
+                val myDevId = currentDeviceId(this)
                 val sig = securityStore.signBytes(ch.channelBinding)
-                val authResp = JSONObject()
+                val authRespObj = JSONObject()
                     .put("type", "auth_response")
-                    .put("device_id", currentDeviceId(this))
+                    .put("device_id", myDevId)
                     .put("timestamp", System.currentTimeMillis())
                     .put("signature", sig)
-                    .toString()
-                sendEncrypted(ws, ch, authResp)
+                securityStore.myCertificateJson(myDevId)?.let {
+                    authRespObj.put("device_cert", it)
+                }
+                sendEncrypted(ws, ch, authRespObj.toString())
                 return
             }
 
@@ -995,8 +1188,36 @@ class EcosystemClipboardService : Service() {
                     }
                 }
 
+                "media_state" -> {
+                    if (!state.authenticated || isRunningOnTv()) return
+                    val fallbackTarget = if (state === peers["tv"]) "tv" else "pc"
+                    val target = obj.optString("target", fallbackTarget).ifBlank { fallbackTarget }
+                    val player = obj.optString("player", "")
+                    val status = obj.optString("status", "stopped")
+                    val title = obj.optString("title", "")
+                    val artist = obj.optString("artist", "")
+                    val volume = if (obj.has("volume") && !obj.isNull("volume")) obj.optDouble("volume", Double.NaN) else Double.NaN
+                    val muted = obj.optBoolean("muted", false)
+                    val positionMs = if (obj.has("position_ms") && !obj.isNull("position_ms")) obj.optLong("position_ms", 0L) else 0L
+                    EcosystemMediaSessionService.updateFromMediaState(
+                        context = this,
+                        target = target,
+                        player = player,
+                        status = status,
+                        title = title,
+                        artist = artist,
+                        volume = if (volume.isNaN()) null else volume,
+                        muted = muted,
+                        positionMs = positionMs
+                    )
+                }
+
                 "universal_control_state" -> {
                     if (!state.authenticated) return
+                    if (!isUniversalControlOptIn(this)) {
+                        EcosystemAccessibilityService.disableActiveService()
+                        return
+                    }
                     val active = obj.optBoolean("active", false)
                     val target = obj.optString("target", "phone")
                     val myRole = if (isRunningOnTv()) "tv" else "phone"
@@ -1009,6 +1230,10 @@ class EcosystemClipboardService : Service() {
 
                 "remote_pointer" -> {
                     if (!state.authenticated) return
+                    if (!isUniversalControlOptIn(this)) {
+                        EcosystemAccessibilityService.disableActiveService()
+                        return
+                    }
                     val target = obj.optString("target", "")
                     val myRole = if (isRunningOnTv()) "tv" else "phone"
                     if (target.isNotEmpty() && target != myRole) return
@@ -1374,39 +1599,12 @@ class EcosystemClipboardService : Service() {
             val circleId = obj.optString("circle_id", "")
             val circlePub = obj.optString("circle_pubkey", "")
             val crlVersion = obj.optLong("crl_version", 0L)
-            val crlSig = obj.optString("crl_signature", "")
-            val revArr = obj.optJSONArray("revoked_device_ids") ?: JSONArray()
-            if (circleId.isEmpty() || circlePub.isEmpty() || crlSig.isEmpty()) return
-
-            val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val pinnedCirclePub = prefs.getString("trust_circle_pubkey", null)
-            if (pinnedCirclePub != null && !CryptoPrimitives.constantTimeEquals(pinnedCirclePub, circlePub)) {
-                return
-            }
-            val lastCrl = prefs.getLong("trust_circle_crl_version", 0L)
-            if (crlVersion < lastCrl) return
-
-            val revoked = mutableListOf<String>()
-            for (i in 0 until revArr.length()) {
-                val id = revArr.optString(i, "")
-                if (id.isNotEmpty()) revoked.add(id)
-            }
-            val sorted = revoked.distinct().sorted()
-            val canonicalCrl = "ecosystem-crl-v1|$circleId|$crlVersion|${sorted.joinToString(",")}"
-                .toByteArray(Charsets.UTF_8)
-            if (!CryptoPrimitives.ed25519Verify(circlePub, canonicalCrl, crlSig)) {
-                return
-            }
-
-            prefs.edit()
-                .putString("trust_circle_id", circleId)
-                .putString("trust_circle_pubkey", circlePub)
-                .putLong("trust_circle_crl_version", crlVersion)
-                .apply()
-
-            // Propagate revocations immediately across local peer trust store
-            for (revId in sorted) {
-                securityStore.policy.revokePeer(revId)
+            if (securityStore.applyTrustCircleSync(obj).isSuccess) {
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                    .putString("trust_circle_id", circleId)
+                    .putString("trust_circle_pubkey", circlePub)
+                    .putLong("trust_circle_crl_version", crlVersion)
+                    .apply()
             }
         } catch (_: Exception) {
         }

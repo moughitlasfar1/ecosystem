@@ -212,6 +212,13 @@ export interface TrustCircleStatus {
   members: DeviceCertificate[];
 }
 
+export interface TrustCircleBackupResult {
+  path: string;
+  bundle_json: string;
+  circle_id: string;
+  crl_version: number;
+}
+
 export interface DeviceTelemetryInfo {
   device_id: string;
   device_type: 'pc' | 'phone' | 'tv' | string;
@@ -244,6 +251,8 @@ export interface TvVoiceStatus {
   mic_mode: 'auto' | 'phone' | 'pc' | string;
   active_mic?: string | null;
   auto_detect_tv: boolean;
+  pc_mic_consent: boolean;
+  pc_mic_recording: boolean;
   language: string;
   session_id?: string | null;
   partial_transcript: string;
@@ -253,6 +262,14 @@ export interface TvVoiceStatus {
   phone_rms_db?: number | null;
   pc_mic_available: boolean;
   local_stt_engine?: string | null;
+}
+
+export interface SessionGrantsSnapshot {
+  screen_device_id?: string | null;
+  camera_device_id?: string | null;
+  mic_device_id?: string | null;
+  audio_device_id?: string | null;
+  storage_device_id?: string | null;
 }
 
 export interface SharedFileEntry {
@@ -296,6 +313,8 @@ export interface HubStatus {
   mic?: MicStatus;
   display_stream?: DisplayStreamStatus;
   universal_control?: UniversalControlInfo;
+  session_grants?: SessionGrantsSnapshot;
+  connected_peer_ids?: string[];
   active_transfers?: TransferSummary[];
   pending_transfers?: PendingTransferPrompt[];
 }

@@ -3,7 +3,7 @@ import 'package:uuid/uuid.dart';
 
 const int kProtocolMajor = 1;
 const int kProtocolMinor = 1;
-const String kAppVersion = '1.6.0';
+const String kAppVersion = '1.7.0';
 const String kSupportedProtocolRange = '1.0..1.1';
 
 const List<String> kBaselineV10Caps = ['cast', 'clipboard', 'input'];
@@ -628,13 +628,17 @@ class EcosystemMessage {
   factory EcosystemMessage.authResponse({
     required String deviceId,
     required String signature,
+    Map<String, dynamic>? deviceCert,
   }) =>
       EcosystemMessage(
         type: 'auth_response',
         deviceId: deviceId,
         timestamp: nowMs(),
         id: newId(),
-        fields: {'signature': signature},
+        fields: {
+          'signature': signature,
+          if (deviceCert != null) 'device_cert': deviceCert,
+        },
       );
 
   factory EcosystemMessage.pairRequest({

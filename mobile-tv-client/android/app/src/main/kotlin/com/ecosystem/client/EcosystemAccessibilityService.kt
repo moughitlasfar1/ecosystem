@@ -43,6 +43,12 @@ class EcosystemAccessibilityService : AccessibilityService() {
             private set
 
         fun isEnabled(): Boolean = instance != null
+
+        fun disableActiveService(): Boolean {
+            val svc = instance ?: return false
+            svc.disableService()
+            return true
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -194,6 +200,14 @@ class EcosystemAccessibilityService : AccessibilityService() {
             nm.notify(UC_NOTIF_ID, notif)
         } catch (_: Exception) {
         }
+    }
+
+    fun disableService() {
+        hideCursor()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            disableSelf()
+        }
+        instance = null
     }
 
     fun hideCursor() {

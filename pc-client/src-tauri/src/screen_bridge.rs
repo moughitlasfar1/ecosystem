@@ -231,6 +231,11 @@ impl ScreenStreamManager {
             *b = "idle".to_string();
         }
     }
+
+    #[cfg(test)]
+    pub fn set_active_for_test(&self, active: bool) {
+        self.active.store(active, Ordering::SeqCst);
+    }
 }
 
 #[cfg(target_os = "linux")]
