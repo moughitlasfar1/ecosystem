@@ -345,6 +345,65 @@ class PlatformBridge {
     }
   }
 
+  Future<Map<String, dynamic>?> getAutomationSettings() async {
+    try {
+      final raw = await _channel.invokeMethod<Map>('getAutomationSettings');
+      return raw == null ? null : Map<String, dynamic>.from(raw);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<Map<String, dynamic>?> setTrustedWifiOnly(bool enabled) async {
+    try {
+      final raw = await _channel.invokeMethod<Map>(
+        'setTrustedWifiOnly',
+        {'enabled': enabled},
+      );
+      return raw == null ? null : Map<String, dynamic>.from(raw);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<Map<String, dynamic>?> addTrustedWifiSsid(String ssid) async {
+    try {
+      final raw = await _channel.invokeMethod<Map>(
+        'addTrustedWifiSsid',
+        {'ssid': ssid},
+      );
+      return raw == null ? null : Map<String, dynamic>.from(raw);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<Map<String, dynamic>?> removeTrustedWifiSsid(String ssid) async {
+    try {
+      final raw = await _channel.invokeMethod<Map>(
+        'removeTrustedWifiSsid',
+        {'ssid': ssid},
+      );
+      return raw == null ? null : Map<String, dynamic>.from(raw);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> setLastActiveTab(int tab) async {
+    try {
+      await _channel.invokeMethod('setLastActiveTab', {'tab': tab});
+    } catch (_) {}
+  }
+
+  Future<int> getLastActiveTab() async {
+    try {
+      return await _channel.invokeMethod<int>('getLastActiveTab') ?? 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
   Future<void> dispose() async {
     await _localPeerMsgController.close();
     await _sharedFilesController.close();

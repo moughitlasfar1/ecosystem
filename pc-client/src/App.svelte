@@ -3,6 +3,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { getCurrentWebview } from '@tauri-apps/api/webview';
   import QRCode from 'qrcode';
+  import { isRtl, t as tr, type I18nKey, type Locale } from './lib/i18n';
   import type {
     AdbDeviceInfo,
     ClipboardHistorySummary,
@@ -79,6 +80,34 @@
   let qrDataUrl = $state('');
   let lastQrUri = '';
   let copiedUri = $state(false);
+  let guestQrDataUrl = $state('');
+  let lastGuestUrl = '';
+
+  let locale = $state<Locale>(
+    typeof localStorage !== 'undefined' &&
+      (localStorage.getItem('ecosystem_locale') === 'fr' ||
+        localStorage.getItem('ecosystem_locale') === 'ar')
+      ? (localStorage.getItem('ecosystem_locale') as Locale)
+      : 'en'
+  );
+
+  function setLocale(next: Locale) {
+    locale = next;
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('ecosystem_locale', next);
+    }
+  }
+
+  function msg(key: I18nKey): string {
+    return tr(locale, key);
+  }
+
+  $effect(() => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.lang = locale;
+      document.documentElement.dir = isRtl(locale) ? 'rtl' : 'ltr';
+    }
+  });
 
   // First-Run 60s Wizard state
   let showWizard = $state(false);
@@ -213,6 +242,25 @@
     }
   }
 
+  async function updateGuestQr(url?: string) {
+    if (!url) {
+      guestQrDataUrl = '';
+      lastGuestUrl = '';
+      return;
+    }
+    if (url === lastGuestUrl) return;
+    lastGuestUrl = url;
+    try {
+      guestQrDataUrl = await QRCode.toDataURL(url, {
+        width: 140,
+        margin: 1,
+        color: { dark: '#002021', light: '#FFFFFF' },
+      });
+    } catch {
+      guestQrDataUrl = '';
+    }
+  }
+
   async function refreshStatus() {
     try {
       const [next, targets, files] = await Promise.all([
@@ -223,7 +271,7 @@
       status = next;
       adbTargets = targets;
       receivedFiles = files;
-      await updateQr(next.pairing_uri);
+      await Promise.all([updateQr(next.pairing_uri), updateGuestQr(next.guest_remote?.url)]);
 
       if (!wizardAutoChecked) {
         wizardAutoChecked = true;
@@ -382,6 +430,58 @@
       if (err) {
         // Fallback opens downloads folder cleanly
       }
+    }
+  }
+
+  async function startGuestRemote() {
+    try {
+      await invoke('start_guest_remote', { ttlMins: 15 });
+      await refreshStatus();
+      setUiMode('advanced');
+      activeTab = 'security';
+      showToast('15-min Guest Web Remote QR created — approval required on join');
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  async function approveGuestRemote(approved: boolean) {
+    try {
+      await invoke('approve_guest_remote', { approved });
+      await refreshStatus();
+      showToast(approved ? 'Guest browser touchpad approved ✓' : 'Guest request denied');
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  async function revokeGuestRemote() {
+    try {
+      await invoke('revoke_guest_remote');
+      await refreshStatus();
+      showToast('Guest browser remote revoked immediately');
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  async function activateScene(scene: 'home' | 'movie') {
+    if (scene === 'home') {
+      activeTab = 'hub';
+      if (status?.audio_sink?.active && status?.audio_sink?.target === 'tv') {
+        await invoke('stop_audio_sink').catch(() => {});
+      }
+      const phone = pairedPhone();
+      if (phone && !phone.permissions.clipboard) {
+        await togglePeerPerm(phone, 'clipboard');
+      }
+      await refreshStatus();
+      showToast(`${msg('scene.home')} ✓ ${msg('scene.home.tip')}`);
+    } else {
+      activeTarget = 'tv';
+      audioTarget = 'tv';
+      activeTab = 'control';
+      showToast(`${msg('scene.movie')} ✓ ${msg('scene.movie.tip')}`);
     }
   }
 
@@ -549,6 +649,30 @@
       keywords: 'downloads folder files',
       badge: 'Files',
       run: () => openFolder(),
+    },
+    {
+      id: 'scene_home',
+      title: 'Scene: Home Mode',
+      subtitle: 'Connect devices and enable clipboard sync on trusted LAN',
+      keywords: 'scene home sync clipboard auto',
+      badge: 'Scene',
+      run: () => activateScene('home'),
+    },
+    {
+      id: 'scene_movie',
+      title: 'Scene: Movie Mode',
+      subtitle: 'Switch directly to Android TV Remote & TV audio target',
+      keywords: 'scene movie tv remote cinema audio',
+      badge: 'Scene',
+      run: () => activateScene('movie'),
+    },
+    {
+      id: 'guest_remote',
+      title: status?.guest_remote?.active ? 'Revoke Guest Web Remote' : 'Start 15-min Guest Web Remote',
+      subtitle: 'Generate a temporary approval-gated browser touchpad QR for a friend',
+      keywords: 'guest remote qr browser touchpad friend',
+      badge: 'Guest',
+      run: () => (status?.guest_remote?.active ? revokeGuestRemote() : startGuestRemote()),
     },
   ]);
 
@@ -1351,7 +1475,7 @@
     <!-- Recent Activity Feed (Transfers & Handoffs) -->
     <div class="surface-card">
       <div class="card-top">
-        <h3>Activity Feed</h3>
+        <h3>{msg('feed.title')}</h3>
         <div class="pill-row">
           {#if (status?.recent_handoffs?.length ?? 0) > 0}
             <button class="btn-soft" onclick={async () => { await invoke('clear_handoffs'); await refreshStatus(); }}>Clear Links</button>
@@ -1361,9 +1485,7 @@
       </div>
 
       {#if (status?.active_transfers?.length ?? 0) === 0 && (status?.recent_handoffs?.length ?? 0) === 0 && receivedFiles.length === 0}
-        <p class="muted-copy">
-          Try sharing a link or photo from your phone — recent handoffs and transfers appear here with one-tap Open, Retry, or Cancel.
-        </p>
+        <p class="muted-copy">{msg('feed.empty')}</p>
       {:else}
         <div class="files-list">
           {#if status?.active_transfers}
@@ -1456,16 +1578,14 @@
     <!-- Clipboard History with Pinning -->
     <div class="surface-card">
       <div class="card-top">
-        <h3>Clipboard History</h3>
+        <h3>{msg('clip.title')}</h3>
         {#if (status?.clipboard_history?.length ?? 0) > 0}
-          <button class="btn-soft" onclick={clearUnpinnedClipboard}>Clear Unpinned</button>
+          <button class="btn-soft" onclick={clearUnpinnedClipboard}>{msg('clip.clear')}</button>
         {/if}
       </div>
 
       {#if !status?.clipboard_history || status.clipboard_history.length === 0}
-        <p class="muted-copy">
-          Copy text, links, or images on your PC or Phone to build a pinned clipboard history with one-tap resend.
-        </p>
+        <p class="muted-copy">{msg('clip.empty')}</p>
       {:else}
         <div class="files-list">
           {#each status.clipboard_history.slice(0, 8) as item}
@@ -1485,12 +1605,12 @@
                   onclick={() => togglePinClipboard(item.id)}
                   title={item.pinned ? 'Unpin' : 'Pin forever'}
                 >
-                  {item.pinned ? 'Pinned' : 'Pin'}
+                  {item.pinned ? msg('clip.pinned') : msg('clip.pin')}
                 </button>
-                <button class="btn-soft" onclick={() => applyClipboardItem(item, false)}>Copy</button>
-                <button class="btn-primary-sm" onclick={() => applyClipboardItem(item, true)}>Resend</button>
+                <button class="btn-soft" onclick={() => applyClipboardItem(item, false)}>{msg('clip.copy')}</button>
+                <button class="btn-primary-sm" onclick={() => applyClipboardItem(item, true)}>{msg('clip.resend')}</button>
                 {#if item.is_url && item.text_payload}
-                  <button class="btn-teal-sm" onclick={() => openHandoff(item.text_payload!)}>Open</button>
+                  <button class="btn-teal-sm" onclick={() => openHandoff(item.text_payload!)}>{msg('clip.open')}</button>
                 {/if}
               </div>
             </div>
@@ -1510,7 +1630,7 @@
           <path d="M3 11l9-8 9 8v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z" />
         </svg>
       </span>
-      <span>Hub</span>
+      <span>{msg('nav.hub')}</span>
     </button>
 
     <button class="rail-item" class:active={activeTab === 'control'} onclick={() => (activeTab = 'control')}>
@@ -1520,7 +1640,7 @@
           <path d="M3 15h18" />
         </svg>
       </span>
-      <span>Control</span>
+      <span>{msg('nav.control')}</span>
     </button>
 
     <button class="rail-item" class:active={activeTab === 'files'} onclick={() => (activeTab = 'files')}>
@@ -1532,7 +1652,7 @@
           <span class="rail-badge">{status?.pending_transfers?.length}</span>
         {/if}
       </span>
-      <span>Files</span>
+      <span>{msg('nav.files')}</span>
     </button>
 
     {#if uiMode === 'advanced'}
@@ -1543,7 +1663,7 @@
             <rect x="3" y="6" width="12" height="12" rx="2.5" />
           </svg>
         </span>
-        <span>Studio</span>
+        <span>{msg('nav.studio')}</span>
       </button>
 
       <button class="rail-item" class:active={activeTab === 'security'} onclick={() => (activeTab = 'security')}>
@@ -1552,7 +1672,7 @@
             <path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z" />
           </svg>
         </span>
-        <span>Security</span>
+        <span>{msg('nav.security')}</span>
       </button>
     {/if}
 
@@ -1569,7 +1689,7 @@
           <path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6" />
         </svg>
       </span>
-      <span>{uiMode === 'simple' ? 'Advanced' : 'Simple'}</span>
+      <span>{uiMode === 'simple' ? msg('mode.advanced') : msg('mode.simple')}</span>
     </button>
   </nav>
 
@@ -1578,36 +1698,53 @@
     {#if activeTab === 'hub'}
       <header class="hero">
         <div>
-          <div class="eyebrow">ECOSYSTEM</div>
-          <h1>{activeDeviceCount()} devices,<br />one flow</h1>
+          <div class="eyebrow">{msg('hero.eyebrow')}</div>
+          <h1><span style="white-space: pre-line">{activeDeviceCount()} {msg('hero.title.suffix')}</span></h1>
         </div>
-        <div class="hero-actions">
+        <div class="hero-actions" style="flex-wrap: wrap; align-items: center;">
+          <div class="mode-seg" role="group" aria-label="Scenes">
+            <button class="mode-btn" onclick={() => activateScene('home')} title={msg('scene.home.tip')}>
+              {msg('scene.home')}
+            </button>
+            <button class="mode-btn" onclick={() => activateScene('movie')} title={msg('scene.movie.tip')}>
+              {msg('scene.movie')}
+            </button>
+          </div>
+          <div class="mode-seg" role="group" aria-label={msg('lang.label')}>
+            {#each ['en', 'fr', 'ar'] as loc}
+              <button
+                class="mode-btn"
+                class:active={locale === loc}
+                onclick={() => setLocale(loc as Locale)}
+              >{loc.toUpperCase()}</button>
+            {/each}
+          </div>
           <button
             class="btn-soft"
             style="height: 48px; border-radius: 24px;"
             onclick={openPalette}
             title="Open Command Palette (Ctrl+K)"
           >
-            ⌘ / Ctrl+K
+            {msg('hero.palette')}
           </button>
           <button
             class="btn-soft"
             style="height: 48px; border-radius: 24px;"
             onclick={openWizard}
           >
-            60s Wizard
+            {msg('hero.wizard')}
           </button>
           <div class="mode-seg" role="group" aria-label="Interface complexity">
             <button
               class="mode-btn"
               class:active={uiMode === 'simple'}
               onclick={() => setUiMode('simple')}
-            >Simple</button>
+            >{msg('mode.simple')}</button>
             <button
               class="mode-btn"
               class:active={uiMode === 'advanced'}
               onclick={() => setUiMode('advanced')}
-            >Advanced</button>
+            >{msg('mode.advanced')}</button>
           </div>
           {#if uiMode === 'advanced'}
             <button
@@ -1618,14 +1755,27 @@
                 else activeTab = 'security';
               }}
             >
-              Revoke device
+              {msg('hero.revoke')}
             </button>
           {/if}
           <button class="btn-primary-xl" onclick={enablePairingMode}>
-            Pair new device
+            {msg('hero.pair')}
           </button>
         </div>
       </header>
+
+      {#if status?.guest_remote?.pending_approval}
+        <div class="coral-panel">
+          <div class="coral-eyebrow">{msg('guest.title')}</div>
+          <h2 class="coral-heading">
+            {status.guest_remote.guest_name} ({status.guest_remote.pending_ip}) requests browser touchpad access
+          </h2>
+          <div class="coral-actions">
+            <button class="btn-coral-solid" onclick={() => approveGuestRemote(true)}>{msg('guest.approve')}</button>
+            <button class="btn-coral-white" onclick={() => approveGuestRemote(false)}>{msg('guest.deny')}</button>
+          </div>
+        </div>
+      {/if}
 
       {#if uiMode === 'simple'}
         <!-- Simple Mode: 4 Big Material 3 Expressive Action Cards -->
@@ -1637,9 +1787,9 @@
             onclick={pickAndDrop}
             onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') pickAndDrop(); }}
           >
-            <div class="hero-action-eyebrow">DROP OVER LAN</div>
-            <div class="hero-action-title">Send</div>
-            <div class="hero-action-sub">Pick or drag any file to Phone or TV</div>
+            <div class="hero-action-eyebrow">{msg('action.send.eyebrow')}</div>
+            <div class="hero-action-title">{msg('action.send.title')}</div>
+            <div class="hero-action-sub">{msg('action.send.sub')}</div>
             <div class="quick-actions-row">
               <button class="qa-chip" onclick={(e) => { e.stopPropagation(); pickAndSendFile('phone'); }}>To Phone</button>
               <button class="qa-chip" onclick={(e) => { e.stopPropagation(); pickAndSendFile('tv'); }}>To TV</button>
@@ -1653,9 +1803,9 @@
             onclick={() => (activeTab = 'control')}
             onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') activeTab = 'control'; }}
           >
-            <div class="hero-action-eyebrow">REMOTE & CURSOR</div>
-            <div class="hero-action-title">Control</div>
-            <div class="hero-action-sub">Drive TV D-Pad, apps, or Phone cursor</div>
+            <div class="hero-action-eyebrow">{msg('action.control.eyebrow')}</div>
+            <div class="hero-action-title">{msg('action.control.title')}</div>
+            <div class="hero-action-sub">{msg('action.control.sub')}</div>
             <div class="quick-actions-row">
               <button class="qa-chip" onclick={(e) => { e.stopPropagation(); activeTarget = 'tv'; activeTab = 'control'; }}>TV Remote</button>
               <button class="qa-chip" onclick={(e) => { e.stopPropagation(); setUiMode('advanced'); activeTab = 'studio'; }}>Phone Cursor</button>
@@ -1669,9 +1819,9 @@
             onclick={castSmart}
             onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') castSmart(); }}
           >
-            <div class="hero-action-eyebrow">MEDIA & LINKS</div>
-            <div class="hero-action-title">Cast</div>
-            <div class="hero-action-sub">Stream a video or cast clipboard link</div>
+            <div class="hero-action-eyebrow">{msg('action.cast.eyebrow')}</div>
+            <div class="hero-action-title">{msg('action.cast.title')}</div>
+            <div class="hero-action-sub">{msg('action.cast.sub')}</div>
             <div class="quick-actions-row">
               <button class="qa-chip" onclick={(e) => { e.stopPropagation(); castClipboardLink(); }}>Clipboard Link</button>
               <button class="qa-chip" onclick={(e) => { e.stopPropagation(); browseFile().then(() => { if (selectedFilePath.trim()) castFile(selectedFilePath); }); }}>Pick Media</button>
@@ -1685,10 +1835,10 @@
             onclick={() => toggleRingDevice('phone')}
             onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') toggleRingDevice('phone'); }}
           >
-            <div class="hero-action-eyebrow">LOCATE DEVICES</div>
-            <div class="hero-action-title">{ringingTarget === 'phone' ? 'Ringing…' : 'Find'}</div>
+            <div class="hero-action-eyebrow">{msg('action.find.eyebrow')}</div>
+            <div class="hero-action-title">{ringingTarget === 'phone' ? msg('action.find.ringing') : msg('action.find.title')}</div>
             <div class="hero-action-sub">
-              {ringingTarget === 'phone' ? 'Tap again to silence alarm' : 'Ring Phone at alarm volume'}
+              {ringingTarget === 'phone' ? msg('action.find.sub_ringing') : msg('action.find.sub')}
             </div>
             <div class="quick-actions-row">
               <button class="qa-chip" onclick={(e) => { e.stopPropagation(); toggleRingDevice('phone'); }}>
@@ -2557,6 +2707,51 @@
           </div>
         </div>
         <button class="btn-primary-sm" onclick={syncTrustCircle}>Sync Circle Now</button>
+      </div>
+
+      <!-- Time-Limited Guest Browser Remote -->
+      <div class="surface-card">
+        <div class="card-top">
+          <div>
+            <h3 style="margin: 0 0 4px;">{msg('guest.title')}</h3>
+            <div class="file-meta">
+              {#if status?.guest_remote?.active}
+                {status.guest_remote.approved
+                  ? `Approved (${status.guest_remote.client_ip}) · ${status.guest_remote.events_count} input events · ${formatCountdown(status.guest_remote.remaining_secs)} left`
+                  : status.guest_remote.pending_approval
+                    ? `Waiting for approval: ${status.guest_remote.guest_name} (${status.guest_remote.pending_ip})`
+                    : `QR active · Expires in ${formatCountdown(status.guest_remote.remaining_secs)} · Input-only`}
+              {:else}
+                Generate a 15-minute browser touchpad link for a friend (requires your approval, zero file/clipboard access).
+              {/if}
+            </div>
+          </div>
+          <div class="pill-row">
+            {#if status?.guest_remote?.active}
+              <button class="btn-coral-sm" onclick={revokeGuestRemote}>{msg('guest.revoke')}</button>
+            {:else}
+              <button class="btn-teal-sm" onclick={startGuestRemote}>{msg('guest.start')}</button>
+            {/if}
+          </div>
+        </div>
+        {#if status?.guest_remote?.active}
+          <div class="wizard-pair-box" style="margin-top: 12px;">
+            <div style="min-width: 0; flex: 1;">
+              <code>{status.guest_remote.url}</code>
+              {#if status.guest_remote.pending_approval}
+                <div class="pill-row" style="margin-top: 10px;">
+                  <button class="btn-coral-solid" onclick={() => approveGuestRemote(true)}>{msg('guest.approve')}</button>
+                  <button class="btn-coral-white" onclick={() => approveGuestRemote(false)}>{msg('guest.deny')}</button>
+                </div>
+              {/if}
+            </div>
+            {#if guestQrDataUrl}
+              <div class="qr-pill">
+                <img src={guestQrDataUrl} alt="Guest Web Remote QR" width="120" height="120" />
+              </div>
+            {/if}
+          </div>
+        {/if}
       </div>
 
       <div class="surface-card">
@@ -4018,5 +4213,25 @@
   .palette-item.selected {
     background: var(--m3-primary-container);
     color: var(--m3-on-primary-container);
+  }
+
+  :global([dir='rtl']) .workspace {
+    padding: 32px 8px 32px 36px;
+  }
+
+  :global([dir='rtl']) .device-card,
+  :global([dir='rtl']) .preset-card,
+  :global([dir='rtl']) .palette-item {
+    text-align: right;
+  }
+
+  :global([dir='rtl']) .m3-thumb {
+    left: auto;
+    right: 6px;
+  }
+
+  :global([dir='rtl']) .m3-switch.on .m3-thumb {
+    left: auto;
+    right: 30px;
   }
 </style>

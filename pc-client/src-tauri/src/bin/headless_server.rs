@@ -61,6 +61,8 @@ async fn main() {
 
     let http_router = build_media_router(MediaServerState {
         registry: media_registry,
+        guest_remote: None,
+        guest_input_sink: None,
     });
 
     tokio::spawn(async move {

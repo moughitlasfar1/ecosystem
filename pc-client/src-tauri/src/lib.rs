@@ -4,6 +4,7 @@ pub mod clipboard_watcher;
 pub mod desktop_notify;
 pub mod discovery;
 pub mod doctor;
+pub mod guest_remote;
 pub mod media_server;
 pub mod mic_bridge;
 pub mod mpris_bridge;
@@ -31,6 +32,7 @@ use crate::audio_bridge::AudioSinkStatus;
 use crate::camera_bridge::CameraStatus;
 use crate::clipboard_watcher::ClipboardHistorySummary;
 use crate::discovery::DiscoveryAdvertiser;
+use crate::guest_remote::{GuestRemoteManager, GuestRemoteStatus, DEFAULT_GUEST_TTL_SECS};
 use crate::media_server::{MediaRegistry, SharedFileEntry};
 use crate::mic_bridge::MicStatus;
 use crate::mpris_bridge::MediaStateInfo;
@@ -62,6 +64,7 @@ pub struct AppContext {
     pub transfers: Arc<TransferManager>,
     pub service_state: Arc<ServiceState>,
     pub media_registry: MediaRegistry,
+    pub guest_remote: Arc<GuestRemoteManager>,
     pub outbound_tx: broadcast::Sender<String>,
     pub _advertiser: Option<DiscoveryAdvertiser>,
 }
@@ -92,6 +95,7 @@ pub struct HubStatus {
     pub recent_notifications: Vec<MirroredNotification>,
     pub recent_handoffs: Vec<HandoffItem>,
     pub clipboard_history: Vec<ClipboardHistorySummary>,
+    pub guest_remote: GuestRemoteStatus,
     pub current_media: Option<MediaStateInfo>,
     pub audio_sink: AudioSinkStatus,
     pub mic: MicStatus,
@@ -136,6 +140,9 @@ fn get_hub_status(ctx: State<'_, AppContext>) -> HubStatus {
         String::new()
     };
 
+    let clipboard_history = ctx.service_state.list_clipboard_history();
+    let guest_remote = ctx.guest_remote.status(&ip, MEDIA_PORT);
+
     HubStatus {
         device_id: ctx.device_id.clone(),
         device_name: ctx.device_name.clone(),
@@ -160,7 +167,8 @@ fn get_hub_status(ctx: State<'_, AppContext>) -> HubStatus {
         last_capture_path: ctx.service_state.last_capture_path(),
         recent_notifications: ctx.service_state.list_notifications(),
         recent_handoffs: ctx.service_state.list_handoffs(),
-        clipboard_history: ctx.service_state.list_clipboard_history(),
+        clipboard_history,
+        guest_remote,
         current_media: ctx.service_state.current_media(),
         audio_sink: ctx.service_state.audio.status(),
         mic: ctx.service_state.mic.status(),
@@ -1281,6 +1289,31 @@ fn open_local_path(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn start_guest_remote(ctx: State<'_, AppContext>, ttl_mins: Option<u64>) -> GuestRemoteStatus {
+    let ip = local_ip_address::local_ip()
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|_| "127.0.0.1".to_string());
+    let secs = ttl_mins
+        .map(|m| m.saturating_mul(60))
+        .unwrap_or(DEFAULT_GUEST_TTL_SECS);
+    ctx.guest_remote.start(&ip, MEDIA_PORT, secs)
+}
+
+#[tauri::command]
+fn approve_guest_remote(ctx: State<'_, AppContext>, approved: bool) -> GuestRemoteStatus {
+    let ip = local_ip_address::local_ip()
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|_| "127.0.0.1".to_string());
+    ctx.guest_remote.approve(approved, &ip, MEDIA_PORT)
+}
+
+#[tauri::command]
+fn revoke_guest_remote(ctx: State<'_, AppContext>) -> GuestRemoteStatus {
+    ctx.guest_remote.revoke();
+    GuestRemoteStatus::default()
+}
+
+#[tauri::command]
 fn install_kde_launcher() -> Result<String, String> {
     #[cfg(target_os = "linux")]
     {
@@ -1448,9 +1481,12 @@ pub fn run() {
         transfers: Arc::clone(&transfers),
         service_state: Arc::clone(&service_state),
         media_registry: media_registry.clone(),
+        guest_remote: Arc::new(GuestRemoteManager::new()),
         outbound_tx: outbound_tx.clone(),
         _advertiser: advertiser,
     };
+
+    let guest_remote_for_server = Arc::clone(&app_ctx.guest_remote);
 
     tauri::Builder::default()
         .manage(app_ctx)
@@ -1521,7 +1557,10 @@ pub fn run() {
             apply_clipboard_history_item,
             clear_unpinned_clipboard_history,
             cast_clipboard_url,
-            open_local_path
+            open_local_path,
+            start_guest_remote,
+            approve_guest_remote,
+            revoke_guest_remote
         ])
         .setup(move |app| {
             let _ = tray::setup_tray(app);
@@ -1551,8 +1590,15 @@ pub fn run() {
             });
 
             let media_reg = media_registry.clone();
+            let guest_mgr = Arc::clone(&guest_remote_for_server);
+            let guest_state = Arc::clone(&service_state);
+            let guest_sink: guest_remote::GuestInputCallback =
+                Arc::new(move |ev| guest_state.dispatch_guest_input(ev));
             tauri::async_runtime::spawn(async move {
-                if let Err(e) = media_server::start_media_server(MEDIA_PORT, media_reg).await {
+                if let Err(e) =
+                    media_server::start_media_server(MEDIA_PORT, media_reg, guest_mgr, guest_sink)
+                        .await
+                {
                     eprintln!("[Ecosystem][Media] Fatal server error: {}", e);
                 }
             });

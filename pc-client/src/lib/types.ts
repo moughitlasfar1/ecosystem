@@ -87,6 +87,19 @@ export interface ClipboardHistorySummary {
   text_payload?: string | null;
 }
 
+export interface GuestRemoteStatus {
+  active: boolean;
+  token: string;
+  url: string;
+  remaining_secs: number;
+  approved: boolean;
+  pending_approval: boolean;
+  pending_ip?: string | null;
+  client_ip?: string | null;
+  guest_name: string;
+  events_count: number;
+}
+
 export interface MediaStateInfo {
   player: string;
   status: 'playing' | 'paused' | 'stopped' | string;
@@ -252,6 +265,7 @@ export interface HubStatus {
   recent_notifications: MirroredNotification[];
   recent_handoffs?: HandoffItem[];
   clipboard_history?: ClipboardHistorySummary[];
+  guest_remote?: GuestRemoteStatus;
   current_media?: MediaStateInfo | null;
   audio_sink?: AudioSinkStatus;
   camera?: CameraStatus;

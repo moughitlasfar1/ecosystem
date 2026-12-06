@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'core/clipboard_bridge.dart';
+import 'core/l10n.dart';
 import 'mobile/mobile_home.dart';
 import 'tv/tv_home.dart';
 
@@ -30,11 +31,19 @@ class _EcosystemAppState extends State<EcosystemApp> {
   final PlatformBridge _platformBridge = PlatformBridge();
   bool _tvMode = false;
   bool _ready = false;
+  AppLocale _locale = AppLocale.en;
 
   @override
   void initState() {
     super.initState();
     _detectFormFactor();
+  }
+
+  Future<void> _updateLocale(AppLocale loc) async {
+    await EcosystemL10n.saveLocale(loc);
+    if (mounted) {
+      setState(() => _locale = loc);
+    }
   }
 
   void _applySystemChrome(bool isTv) {
@@ -57,10 +66,12 @@ class _EcosystemAppState extends State<EcosystemApp> {
 
   Future<void> _detectFormFactor() async {
     final isTv = await _platformBridge.isAndroidTv();
+    final savedLocale = await EcosystemL10n.loadSavedLocale();
     _applySystemChrome(isTv);
     if (mounted) {
       setState(() {
         _tvMode = isTv;
+        _locale = savedLocale;
         _ready = true;
       });
     }
@@ -230,27 +241,35 @@ class _EcosystemAppState extends State<EcosystemApp> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = EcosystemL10n(_locale);
     return MaterialApp(
       title: 'Ecosystem',
       debugShowCheckedModeBanner: false,
       theme: _tvMode ? _buildTvExpressiveTheme() : _buildPhoneExpressiveTheme(),
-      home: !_ready
-          ? const Scaffold(body: Center(child: CircularProgressIndicator()))
-          : _tvMode
-              ? TvHomeScreen(
-                  platformBridge: _platformBridge,
-                  onSwitchToMobile: () {
-                    _applySystemChrome(false);
-                    setState(() => _tvMode = false);
-                  },
-                )
-              : MobileHomeScreen(
-                  platformBridge: _platformBridge,
-                  onSwitchToTv: () {
-                    _applySystemChrome(true);
-                    setState(() => _tvMode = true);
-                  },
-                ),
+      home: Directionality(
+        textDirection: l10n.textDirection,
+        child: !_ready
+            ? const Scaffold(body: Center(child: CircularProgressIndicator()))
+            : _tvMode
+                ? TvHomeScreen(
+                    platformBridge: _platformBridge,
+                    l10n: l10n,
+                    onChangeLocale: _updateLocale,
+                    onSwitchToMobile: () {
+                      _applySystemChrome(false);
+                      setState(() => _tvMode = false);
+                    },
+                  )
+                : MobileHomeScreen(
+                    platformBridge: _platformBridge,
+                    l10n: l10n,
+                    onChangeLocale: _updateLocale,
+                    onSwitchToTv: () {
+                      _applySystemChrome(true);
+                      setState(() => _tvMode = true);
+                    },
+                  ),
+      ),
     );
   }
 }

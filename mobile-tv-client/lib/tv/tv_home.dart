@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../core/clipboard_bridge.dart';
 import '../core/discovery_service.dart';
+import '../core/l10n.dart';
 import '../core/pairing_service.dart';
 import '../core/protocol.dart';
 import '../core/secure_channel.dart';
@@ -34,11 +35,15 @@ class _TvNotificationBanner {
 class TvHomeScreen extends StatefulWidget {
   final PlatformBridge platformBridge;
   final VoidCallback onSwitchToMobile;
+  final EcosystemL10n l10n;
+  final ValueChanged<AppLocale>? onChangeLocale;
 
   const TvHomeScreen({
     super.key,
     required this.platformBridge,
     required this.onSwitchToMobile,
+    this.l10n = const EcosystemL10n(AppLocale.en),
+    this.onChangeLocale,
   });
 
   @override
@@ -617,8 +622,37 @@ class _TvHomeScreenState extends State<TvHomeScreen>
                         Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
+                            for (final loc in AppLocale.values) ...[
+                              InkWell(
+                                borderRadius: BorderRadius.circular(18),
+                                onTap: () => widget.onChangeLocale?.call(loc),
+                                child: Container(
+                                  height: 44,
+                                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                                  alignment: Alignment.center,
+                                  decoration: BoxDecoration(
+                                    color: widget.l10n.locale == loc
+                                        ? const Color(0xFF7FD6D8)
+                                        : Colors.white.withValues(alpha: 0.10),
+                                    borderRadius: BorderRadius.circular(18),
+                                  ),
+                                  child: Text(
+                                    EcosystemL10n(loc).code.toUpperCase(),
+                                    style: TextStyle(
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.w800,
+                                      color: widget.l10n.locale == loc
+                                          ? const Color(0xFF002021)
+                                          : const Color(0xFFE6F6F6),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                            ],
+                            const SizedBox(width: 6),
                             _statusPill(
-                              label: 'PC',
+                              label: widget.l10n.t('tab.pc'),
                               dotColor: _authenticated
                                   ? const Color(0xFFB9B9FF)
                                   : const Color(0xFFB9B9FF)
@@ -707,8 +741,8 @@ class _TvHomeScreenState extends State<TvHomeScreen>
                                       _tvFocusButton(
                                         index: 0,
                                         label: _localPairingOpen
-                                            ? 'Close Pairing'
-                                            : 'Pair Device',
+                                            ? widget.l10n.t('tv.close_pairing')
+                                            : widget.l10n.t('tv.pair_device'),
                                         background: const Color(0xFF7FD6D8),
                                         foreground: const Color(0xFF002021),
                                       ),
@@ -716,8 +750,8 @@ class _TvHomeScreenState extends State<TvHomeScreen>
                                       _tvFocusButton(
                                         index: 1,
                                         label: _authenticated
-                                            ? 'PC Linked'
-                                            : 'Pair PC Hub',
+                                            ? widget.l10n.t('tv.pc_linked')
+                                            : widget.l10n.t('tv.pair_pc'),
                                         background: Colors.white
                                             .withValues(alpha: 0.12),
                                         foreground: const Color(0xFFE6F6F6),
@@ -741,10 +775,10 @@ class _TvHomeScreenState extends State<TvHomeScreen>
                                   child: _tvSideCard(
                                     index: 2,
                                     background: const Color(0xFFFFDBD0),
-                                    eyebrow: 'From your phone',
+                                    eyebrow: widget.l10n.t('tv.from_phone'),
                                     eyebrowColor: const Color(0xFF6B2A14),
                                     title: _notificationCount == 0
-                                        ? 'No notifications'
+                                        ? widget.l10n.t('tv.no_notifs')
                                         : (_notificationCount == 1
                                             ? '1 notification'
                                             : '$_notificationCount notifications'),
@@ -758,9 +792,9 @@ class _TvHomeScreenState extends State<TvHomeScreen>
                                     index: 3,
                                     background:
                                         Colors.white.withValues(alpha: 0.10),
-                                    eyebrow: 'From your PC',
+                                    eyebrow: widget.l10n.t('tv.from_pc'),
                                     eyebrowColor: const Color(0xFFA9C9CA),
-                                    title: 'Files & Touch',
+                                    title: widget.l10n.t('tv.files_touch'),
                                     titleColor: const Color(0xFFE6F6F6),
                                     ringColor: const Color(0xFF7FD6D8),
                                   ),

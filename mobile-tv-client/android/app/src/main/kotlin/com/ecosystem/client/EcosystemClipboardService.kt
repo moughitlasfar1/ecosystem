@@ -58,6 +58,9 @@ class EcosystemClipboardService : Service() {
         private const val MAX_CLIPBOARD_IMAGE_B64 = 512 * 1024
         const val PREFS_NAME = "ecosystem_link_prefs"
         const val KEY_DEVICE_ID = "device_id"
+        const val KEY_TRUSTED_WIFI_ONLY = "trusted_wifi_only"
+        const val KEY_TRUSTED_WIFI_SSIDS = "trusted_wifi_ssids"
+        const val KEY_LAST_ACTIVE_TAB = "last_active_tab"
 
         @Volatile
         var lastRemoteText: String? = null
@@ -244,6 +247,78 @@ class EcosystemClipboardService : Service() {
             )
             return svc.broadcastToAllPeers(payload)
         }
+
+        fun getCurrentWifiSsid(context: Context): String? {
+            return try {
+                val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                @Suppress("DEPRECATION")
+                TrustedWifiPolicy.normalizeSsid(wm.connectionInfo?.ssid)
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        fun isCurrentNetworkTrusted(context: Context): Boolean {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val enabled = prefs.getBoolean(KEY_TRUSTED_WIFI_ONLY, false)
+            val csv = prefs.getString(KEY_TRUSTED_WIFI_SSIDS, "") ?: ""
+            return TrustedWifiPolicy.isSsidAllowed(enabled, getCurrentWifiSsid(context), csv)
+        }
+
+        fun getAutomationSettings(context: Context): Map<String, Any> {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val enabled = prefs.getBoolean(KEY_TRUSTED_WIFI_ONLY, false)
+            val csv = prefs.getString(KEY_TRUSTED_WIFI_SSIDS, "") ?: ""
+            val currentSsid = getCurrentWifiSsid(context) ?: ""
+            return mapOf(
+                "trustedWifiOnly" to enabled,
+                "trustedSsids" to TrustedWifiPolicy.parseTrustedSsids(csv),
+                "currentSsid" to currentSsid,
+                "networkAllowed" to TrustedWifiPolicy.isSsidAllowed(enabled, currentSsid, csv),
+                "lastActiveTab" to prefs.getInt(KEY_LAST_ACTIVE_TAB, 0)
+            )
+        }
+
+        fun setTrustedWifiOnly(context: Context, enabled: Boolean) {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_TRUSTED_WIFI_ONLY, enabled)
+                .apply()
+            instance?.onAutomationPolicyChanged()
+        }
+
+        fun addTrustedWifiSsid(context: Context, ssid: String) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val next = TrustedWifiPolicy.addSsidToCsv(
+                prefs.getString(KEY_TRUSTED_WIFI_SSIDS, ""),
+                ssid
+            )
+            prefs.edit().putString(KEY_TRUSTED_WIFI_SSIDS, next).apply()
+            instance?.onAutomationPolicyChanged()
+        }
+
+        fun removeTrustedWifiSsid(context: Context, ssid: String) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val next = TrustedWifiPolicy.removeSsidFromCsv(
+                prefs.getString(KEY_TRUSTED_WIFI_SSIDS, ""),
+                ssid
+            )
+            prefs.edit().putString(KEY_TRUSTED_WIFI_SSIDS, next).apply()
+            instance?.onAutomationPolicyChanged()
+        }
+
+        fun setLastActiveTab(context: Context, tab: Int) {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putInt(KEY_LAST_ACTIVE_TAB, tab.coerceIn(0, 2))
+                .apply()
+        }
+
+        fun getLastActiveTab(context: Context): Int {
+            return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getInt(KEY_LAST_ACTIVE_TAB, 0)
+                .coerceIn(0, 2)
+        }
     }
 
     private data class PeerSocketState(
@@ -333,6 +408,7 @@ class EcosystemClipboardService : Service() {
     }
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
+        if (!isCurrentNetworkTrusted(this)) return@OnPrimaryClipChangedListener
         val clip = clipboardManager.primaryClip ?: return@OnPrimaryClipChangedListener
         if (clip.itemCount == 0) return@OnPrimaryClipChangedListener
         val item = clip.getItemAt(0)
@@ -515,6 +591,10 @@ class EcosystemClipboardService : Service() {
     }
 
     private fun connectRole(role: String) {
+        if (!isCurrentNetworkTrusted(this)) {
+            refreshStatusNotification()
+            return
+        }
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val wsUrl = prefs.getString("${role}_ws_url", null)
             ?: if (role == "pc") prefs.getString("ws_url", null) else null
@@ -574,9 +654,30 @@ class EcosystemClipboardService : Service() {
         state.retryDelayMs = (state.retryDelayMs * 2).coerceAtMost(15000L)
     }
 
+    private fun onAutomationPolicyChanged() {
+        if (!isCurrentNetworkTrusted(this)) {
+            for (state in peers.values) {
+                state.retryRunnable?.let { mainHandler.removeCallbacks(it) }
+                state.socket?.close(1000, "Untrusted Wi-Fi")
+                state.socket = null
+                state.connected = false
+                state.authenticated = false
+                state.channel = null
+            }
+            refreshStatusNotification()
+        } else {
+            reconnectRole("pc")
+            reconnectRole("tv")
+        }
+    }
+
     private fun refreshStatusNotification() {
         val activeNames = peers.values.filter { it.authenticated }.map { it.peerName }
         val text = when {
+            !isCurrentNetworkTrusted(this) -> {
+                val ssid = getCurrentWifiSsid(this) ?: "untrusted"
+                "Paused on untrusted Wi-Fi ($ssid)"
+            }
             activeNames.isNotEmpty() -> "Encrypted link: ${activeNames.joinToString(" • ")}"
             isRunningOnTv() && securityStore.policy.isPairingOpen() ->
                 "TV Pairing Open (PIN: ${securityStore.policy.currentPinOrNull() ?: ""})"
@@ -690,7 +791,7 @@ class EcosystemClipboardService : Service() {
                     .put("client_nonce", CryptoPrimitives.encodeBase64(cliNonce))
                     .put("proto", JSONObject().put("major", 1).put("minor", 1))
                     .put("caps", JSONArray(myCaps))
-                    .put("app_version", "1.1.0")
+                    .put("app_version", "1.4.0")
                     .toString()
                 ws.send(kex)
 

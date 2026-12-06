@@ -1,4 +1,4 @@
-# Ecosystem Threat Model (v1.1.0)
+# Ecosystem Threat Model (v1.4.0)
 
 ## 1. Assets
 
@@ -21,11 +21,13 @@
 | **Lost or stolen paired phone** | Physical access to a previously paired device | **Permission Model v2:** sensitive capabilities (`screen`, `camera`, `mic`, `audio`, `storage`, `quick_actions`) default to **`false` (deny)** and new-pair file transfers default to **`ask`**. Unsolicited `stream_open` or continuity commands without either explicit per-device permission or an active PC-initiated session return `E_FORBIDDEN`. Instant peer revocation drops active sockets and revokes cast tokens. |
 | **Unwanted screen capture** | Screen share triggered without user consent | XDG Desktop Portal ScreenCast refusal (`ResponseError::Cancelled`) aborts capture immediately (`backend = "declined"`) and **never** falls back to `spectacle`. Fallback occurs only when the portal service itself is unavailable. |
 | **Accessibility service abuse** | Abuse of Android `AccessibilityService` (`canRetrieveWindowContent="true"`) | Strictly on-demand gesture injection and focused-field text input; zero passive event scraping, never logs or transmits window content; 15-minute idle auto-timeout; persistent "Universal Control Active — Tap to Stop" notification; auto-disabled immediately on WebSocket disconnect. Distributed via GitHub Releases / F-Droid (not Play Store). |
+| **Untrusted / public Wi-Fi sync** | Connects or leaks clipboard on coffee-shop / hotel networks | Opt-in **Trusted Wi-Fi Allowlist** (`TrustedWifiPolicy.kt`): when enabled, `EcosystemClipboardService` pauses peer reconnection and local clipboard capture unless the active Wi-Fi SSID matches an explicitly trusted home/work network (fail-closed if SSID unknown or empty). |
+| **Guest Browser Remote abuse** | Uninvited LAN device or XSS/CSRF page sends pointer/key input via `:8901/guest/:token` | Disabled by default (`GuestRemoteManager`). Requires explicit start by PC owner (`60s–3600s` TTL, default 15 min), 256-bit constant-time token, same-origin CSRF validation (`Origin` vs `Host`), mandatory interactive PC approval (`Approve`/`Deny`) before input is accepted (`403` before approval), single-client IP binding, strictly allowlisted input-only events (zero clipboard/file/screen/camera/shell access), and instant revoke. |
 | **Path traversal / oversized payloads** | Sends `../` paths or oversized frames | 1 MiB WebSocket frame limit, 5s pre-auth deadline, 16-socket unauthenticated cap, per-IP + per-device PIN rate limiting, filename sanitization + `create_new(true)` collision avoidance, SHA-256 finalization check, and strict 4-root allowlist (`DCIM/Camera`, `Pictures/Screenshots`, `Download`, `Documents`) with canonical-path checks in `PhoneStorageHelper.kt`. |
 
 ## 3. Known Residual Risks & Next Milestones
 
-1. **Pairwise Trust vs. Trust Circle:** Trust is currently pairwise per device; revoking a lost phone on PC does not yet propagate automatically to Android TV. A **Trust Circle** with a root-signed device certificate chain and gossip revocation is planned next.
-2. **Signed Update Verification:** The GitHub Releases update checker currently compares version metadata over HTTPS (`api.github.com`); cryptographic release-manifest signature verification and AppImage/Flatpak packaging are planned next.
-3. **Non-QR Pairing (Manual IP / Beacon):** Without scanning the QR code, the initial server key is not pinned out of band; mitigated by 6-digit Short Authentication Code (SAC) comparison + interactive PC approval.
+1. **Signed Update Verification:** The GitHub Releases update checker currently compares version metadata over HTTPS (`api.github.com`); cryptographic release-manifest signature verification and AppImage/Flatpak packaging are planned next.
+2. **Non-QR Pairing (Manual IP / Beacon):** Without scanning the QR code, the initial server key is not pinned out of band; mitigated by 6-digit Short Authentication Code (SAC) comparison + interactive PC approval.
+3. **Guest Web Remote Plain HTTP on LAN:** Designed as a zero-app browser convenience for temporary friends on a trusted home LAN; mitigated via single-session IP binding, input-only scope, interactive PC approval, and short auto-expiry.
 4. **Local Malware / Compromised OS:** Malware running with the user's UID on Linux or root on Android can access the active session or desktop input directly.

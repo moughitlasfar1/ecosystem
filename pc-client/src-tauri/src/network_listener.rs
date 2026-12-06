@@ -22,6 +22,7 @@ use crate::audio_bridge::AudioSinkManager;
 use crate::camera_bridge::CameraBridgeManager;
 use crate::clipboard_watcher::{self, ClipboardHistoryStore, ClipboardHistorySummary};
 use crate::desktop_notify;
+use crate::guest_remote::GuestInputEvent;
 use crate::media_server::MediaRegistry;
 use crate::mic_bridge::MicBridgeManager;
 use crate::mpris_bridge::{self, MediaStateInfo};
@@ -565,6 +566,16 @@ impl ServiceState {
 
     pub fn list_clipboard_history(&self) -> Vec<ClipboardHistorySummary> {
         self.clipboard_history.list_summaries()
+    }
+
+    pub fn dispatch_guest_input(&self, ev: GuestInputEvent) {
+        let cmd = match ev {
+            GuestInputEvent::Move { dx, dy } => InputCommand::MouseMove { dx, dy },
+            GuestInputEvent::Click { button, state } => InputCommand::MouseClick { button, state },
+            GuestInputEvent::Scroll { dx, dy } => InputCommand::MouseScroll { dx, dy },
+            GuestInputEvent::Key { key } => InputCommand::KeyAction { key },
+        };
+        let _ = self.input_tx.send(cmd);
     }
 
     pub fn last_capture_path(&self) -> Option<String> {

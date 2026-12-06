@@ -341,6 +341,38 @@ class MainActivity : FlutterActivity() {
                     result.success(act)
                 }
 
+                "getAutomationSettings" -> {
+                    result.success(EcosystemClipboardService.getAutomationSettings(this))
+                }
+
+                "setTrustedWifiOnly" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    EcosystemClipboardService.setTrustedWifiOnly(this, enabled)
+                    result.success(EcosystemClipboardService.getAutomationSettings(this))
+                }
+
+                "addTrustedWifiSsid" -> {
+                    val ssid = call.argument<String>("ssid") ?: ""
+                    EcosystemClipboardService.addTrustedWifiSsid(this, ssid)
+                    result.success(EcosystemClipboardService.getAutomationSettings(this))
+                }
+
+                "removeTrustedWifiSsid" -> {
+                    val ssid = call.argument<String>("ssid") ?: ""
+                    EcosystemClipboardService.removeTrustedWifiSsid(this, ssid)
+                    result.success(EcosystemClipboardService.getAutomationSettings(this))
+                }
+
+                "setLastActiveTab" -> {
+                    val tab = call.argument<Int>("tab") ?: 0
+                    EcosystemClipboardService.setLastActiveTab(this, tab)
+                    result.success(true)
+                }
+
+                "getLastActiveTab" -> {
+                    result.success(EcosystemClipboardService.getLastActiveTab(this))
+                }
+
                 else -> result.notImplemented()
             }
         }

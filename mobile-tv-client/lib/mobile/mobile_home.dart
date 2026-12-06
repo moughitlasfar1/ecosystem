@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../core/clipboard_bridge.dart';
 import '../core/discovery_service.dart';
+import '../core/l10n.dart';
 import '../core/pairing_service.dart';
 import '../core/protocol.dart';
 import '../core/secure_channel.dart';
@@ -24,11 +25,15 @@ import 'touchpad_screen.dart';
 class MobileHomeScreen extends StatefulWidget {
   final PlatformBridge platformBridge;
   final VoidCallback onSwitchToTv;
+  final EcosystemL10n l10n;
+  final ValueChanged<AppLocale>? onChangeLocale;
 
   const MobileHomeScreen({
     super.key,
     required this.platformBridge,
     required this.onSwitchToTv,
+    this.l10n = const EcosystemL10n(AppLocale.en),
+    this.onChangeLocale,
   });
 
   @override
@@ -72,6 +77,10 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   double _ucCursorX = 0.5;
   double _ucCursorY = 0.5;
   Map<String, dynamic>? _pcMedia;
+  bool _trustedWifiOnly = false;
+  List<String> _trustedSsids = const [];
+  String _currentSsid = '';
+  bool _networkAllowed = true;
 
   StreamSubscription? _peersSub;
   StreamSubscription? _pcConnSub;
@@ -114,6 +123,45 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     return false;
   }
 
+  Future<void> _refreshAutomationSettings() async {
+    final cfg = await widget.platformBridge.getAutomationSettings();
+    if (cfg != null && mounted) {
+      setState(() {
+        _trustedWifiOnly = cfg['trustedWifiOnly'] == true;
+        _trustedSsids =
+            (cfg['trustedSsids'] as List?)?.cast<String>() ?? const [];
+        _currentSsid = (cfg['currentSsid'] as String?) ?? '';
+        _networkAllowed = cfg['networkAllowed'] != false;
+      });
+    }
+  }
+
+  void _selectTab(int idx) {
+    final clamped = idx.clamp(0, 2);
+    setState(() {
+      _tabIndex = clamped;
+      if (clamped != 0) _keyboardBarOpen = false;
+    });
+    unawaited(widget.platformBridge.setLastActiveTab(clamped));
+  }
+
+  Future<void> _activateScene(String scene) async {
+    await HapticFeedback.selectionClick();
+    if (scene == 'home') {
+      _selectTab(0);
+      if (_pcPeer != null && !_pcWs.isConnected) {
+        await _connectPeer(_pcPeer!);
+      }
+      _showToast(widget.l10n.t('scene.home_toast'));
+    } else {
+      _selectTab(1);
+      if (_tvPeer != null && !_tvWs.isConnected) {
+        await _connectPeer(_tvPeer!);
+      }
+      _showToast(widget.l10n.t('scene.movie_toast'));
+    }
+  }
+
   Future<void> _reloadTrustCache() async {
     final ids = await _pairing.listTrustedDeviceIds();
     final fps = await _pairing.listTrustedFingerprints();
@@ -130,6 +178,11 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     _publicKey = await _pairing.getOrCreatePublicKeyBase64();
     _privateSeed = await _pairing.getOrCreatePrivateSeedBase64();
     _transferService = TransferService(deviceId: _deviceId, pairing: _pairing);
+    final savedTab = await widget.platformBridge.getLastActiveTab();
+    if (mounted) {
+      setState(() => _tabIndex = savedTab.clamp(0, 2));
+    }
+    await _refreshAutomationSettings();
     await _reloadTrustCache();
     await widget.platformBridge.startClipboardService(
       deviceId: _deviceId,
@@ -966,52 +1019,180 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
 
   void _openEcosystemSheet() {
     HapticFeedback.selectionClick();
+    unawaited(_refreshAutomationSettings());
     showModalBottomSheet(
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  const Text(
-                    'Ecosystem Mesh',
-                    style: TextStyle(
-                      fontSize: 24,
-                      fontWeight: FontWeight.w900,
-                      letterSpacing: -0.5,
-                      color: Color(0xFF3A0B00),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) => SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      widget.l10n.t('mesh.title'),
+                      style: const TextStyle(
+                        fontSize: 24,
+                        fontWeight: FontWeight.w900,
+                        letterSpacing: -0.5,
+                        color: Color(0xFF3A0B00),
+                      ),
                     ),
-                  ),
-                  FilledButton.icon(
-                    style: FilledButton.styleFrom(
-                      backgroundColor: const Color(0xFFA63B1F),
-                      foregroundColor: Colors.white,
+                    FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: const Color(0xFFA63B1F),
+                        foregroundColor: Colors.white,
+                      ),
+                      onPressed: () {
+                        Navigator.pop(ctx);
+                        _showManualConnectDialog();
+                      },
+                      icon: const Icon(Icons.add_link_rounded, size: 18),
+                      label: const Text('Pair / IP'),
                     ),
-                    onPressed: () {
-                      Navigator.pop(ctx);
-                      _showManualConnectDialog();
-                    },
-                    icon: const Icon(Icons.add_link_rounded, size: 18),
-                    label: const Text('Pair / IP'),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 4),
-              const Text(
-                'Encrypted ChaCha20-Poly1305 LAN mesh — works with PC or directly with TV.',
-                style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                  color: Color(0xFF6B4A3F),
+                  ],
                 ),
-              ),
+                const SizedBox(height: 4),
+                Text(
+                  widget.l10n.t('mesh.subtitle'),
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: Color(0xFF6B4A3F),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Text(
+                  widget.l10n.t('scenes.title'),
+                  style: const TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 1.0,
+                    color: Color(0xFFA63B1F),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    ActionChip(
+                      backgroundColor: const Color(0xFFE9E8FF),
+                      side: BorderSide.none,
+                      avatar: const Icon(Icons.home_rounded, size: 18, color: Color(0xFF3F43B0)),
+                      label: Text(
+                        widget.l10n.t('scene.home'),
+                        style: const TextStyle(fontWeight: FontWeight.w800, color: Color(0xFF0A0C6B)),
+                      ),
+                      onPressed: () {
+                        Navigator.pop(ctx);
+                        unawaited(_activateScene('home'));
+                      },
+                    ),
+                    ActionChip(
+                      backgroundColor: const Color(0xFFBDF0F1),
+                      side: BorderSide.none,
+                      avatar: const Icon(Icons.movie_rounded, size: 18, color: Color(0xFF00696B)),
+                      label: Text(
+                        widget.l10n.t('scene.movie'),
+                        style: const TextStyle(fontWeight: FontWeight.w800, color: Color(0xFF002021)),
+                      ),
+                      onPressed: () {
+                        Navigator.pop(ctx);
+                        unawaited(_activateScene('movie'));
+                      },
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                SwitchListTile.adaptive(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(
+                    widget.l10n.t('wifi.trusted_only'),
+                    style: const TextStyle(fontWeight: FontWeight.w800, color: Color(0xFF3A0B00)),
+                  ),
+                  subtitle: Text(
+                    _currentSsid.isEmpty
+                        ? (_networkAllowed ? 'Any Wi-Fi active' : 'Paused — grant location/SSID or disable filter')
+                        : 'Current Wi-Fi: $_currentSsid (${_networkAllowed ? "Trusted" : "Paused"})',
+                    style: const TextStyle(fontSize: 12, color: Color(0xFF6B4A3F)),
+                  ),
+                  value: _trustedWifiOnly,
+                  onChanged: (val) async {
+                    final next = await widget.platformBridge.setTrustedWifiOnly(val);
+                    if (next != null && mounted) {
+                      setState(() {
+                        _trustedWifiOnly = next['trustedWifiOnly'] == true;
+                        _trustedSsids = (next['trustedSsids'] as List?)?.cast<String>() ?? const [];
+                        _currentSsid = (next['currentSsid'] as String?) ?? '';
+                        _networkAllowed = next['networkAllowed'] != false;
+                      });
+                      setSheetState(() {});
+                    }
+                  },
+                ),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    if (_currentSsid.isNotEmpty && !_trustedSsids.contains(_currentSsid))
+                      ActionChip(
+                        backgroundColor: const Color(0xFFFFDBD0),
+                        side: BorderSide.none,
+                        label: Text('${widget.l10n.t('wifi.trust_current')} ($_currentSsid)'),
+                        onPressed: () async {
+                          final next = await widget.platformBridge.addTrustedWifiSsid(_currentSsid);
+                          if (next != null && mounted) {
+                            setState(() {
+                              _trustedSsids = (next['trustedSsids'] as List?)?.cast<String>() ?? const [];
+                              _networkAllowed = next['networkAllowed'] != false;
+                            });
+                            setSheetState(() {});
+                          }
+                        },
+                      ),
+                    ..._trustedSsids.map((ssid) => InputChip(
+                          label: Text(ssid),
+                          onDeleted: () async {
+                            final next = await widget.platformBridge.removeTrustedWifiSsid(ssid);
+                            if (next != null && mounted) {
+                              setState(() {
+                                _trustedSsids = (next['trustedSsids'] as List?)?.cast<String>() ?? const [];
+                                _networkAllowed = next['networkAllowed'] != false;
+                              });
+                              setSheetState(() {});
+                            }
+                          },
+                        )),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Text(
+                      '${widget.l10n.t('lang.title')}: ',
+                      style: const TextStyle(fontWeight: FontWeight.w800, color: Color(0xFF3A0B00)),
+                    ),
+                    const SizedBox(width: 8),
+                    for (final loc in AppLocale.values) ...[
+                      ChoiceChip(
+                        label: Text(EcosystemL10n(loc).code.toUpperCase()),
+                        selected: widget.l10n.locale == loc,
+                        onSelected: (_) {
+                          widget.onChangeLocale?.call(loc);
+                          Navigator.pop(ctx);
+                        },
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                  ],
+                ),
               const SizedBox(height: 16),
               _peerTile(
                 icon: Icons.computer_rounded,
@@ -1418,6 +1599,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           ),
         ),
       ),
+      ),
     );
   }
 
@@ -1487,7 +1669,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   }
 
   String _headerTitle() {
-    if (_tabIndex == 2) return 'Files';
+    if (_tabIndex == 2) return widget.l10n.t('files.title');
     if (_tabIndex == 1) return _tvPeer?.name ?? 'Android TV';
     return _pcPeer?.name ?? 'Linux PC';
   }
@@ -1498,9 +1680,9 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
         : (_tabIndex == 2
             ? (_pcAuthenticated || _tvAuthenticated)
             : _pcAuthenticated);
-    if (activeAuth) return 'Encrypted';
-    if (_pcConnected || _tvConnected) return 'Pair needed';
-    return 'Connect';
+    if (activeAuth) return widget.l10n.t('shield.encrypted');
+    if (_pcConnected || _tvConnected) return widget.l10n.t('shield.pair_needed');
+    return widget.l10n.t('shield.connect');
   }
 
   bool _isShieldActive() {
@@ -1599,7 +1781,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         _segmentButton(
-                          label: 'PC',
+                          label: widget.l10n.t('tab.pc'),
                           selected: _tabIndex == 0,
                           borderRadius: const BorderRadius.only(
                             topLeft: Radius.circular(26),
@@ -1609,12 +1791,12 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                           ),
                           onTap: () {
                             HapticFeedback.selectionClick();
-                            setState(() => _tabIndex = 0);
+                            _selectTab(0);
                           },
                         ),
                         const SizedBox(width: 4),
                         _segmentButton(
-                          label: 'TV',
+                          label: widget.l10n.t('tab.tv'),
                           selected: _tabIndex == 1,
                           borderRadius: const BorderRadius.only(
                             topLeft: Radius.circular(10),
@@ -1624,10 +1806,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                           ),
                           onTap: () {
                             HapticFeedback.selectionClick();
-                            setState(() {
-                              _tabIndex = 1;
-                              _keyboardBarOpen = false;
-                            });
+                            _selectTab(1);
                           },
                         ),
                       ],
@@ -1702,6 +1881,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                         tvWs: _tvWs,
                         pcCaps: _pcCaps,
                         tvCaps: _tvCaps,
+                        l10n: widget.l10n,
                       ),
                     ],
                   ),
@@ -1728,52 +1908,44 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         _dockButton(
-                          tooltip: 'Keyboard & Touchpad',
+                          tooltip: widget.l10n.t('dock.keyboard'),
                           icon: Icons.keyboard_alt_outlined,
                           active: _tabIndex == 0,
                           onTap: () {
                             HapticFeedback.selectionClick();
-                            setState(() {
-                              if (_tabIndex == 0) {
-                                _keyboardBarOpen = !_keyboardBarOpen;
-                              } else {
-                                _tabIndex = 0;
-                                _keyboardBarOpen = true;
-                              }
-                            });
+                            if (_tabIndex == 0) {
+                              setState(() => _keyboardBarOpen = !_keyboardBarOpen);
+                            } else {
+                              _selectTab(0);
+                              setState(() => _keyboardBarOpen = true);
+                            }
                           },
                         ),
                         const SizedBox(width: 6),
                         _dockButton(
-                          tooltip: 'Send Clipboard',
+                          tooltip: widget.l10n.t('dock.clipboard'),
                           icon: Icons.content_paste_go_rounded,
                           active: false,
                           onTap: _sendPhoneClipboard,
                         ),
                         const SizedBox(width: 6),
                         _dockButton(
-                          tooltip: 'TV Remote',
+                          tooltip: widget.l10n.t('dock.remote'),
                           icon: Icons.tv_rounded,
                           active: _tabIndex == 1,
                           onTap: () {
                             HapticFeedback.selectionClick();
-                            setState(() {
-                              _tabIndex = 1;
-                              _keyboardBarOpen = false;
-                            });
+                            _selectTab(1);
                           },
                         ),
                         const SizedBox(width: 6),
                         _dockButton(
-                          tooltip: 'Shared Files',
+                          tooltip: widget.l10n.t('dock.files'),
                           icon: Icons.folder_outlined,
                           active: _tabIndex == 2,
                           onTap: () {
                             HapticFeedback.selectionClick();
-                            setState(() {
-                              _tabIndex = 2;
-                              _keyboardBarOpen = false;
-                            });
+                            _selectTab(2);
                           },
                         ),
                       ],

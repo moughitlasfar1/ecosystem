@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../core/clipboard_bridge.dart';
+import '../core/l10n.dart';
 import '../core/protocol.dart';
 import '../core/transfer_service.dart';
 import '../core/ws_client.dart';
@@ -18,6 +19,7 @@ class FilesScreen extends StatefulWidget {
   final EcosystemWsClient tvWs;
   final List<String> pcCaps;
   final List<String> tvCaps;
+  final EcosystemL10n l10n;
 
   const FilesScreen({
     super.key,
@@ -29,6 +31,7 @@ class FilesScreen extends StatefulWidget {
     required this.tvWs,
     required this.pcCaps,
     required this.tvCaps,
+    this.l10n = const EcosystemL10n(AppLocale.en),
   });
 
   @override
@@ -253,11 +256,11 @@ class _FilesScreenState extends State<FilesScreen> {
                 const SizedBox(height: 10),
                 Expanded(
                   child: _jobs.isEmpty
-                      ? const Center(
+                      ? Center(
                           child: Text(
-                            'Resumable AEAD-encrypted transfers (or items shared from Android Share Sheet) appear here.',
+                            widget.l10n.t('tip.files_empty'),
                             textAlign: TextAlign.center,
-                            style: TextStyle(
+                            style: const TextStyle(
                               color: Color(0xFF6B4A3F),
                               fontWeight: FontWeight.w600,
                             ),

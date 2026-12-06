@@ -2,6 +2,19 @@
 
 All notable changes to Ecosystem are documented in this file.
 
+## [1.4.0] - 2026-12-06
+
+### Smart Automation & Scenes
+- **Trusted Wi-Fi Policy (`TrustedWifiPolicy.kt`):** Opt-in Trusted Wi-Fi SSID allowlist on Android pauses peer reconnection and local clipboard capture when away from home/work networks (fail-closed if SSID unknown or untrusted), paired with automatic tab memory (`last_active_tab`) and auto-reconnect.
+- **One-Tap Scenes:** Added **Home** (clipboard sync & PC workspace) and **Movie** (TV Remote & TV audio routing) scenes across PC Hub (including `Ctrl+K` palette) and Phone.
+
+### Time-Limited Guest Browser Remote
+- Added `guest_remote.rs` and `:8901/guest/:token*` HTTP/Touchpad endpoints for zero-app browser touchpad control by guests.
+- Hardened by default: off until started by the PC owner, 256-bit constant-time token, same-origin CSRF validation, mandatory interactive PC approval (`Approve` / `Deny`), single-client IP binding, strict input-only key/pointer allowlist, 15-minute auto-expiry, and instant revocation (`THREAT_MODEL.md` updated).
+
+### Localization (EN / FR / AR + Full RTL)
+- Added full **English**, **French**, and **Arabic (RTL)** translation dictionaries (`pc-client/src/lib/i18n.ts` and `mobile-tv-client/lib/core/l10n.dart`) with `dir="rtl"` / `Directionality` layout mirroring across PC Hub, Android Phone, and Android TV, plus helpful tooltips and empty-state tips.
+
 ## [1.3.0] - 2026-12-06
 
 ### Reachable From Anywhere

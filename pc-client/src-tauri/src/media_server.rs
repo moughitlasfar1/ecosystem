@@ -1,16 +1,17 @@
-//! Hardened LAN HTTP media server (`:8901`) strictly scoped to `/media/:token` casting.
+//! Hardened LAN HTTP media & opt-in Guest Web Remote server (`:8901`).
 //!
-//! All legacy plaintext file transfer routes (`/upload`, `/files`, `/downloads/:name`) were
-//! removed in v0.5.0 in favor of two-channel AEAD-encrypted file transfer (`transfer.rs`).
-//! Casting tokens are bound to an optional target source IP and revoked when the cast stops
-//! or the peer's control socket disconnects.
+//! All legacy plaintext file transfer routes (`/upload`, `/files`, `/downloads/:name`) remain
+//! permanently removed (`404 Not Found`) in favor of AEAD-encrypted file transfer (`transfer.rs`).
+//! - `/media/:token` rejects ALL browser `Origin` headers (`403 Forbidden`) and binds casts to IP.
+//! - `/guest/:token/*` serves the opt-in browser touchpad only when started by the PC owner,
+//!   enforces same-origin CSRF checks, requires interactive PC approval, and expires automatically.
 
 use axum::{
     extract::{ConnectInfo, Path, State},
     http::{header, HeaderMap, StatusCode},
-    response::IntoResponse,
-    routing::get,
-    Router,
+    response::{Html, IntoResponse},
+    routing::{get, post},
+    Json, Router,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -20,6 +21,11 @@ use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 use uuid::Uuid;
+
+use crate::guest_remote::{
+    GuestInputCallback, GuestInputPayload, GuestJoinPayload, GuestRemoteManager,
+    GUEST_TOUCHPAD_HTML,
+};
 
 #[derive(Debug, Clone)]
 struct CastTokenEntry {
@@ -36,6 +42,8 @@ pub struct MediaRegistry {
 #[derive(Clone)]
 pub struct MediaServerState {
     pub registry: MediaRegistry,
+    pub guest_remote: Option<Arc<GuestRemoteManager>>,
+    pub guest_input_sink: Option<GuestInputCallback>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -167,18 +175,28 @@ impl MediaRegistry {
 pub fn build_media_router(state: MediaServerState) -> Router {
     Router::new()
         .route("/media/:token", get(serve_media_token))
+        .route("/guest/:token", get(serve_guest_touchpad))
+        .route("/guest/:token/status", get(serve_guest_status))
+        .route("/guest/:token/join", post(serve_guest_join))
+        .route("/guest/:token/input", post(serve_guest_input))
         .with_state(state)
 }
 
 pub async fn start_media_server(
     port: u16,
     registry: MediaRegistry,
+    guest_remote: Arc<GuestRemoteManager>,
+    guest_input_sink: GuestInputCallback,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let app = build_media_router(MediaServerState { registry });
+    let app = build_media_router(MediaServerState {
+        registry,
+        guest_remote: Some(guest_remote),
+        guest_input_sink: Some(guest_input_sink),
+    });
     let addr = format!("0.0.0.0:{}", port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     println!(
-        "[Ecosystem][Media] Cast-only LAN HTTP server listening on {}",
+        "[Ecosystem][Media] Cast & Guest LAN HTTP server listening on {}",
         addr
     );
     axum::serve(
@@ -187,6 +205,99 @@ pub async fn start_media_server(
     )
     .await?;
     Ok(())
+}
+
+fn verify_same_origin(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let origin_host = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .map(|s| s.split('/').next().unwrap_or(""));
+    origin_host == Some(host)
+}
+
+async fn serve_guest_touchpad(
+    Path(token): Path<String>,
+    State(state): State<MediaServerState>,
+) -> impl IntoResponse {
+    let Some(mgr) = state.guest_remote else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !mgr.is_valid_token(&token) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Html(GUEST_TOUCHPAD_HTML).into_response()
+}
+
+async fn serve_guest_status(
+    Path(token): Path<String>,
+    State(state): State<MediaServerState>,
+) -> impl IntoResponse {
+    let Some(mgr) = state.guest_remote else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match mgr.public_status_for_token(&token) {
+        Ok((active, approved, pending_approval, remaining_secs)) => Json(serde_json::json!({
+            "active": active,
+            "approved": approved,
+            "pending_approval": pending_approval,
+            "remaining_secs": remaining_secs,
+        }))
+        .into_response(),
+        Err(status) => status.into_response(),
+    }
+}
+
+async fn serve_guest_join(
+    Path(token): Path<String>,
+    State(state): State<MediaServerState>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(payload): Json<GuestJoinPayload>,
+) -> impl IntoResponse {
+    if !verify_same_origin(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(mgr) = state.guest_remote else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let client_ip = connect_info
+        .map(|ConnectInfo(addr)| addr.ip())
+        .unwrap_or_else(|| IpAddr::from([127, 0, 0, 1]));
+    match mgr.request_join(&token, client_ip, payload.guest_name) {
+        Ok(approved) => Json(serde_json::json!({ "approved": approved })).into_response(),
+        Err(status) => status.into_response(),
+    }
+}
+
+async fn serve_guest_input(
+    Path(token): Path<String>,
+    State(state): State<MediaServerState>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(payload): Json<GuestInputPayload>,
+) -> impl IntoResponse {
+    if !verify_same_origin(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(mgr) = state.guest_remote else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let client_ip = connect_info.map(|ConnectInfo(addr)| addr.ip());
+    match mgr.validate_and_authorize_input(&token, client_ip, payload) {
+        Ok(ev) => {
+            if let Some(sink) = state.guest_input_sink {
+                sink(ev);
+            }
+            StatusCode::OK.into_response()
+        }
+        Err(status) => status.into_response(),
+    }
 }
 
 async fn serve_media_token(
@@ -227,6 +338,8 @@ mod tests {
         let registry = MediaRegistry::default();
         let app = build_media_router(MediaServerState {
             registry: registry.clone(),
+            guest_remote: None,
+            guest_input_sink: None,
         });
 
         // Legacy plaintext file endpoints MUST return 404
@@ -270,5 +383,90 @@ mod tests {
         assert_eq!(registry.resolve_for_ip(&token, Some(allowed_ip)), Err(StatusCode::NOT_FOUND));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn guest_remote_routes_enforce_csrf_approval_and_revoke() {
+        use axum::extract::ConnectInfo;
+        let registry = MediaRegistry::default();
+        let guest = Arc::new(GuestRemoteManager::new());
+        let st = guest.start("127.0.0.1", 8901, 600);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        let sink: GuestInputCallback = Arc::new(move |ev| {
+            if let Ok(mut g) = events_sink.lock() {
+                g.push(ev);
+            }
+        });
+
+        let app = build_media_router(MediaServerState {
+            registry,
+            guest_remote: Some(Arc::clone(&guest)),
+            guest_input_sink: Some(sink),
+        });
+
+        let ip: SocketAddr = "192.168.1.77:54321".parse().unwrap();
+
+        // Cross-origin CSRF attempt MUST return 403
+        let mut csrf_req = Request::builder()
+            .method("POST")
+            .uri(format!("/guest/{}/join", st.token))
+            .header(header::HOST, "192.168.1.6:8901")
+            .header(header::ORIGIN, "https://evil.example")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"guest_name":"Evil"}"#))
+            .unwrap();
+        csrf_req.extensions_mut().insert(ConnectInfo(ip));
+        let csrf_res = app.clone().oneshot(csrf_req).await.unwrap();
+        assert_eq!(csrf_res.status(), StatusCode::FORBIDDEN);
+
+        // Valid same-origin join queues pending approval
+        let mut join_req = Request::builder()
+            .method("POST")
+            .uri(format!("/guest/{}/join", st.token))
+            .header(header::HOST, "192.168.1.6:8901")
+            .header(header::ORIGIN, "http://192.168.1.6:8901")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"guest_name":"Friend"}"#))
+            .unwrap();
+        join_req.extensions_mut().insert(ConnectInfo(ip));
+        let join_res = app.clone().oneshot(join_req).await.unwrap();
+        assert_eq!(join_res.status(), StatusCode::OK);
+
+        // Input before PC approval returns 403
+        let mut early_req = Request::builder()
+            .method("POST")
+            .uri(format!("/guest/{}/input", st.token))
+            .header(header::HOST, "192.168.1.6:8901")
+            .header(header::ORIGIN, "http://192.168.1.6:8901")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"kind":"click","button":"left"}"#))
+            .unwrap();
+        early_req.extensions_mut().insert(ConnectInfo(ip));
+        assert_eq!(app.clone().oneshot(early_req).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        // Approve on PC -> same IP now succeeds and dispatches event!
+        guest.approve(true, "192.168.1.6", 8901);
+        let mut ok_req = Request::builder()
+            .method("POST")
+            .uri(format!("/guest/{}/input", st.token))
+            .header(header::HOST, "192.168.1.6:8901")
+            .header(header::ORIGIN, "http://192.168.1.6:8901")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"kind":"click","button":"left"}"#))
+            .unwrap();
+        ok_req.extensions_mut().insert(ConnectInfo(ip));
+        assert_eq!(app.clone().oneshot(ok_req).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(events.lock().unwrap().len(), 1);
+
+        // Instant revoke -> 404
+        guest.revoke();
+        let mut after_revoke = Request::builder()
+            .method("GET")
+            .uri(format!("/guest/{}", st.token))
+            .body(Body::empty())
+            .unwrap();
+        after_revoke.extensions_mut().insert(ConnectInfo(ip));
+        assert_eq!(app.oneshot(after_revoke).await.unwrap().status(), StatusCode::NOT_FOUND);
     }
 }
