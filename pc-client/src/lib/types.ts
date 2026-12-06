@@ -76,6 +76,17 @@ export interface HandoffItem {
   timestamp: number;
 }
 
+export interface ClipboardHistorySummary {
+  id: string;
+  mime_type: string;
+  preview: string;
+  is_url: boolean;
+  timestamp: number;
+  pinned: boolean;
+  source: string;
+  text_payload?: string | null;
+}
+
 export interface MediaStateInfo {
   player: string;
   status: 'playing' | 'paused' | 'stopped' | string;
@@ -240,6 +251,7 @@ export interface HubStatus {
   last_capture_path?: string | null;
   recent_notifications: MirroredNotification[];
   recent_handoffs?: HandoffItem[];
+  clipboard_history?: ClipboardHistorySummary[];
   current_media?: MediaStateInfo | null;
   audio_sink?: AudioSinkStatus;
   camera?: CameraStatus;

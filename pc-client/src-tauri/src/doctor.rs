@@ -41,8 +41,138 @@ fn has_gst_element(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub fn run_diagnostics(keyring_backend: &str, display_backend: &str) -> DoctorReport {
-    let mut checks = Vec::with_capacity(9);
+fn has_ports_allowed(text: &str) -> bool {
+    text.contains("8900") && text.contains("8901")
+}
+
+pub fn evaluate_firewall_output(
+    ufw_out: Option<&str>,
+    firewalld_out: Option<&str>,
+) -> (&'static str, String, Option<String>) {
+    if let Some(ufw) = ufw_out {
+        let lower = ufw.to_ascii_lowercase();
+        if lower.contains("status: active") && !has_ports_allowed(ufw) {
+            return (
+                "warn",
+                "Your Linux firewall may be blocking devices on ports 8900/8901 — allow them so your phone and TV can connect.".to_string(),
+                Some("sudo ufw allow 8900/tcp && sudo ufw allow 8901/tcp".to_string()),
+            );
+        }
+    }
+
+    if let Some(fw) = firewalld_out {
+        if !has_ports_allowed(fw) {
+            return (
+                "warn",
+                "Your Linux firewall may be blocking devices on ports 8900/8901 — allow them so your phone and TV can connect.".to_string(),
+                Some(
+                    "sudo firewall-cmd --permanent --add-port=8900-8901/tcp && sudo firewall-cmd --reload"
+                        .to_string(),
+                ),
+            );
+        }
+    }
+
+    (
+        "ok",
+        "Ports 8900 (encrypted mesh) and 8901 (media/guest) are not blocked by a local firewall"
+            .to_string(),
+        None,
+    )
+}
+
+pub fn evaluate_lan_health(
+    ip: Option<&str>,
+    paired_count: usize,
+    avahi_active: bool,
+) -> (&'static str, String, Option<String>) {
+    let valid_ip = ip
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("127."));
+
+    match valid_ip {
+        None => (
+            "missing",
+            "No Wi-Fi or Ethernet address found — connect your PC and phone to the same network."
+                .to_string(),
+            Some("nmcli device status".to_string()),
+        ),
+        Some(lan_ip) => {
+            if !avahi_active && paired_count == 0 {
+                (
+                    "warn",
+                    "Your router or AP/Wi-Fi isolation may be blocking device discovery. Scan the QR code or type this PC's IP if devices don't appear automatically.".to_string(),
+                    Some("sudo systemctl enable --now avahi-daemon".to_string()),
+                )
+            } else if paired_count == 0 {
+                (
+                    "warn",
+                    format!(
+                        "LAN ready at {}, but no devices paired yet. If your phone can't see this PC, your router may have AP/client isolation enabled — use the QR code.",
+                        lan_ip
+                    ),
+                    None,
+                )
+            } else {
+                (
+                    "ok",
+                    format!("LAN discovery active on {} (ports 8900 & 8901)", lan_ip),
+                    None,
+                )
+            }
+        }
+    }
+}
+
+fn read_ufw_status() -> Option<String> {
+    if !has_bin("ufw") {
+        return None;
+    }
+    let out = Command::new("ufw").arg("status").output().ok()?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(combined)
+}
+
+fn read_firewalld_ports() -> Option<String> {
+    if !has_bin("firewall-cmd") {
+        return None;
+    }
+    let state = Command::new("firewall-cmd").arg("--state").output().ok()?;
+    if !state.status.success() {
+        return None;
+    }
+    let ports = Command::new("firewall-cmd")
+        .arg("--list-ports")
+        .output()
+        .ok()?;
+    Some(String::from_utf8_lossy(&ports.stdout).to_string())
+}
+
+fn is_avahi_or_mdns_active() -> bool {
+    if has_bin("systemctl") {
+        if let Ok(out) = Command::new("systemctl")
+            .args(["is-active", "avahi-daemon"])
+            .output()
+        {
+            if out.status.success() {
+                return true;
+            }
+        }
+    }
+    // Embedded mdns-sd runs in-process on UDP 5353, so treat active mDNS resolver or loopback-free LAN as ready if avahi isn't masked
+    has_bin("avahi-browse") || has_bin("avahi-daemon")
+}
+
+pub fn run_diagnostics(
+    keyring_backend: &str,
+    display_backend: &str,
+    paired_count: usize,
+) -> DoctorReport {
+    let mut checks = Vec::with_capacity(11);
 
     // 1. PipeWire Audio Sink & Mic
     let has_pipewire_tools = has_bin("pactl") && has_bin("pacat") && has_bin("parec");
@@ -244,6 +374,34 @@ pub fn run_diagnostics(keyring_backend: &str, display_backend: &str) -> DoctorRe
         },
     });
 
+    // 10. Firewall Ports (8900 / 8901)
+    let ufw_out = read_ufw_status();
+    let fw_out = read_firewalld_ports();
+    let (fw_status, fw_detail, fw_fix) =
+        evaluate_firewall_output(ufw_out.as_deref(), fw_out.as_deref());
+    checks.push(DoctorCheck {
+        id: "firewall_ports".to_string(),
+        name: "Local Firewall (Ports 8900 & 8901)".to_string(),
+        category: "network".to_string(),
+        status: fw_status.to_string(),
+        detail: fw_detail,
+        fix_command: fw_fix,
+    });
+
+    // 11. LAN Discovery & Wi-Fi Isolation
+    let lan_ip = local_ip_address::local_ip().ok().map(|ip| ip.to_string());
+    let avahi_active = is_avahi_or_mdns_active();
+    let (lan_status, lan_detail, lan_fix) =
+        evaluate_lan_health(lan_ip.as_deref(), paired_count, avahi_active);
+    checks.push(DoctorCheck {
+        id: "lan_discovery".to_string(),
+        name: "LAN Discovery & Wi-Fi Isolation".to_string(),
+        category: "network".to_string(),
+        status: lan_status.to_string(),
+        detail: lan_detail,
+        fix_command: lan_fix,
+    });
+
     let healthy_count = checks.iter().filter(|c| c.status == "ok").count();
     let total_count = checks.len();
     DoctorReport {
@@ -259,9 +417,9 @@ mod tests {
 
     #[test]
     fn doctor_returns_complete_structured_report() {
-        let report = run_diagnostics("kwallet/secret-service", "wayland");
-        assert_eq!(report.total_count, 9);
-        assert_eq!(report.checks.len(), 9);
+        let report = run_diagnostics("kwallet/secret-service", "wayland", 1);
+        assert_eq!(report.total_count, 11);
+        assert_eq!(report.checks.len(), 11);
         assert!(report.healthy_count <= report.total_count);
         for c in &report.checks {
             assert!(!c.id.is_empty());
@@ -269,5 +427,45 @@ mod tests {
             assert!(!c.detail.is_empty());
             assert!(matches!(c.status.as_str(), "ok" | "warn" | "missing"));
         }
+    }
+
+    #[test]
+    fn firewall_evaluator_detects_blocking_and_allows_open_ports() {
+        let (st, detail, fix) = evaluate_firewall_output(Some("Status: active\n22/tcp ALLOW"), None);
+        assert_eq!(st, "warn");
+        assert!(detail.contains("firewall"));
+        assert!(fix.unwrap().contains("ufw allow 8900/tcp"));
+
+        let (st_ok, _, fix_ok) = evaluate_firewall_output(
+            Some("Status: active\n8900/tcp ALLOW\n8901/tcp ALLOW"),
+            None,
+        );
+        assert_eq!(st_ok, "ok");
+        assert!(fix_ok.is_none());
+
+        let (st_fw, _, fix_fw) = evaluate_firewall_output(None, Some("22/tcp"));
+        assert_eq!(st_fw, "warn");
+        assert!(fix_fw.unwrap().contains("firewall-cmd"));
+
+        let (st_fw_ok, _, _) = evaluate_firewall_output(None, Some("8900-8901/tcp"));
+        assert_eq!(st_fw_ok, "ok");
+    }
+
+    #[test]
+    fn lan_evaluator_diagnoses_loopback_isolation_and_healthy_state() {
+        let (st_none, detail_none, fix_none) = evaluate_lan_health(Some("127.0.0.1"), 0, false);
+        assert_eq!(st_none, "missing");
+        assert!(detail_none.contains("No Wi-Fi or Ethernet"));
+        assert!(fix_none.is_some());
+
+        let (st_iso, detail_iso, fix_iso) = evaluate_lan_health(Some("192.168.1.10"), 0, false);
+        assert_eq!(st_iso, "warn");
+        assert!(detail_iso.contains("isolation"));
+        assert!(fix_iso.unwrap().contains("avahi-daemon"));
+
+        let (st_ok, detail_ok, fix_ok) = evaluate_lan_health(Some("192.168.1.10"), 2, true);
+        assert_eq!(st_ok, "ok");
+        assert!(detail_ok.contains("192.168.1.10"));
+        assert!(fix_ok.is_none());
     }
 }

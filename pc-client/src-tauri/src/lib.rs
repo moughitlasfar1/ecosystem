@@ -29,6 +29,7 @@ use tokio::sync::broadcast;
 
 use crate::audio_bridge::AudioSinkStatus;
 use crate::camera_bridge::CameraStatus;
+use crate::clipboard_watcher::ClipboardHistorySummary;
 use crate::discovery::DiscoveryAdvertiser;
 use crate::media_server::{MediaRegistry, SharedFileEntry};
 use crate::mic_bridge::MicStatus;
@@ -90,6 +91,7 @@ pub struct HubStatus {
     pub last_capture_path: Option<String>,
     pub recent_notifications: Vec<MirroredNotification>,
     pub recent_handoffs: Vec<HandoffItem>,
+    pub clipboard_history: Vec<ClipboardHistorySummary>,
     pub current_media: Option<MediaStateInfo>,
     pub audio_sink: AudioSinkStatus,
     pub mic: MicStatus,
@@ -158,6 +160,7 @@ fn get_hub_status(ctx: State<'_, AppContext>) -> HubStatus {
         last_capture_path: ctx.service_state.last_capture_path(),
         recent_notifications: ctx.service_state.list_notifications(),
         recent_handoffs: ctx.service_state.list_handoffs(),
+        clipboard_history: ctx.service_state.list_clipboard_history(),
         current_media: ctx.service_state.current_media(),
         audio_sink: ctx.service_state.audio.status(),
         mic: ctx.service_state.mic.status(),
@@ -337,6 +340,19 @@ fn update_peer_permissions(
             quick_actions: quick_actions.unwrap_or(existing.quick_actions),
         },
     )
+}
+
+#[tauri::command]
+fn apply_permission_preset(
+    ctx: State<'_, AppContext>,
+    device_id: String,
+    preset: String,
+) -> Result<PairedPeer, String> {
+    let perms = PeerPermissions::from_preset(&preset)
+        .ok_or_else(|| format!("Unknown permission preset: {}", preset))?;
+    ctx.pairing
+        .update_peer_permissions(&device_id, perms)
+        .ok_or_else(|| "Peer device not found".to_string())
 }
 
 #[tauri::command]
@@ -1151,9 +1167,117 @@ async fn check_for_updates() -> Result<UpdateCheckResult, String> {
 async fn run_ecosystem_doctor(ctx: State<'_, AppContext>) -> Result<doctor::DoctorReport, String> {
     let keyring = ctx.pairing.keyring_backend();
     let display = ctx.service_state.display_backend.clone();
-    tauri::async_runtime::spawn_blocking(move || doctor::run_diagnostics(&keyring, &display))
-        .await
-        .map_err(|e| e.to_string())
+    let paired_count = ctx.pairing.list_peers().len();
+    tauri::async_runtime::spawn_blocking(move || {
+        doctor::run_diagnostics(&keyring, &display, paired_count)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn toggle_pin_clipboard_item(ctx: State<'_, AppContext>, id: String) -> bool {
+    ctx.service_state.clipboard_history.toggle_pin(&id)
+}
+
+#[tauri::command]
+fn apply_clipboard_history_item(
+    ctx: State<'_, AppContext>,
+    id: String,
+    resend: bool,
+) -> Result<(), String> {
+    let (mime_type, payload, content_hash) = ctx
+        .service_state
+        .clipboard_history
+        .get(&id)
+        .ok_or_else(|| "Clipboard history entry not found".to_string())?;
+    clipboard_watcher::apply_remote_clipboard(
+        &ctx.service_state.clipboard,
+        &ctx.service_state.last_remote_clipboard,
+        &mime_type,
+        &payload,
+        Some(&content_hash),
+    );
+    if resend {
+        let env = WireEnvelope::new(
+            ctx.device_id.clone(),
+            EcosystemEvent::ClipboardSync {
+                mime_type,
+                payload,
+                content_hash: Some(content_hash),
+            },
+        );
+        let json = serde_json::to_string(&env).map_err(|e| e.to_string())?;
+        let _ = ctx.outbound_tx.send(json);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn clear_unpinned_clipboard_history(ctx: State<'_, AppContext>) {
+    ctx.service_state.clipboard_history.clear_unpinned();
+}
+
+#[tauri::command]
+fn cast_clipboard_url(ctx: State<'_, AppContext>) -> Result<String, String> {
+    let clipboard_text = {
+        let mut guard = ctx
+            .service_state
+            .clipboard
+            .lock()
+            .map_err(|_| "Clipboard unavailable".to_string())?;
+        let Some(ref mut cb) = *guard else {
+            return Err("OS clipboard handle unavailable".to_string());
+        };
+        cb.get_text().unwrap_or_default()
+    };
+    let trimmed = clipboard_text.trim().to_string();
+    if !desktop_notify::is_safe_web_url(&trimmed) {
+        return Err("Copy an http:// or https:// link to your clipboard first.".to_string());
+    }
+
+    let handoff = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::HandoffActivity {
+            activity_type: "url".to_string(),
+            url: Some(trimmed.clone()),
+            title: Some("Clipboard Link".to_string()),
+            text: None,
+            auto_open: false,
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&handoff) {
+        let _ = ctx.outbound_tx.send(json);
+    }
+
+    let cast = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::CastIntent {
+            url: trimmed.clone(),
+            media_type: "video".to_string(),
+            action: "play".to_string(),
+            title: Some("Clipboard Link".to_string()),
+            position_ms: Some(0),
+            encrypted_token: None,
+            ws_port: Some(WS_PORT),
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&cast) {
+        let _ = ctx.outbound_tx.send(json);
+    }
+
+    Ok(trimmed)
+}
+
+#[tauri::command]
+fn open_local_path(path: String) -> Result<(), String> {
+    let root = std::fs::canonicalize(media_server::received_dir())
+        .map_err(|e| format!("Downloads directory error: {}", e))?;
+    let target = std::fs::canonicalize(&path).map_err(|_| "File no longer exists".to_string())?;
+    if !target.starts_with(&root) || !target.is_file() {
+        return Err("Can only open files inside ~/Downloads/Ecosystem".to_string());
+    }
+    desktop_notify::open_path_safe(&target)
 }
 
 #[tauri::command]
@@ -1325,6 +1449,7 @@ pub fn run() {
             cancel_transfer,
             revoke_peer,
             update_peer_permissions,
+            apply_permission_preset,
             clear_notifications,
             reply_notification,
             dismiss_notification,
@@ -1370,7 +1495,12 @@ pub fn run() {
             check_for_updates,
             install_kde_launcher,
             run_ecosystem_doctor,
-            sync_trust_circle
+            sync_trust_circle,
+            toggle_pin_clipboard_item,
+            apply_clipboard_history_item,
+            clear_unpinned_clipboard_history,
+            cast_clipboard_url,
+            open_local_path
         ])
         .setup(move |app| {
             let _ = tray::setup_tray(app);
@@ -1386,10 +1516,17 @@ pub fn run() {
             let cb_device = device_id.clone();
             let cb_handle = Arc::clone(&service_state.clipboard);
             let cb_echo = Arc::clone(&service_state.last_remote_clipboard);
+            let cb_history = Arc::clone(&service_state.clipboard_history);
             let cb_tx = outbound_tx.clone();
             tauri::async_runtime::spawn(async move {
-                clipboard_watcher::start_clipboard_watcher(cb_device, cb_handle, cb_echo, cb_tx)
-                    .await;
+                clipboard_watcher::start_clipboard_watcher(
+                    cb_device,
+                    cb_handle,
+                    cb_echo,
+                    cb_history,
+                    cb_tx,
+                )
+                .await;
             });
 
             let media_reg = media_registry.clone();

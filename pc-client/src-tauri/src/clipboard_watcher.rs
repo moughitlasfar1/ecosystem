@@ -1,17 +1,168 @@
 use arboard::{Clipboard, ImageData};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use image::{ImageFormat, RgbaImage};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
+use crate::desktop_notify;
 use crate::protocol::{EcosystemEvent, WireEnvelope};
 
 /// Cap encoded clipboard image payloads at 512 KiB so the full AEAD frame stays well under 1 MiB.
 pub const MAX_CLIPBOARD_IMAGE_B64_BYTES: usize = 512 * 1024;
+pub const MAX_CLIPBOARD_HISTORY: usize = 30;
+
+#[derive(Debug, Clone)]
+struct ClipboardHistoryEntry {
+    id: String,
+    mime_type: String,
+    payload: String,
+    timestamp: u64,
+    pinned: bool,
+    source: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClipboardHistorySummary {
+    pub id: String,
+    pub mime_type: String,
+    pub preview: String,
+    pub is_url: bool,
+    pub timestamp: u64,
+    pub pinned: bool,
+    pub source: String,
+    pub text_payload: Option<String>,
+}
+
+#[derive(Default)]
+pub struct ClipboardHistoryStore {
+    entries: Mutex<VecDeque<ClipboardHistoryEntry>>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn make_preview(mime_type: &str, payload: &str) -> (String, bool, Option<String>) {
+    if mime_type.starts_with("image/") {
+        return (format!("Image ({})", mime_type), false, None);
+    }
+    let trimmed = payload.trim();
+    let is_url = desktop_notify::is_safe_web_url(trimmed);
+    let single_line: String = trimmed
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .take(180)
+        .collect();
+    let preview = if trimmed.chars().count() > 180 {
+        format!("{}…", single_line)
+    } else {
+        single_line
+    };
+    let text_payload = if payload.len() <= 8192 {
+        Some(payload.to_string())
+    } else {
+        None
+    };
+    (preview, is_url, text_payload)
+}
+
+impl ClipboardHistoryStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(&self, mime_type: &str, payload: &str, content_hash: &str, source: &str) {
+        if payload.trim().is_empty() || content_hash.is_empty() {
+            return;
+        }
+        let Ok(mut entries) = self.entries.lock() else {
+            return;
+        };
+        let mut pinned = false;
+        if let Some(idx) = entries.iter().position(|e| e.id == content_hash) {
+            if let Some(existing) = entries.remove(idx) {
+                pinned = existing.pinned;
+            }
+        }
+        entries.push_front(ClipboardHistoryEntry {
+            id: content_hash.to_string(),
+            mime_type: mime_type.to_string(),
+            payload: payload.to_string(),
+            timestamp: now_ms(),
+            pinned,
+            source: source.to_string(),
+        });
+        while entries.len() > MAX_CLIPBOARD_HISTORY {
+            if let Some(evict_idx) = entries.iter().rposition(|e| !e.pinned) {
+                entries.remove(evict_idx);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn list_summaries(&self) -> Vec<ClipboardHistorySummary> {
+        let Ok(entries) = self.entries.lock() else {
+            return Vec::new();
+        };
+        let mut pinned_list = Vec::new();
+        let mut regular_list = Vec::new();
+        for e in entries.iter() {
+            let (preview, is_url, text_payload) = make_preview(&e.mime_type, &e.payload);
+            let summary = ClipboardHistorySummary {
+                id: e.id.clone(),
+                mime_type: e.mime_type.clone(),
+                preview,
+                is_url,
+                timestamp: e.timestamp,
+                pinned: e.pinned,
+                source: e.source.clone(),
+                text_payload,
+            };
+            if e.pinned {
+                pinned_list.push(summary);
+            } else {
+                regular_list.push(summary);
+            }
+        }
+        pinned_list.extend(regular_list);
+        pinned_list
+    }
+
+    pub fn toggle_pin(&self, id: &str) -> bool {
+        let Ok(mut entries) = self.entries.lock() else {
+            return false;
+        };
+        if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+            entry.pinned = !entry.pinned;
+            return entry.pinned;
+        }
+        false
+    }
+
+    pub fn get(&self, id: &str) -> Option<(String, String, String)> {
+        let entries = self.entries.lock().ok()?;
+        entries
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| (e.mime_type.clone(), e.payload.clone(), e.id.clone()))
+    }
+
+    pub fn clear_unpinned(&self) {
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.retain(|e| e.pinned);
+        }
+    }
+}
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -158,12 +309,13 @@ fn is_remote_hash_echo(last_remote_hash: &Arc<Mutex<Option<String>>>, candidate_
         .unwrap_or(false)
 }
 
-/// Polls the OS clipboard (both text and PNG/JPEG images) and broadcasts local updates
-/// using SHA-256 content hashes to suppress feedback loops.
+/// Polls the OS clipboard (both text and PNG/JPEG images), records local history, and
+/// broadcasts local updates using SHA-256 content hashes to suppress feedback loops.
 pub async fn start_clipboard_watcher(
     device_id: String,
     clipboard: Arc<Mutex<Option<Clipboard>>>,
     last_remote_clipboard: Arc<Mutex<Option<String>>>,
+    history: Arc<ClipboardHistoryStore>,
     outbound_tx: broadcast::Sender<String>,
 ) {
     let mut last_seen_text_hash = String::new();
@@ -196,6 +348,7 @@ pub async fn start_clipboard_watcher(
             if text_hash != last_seen_text_hash {
                 last_seen_text_hash = text_hash.clone();
                 if !is_remote_hash_echo(&last_remote_clipboard, &text_hash) {
+                    history.record("text/plain", &text, &text_hash, "pc");
                     let envelope = WireEnvelope::new(
                         device_id.clone(),
                         EcosystemEvent::ClipboardSync {
@@ -218,6 +371,7 @@ pub async fn start_clipboard_watcher(
                 last_seen_image_hash = rgba_hash.clone();
                 if !is_remote_hash_echo(&last_remote_clipboard, &rgba_hash) {
                     if let Some((mime, b64, png_hash)) = encode_rgba_for_clipboard(w, h, &rgba) {
+                        history.record(&mime, &b64, &png_hash, "pc");
                         let envelope = WireEnvelope::new(
                             device_id.clone(),
                             EcosystemEvent::ClipboardSync {
@@ -255,5 +409,30 @@ mod tests {
         assert_eq!((w, h), (4, 4));
         assert_eq!(decoded, rgba);
         assert_eq!(decoded_hash, hash);
+    }
+
+    #[test]
+    fn clipboard_history_dedups_protects_pinned_items_and_clears_unpinned() {
+        let store = ClipboardHistoryStore::new();
+        let h_pin = sha256_hex(b"https://ecosystem.local/important");
+        store.record("text/plain", "https://ecosystem.local/important", &h_pin, "phone-1");
+        assert!(store.toggle_pin(&h_pin));
+
+        for i in 0..40 {
+            let text = format!("clipboard item {}", i);
+            let h = sha256_hex(text.as_bytes());
+            store.record("text/plain", &text, &h, "pc");
+        }
+
+        let list = store.list_summaries();
+        assert_eq!(list.len(), MAX_CLIPBOARD_HISTORY);
+        assert_eq!(list[0].id, h_pin);
+        assert!(list[0].pinned);
+        assert!(list[0].is_url);
+
+        store.clear_unpinned();
+        let remaining = store.list_summaries();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, h_pin);
     }
 }

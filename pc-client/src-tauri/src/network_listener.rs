@@ -20,7 +20,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::audio_bridge::AudioSinkManager;
 use crate::camera_bridge::CameraBridgeManager;
-use crate::clipboard_watcher;
+use crate::clipboard_watcher::{self, ClipboardHistoryStore, ClipboardHistorySummary};
 use crate::desktop_notify;
 use crate::media_server::MediaRegistry;
 use crate::mic_bridge::MicBridgeManager;
@@ -120,6 +120,7 @@ pub struct ServiceState {
     pub adb_tx: mpsc::UnboundedSender<DeviceCommand>,
     pub clipboard: Arc<Mutex<Option<Clipboard>>>,
     pub last_remote_clipboard: Arc<Mutex<Option<String>>>,
+    pub clipboard_history: Arc<ClipboardHistoryStore>,
     pub pairing: Arc<PairingManager>,
     pub sessions: Arc<SessionTokenStore>,
     pub transfers: Arc<TransferManager>,
@@ -382,6 +383,7 @@ impl ServiceState {
             adb_tx,
             clipboard: Arc::new(Mutex::new(clipboard)),
             last_remote_clipboard: Arc::new(Mutex::new(None)),
+            clipboard_history: Arc::new(ClipboardHistoryStore::new()),
             pairing,
             sessions,
             transfers,
@@ -433,6 +435,7 @@ impl ServiceState {
             adb_tx,
             clipboard: Arc::new(Mutex::new(None)),
             last_remote_clipboard: Arc::new(Mutex::new(None)),
+            clipboard_history: Arc::new(ClipboardHistoryStore::new()),
             pairing,
             sessions,
             transfers,
@@ -482,6 +485,7 @@ impl ServiceState {
             adb_tx,
             clipboard: Arc::new(Mutex::new(None)),
             last_remote_clipboard: Arc::new(Mutex::new(None)),
+            clipboard_history: Arc::new(ClipboardHistoryStore::new()),
             pairing,
             sessions,
             transfers: Arc::new(TransferManager::new(
@@ -557,6 +561,10 @@ impl ServiceState {
             .lock()
             .map(|m| m.values().cloned().collect())
             .unwrap_or_default()
+    }
+
+    pub fn list_clipboard_history(&self) -> Vec<ClipboardHistorySummary> {
+        self.clipboard_history.list_summaries()
     }
 
     pub fn last_capture_path(&self) -> Option<String> {
@@ -1917,12 +1925,21 @@ async fn process_envelope_async(
                     payload,
                     content_hash,
                 } => {
+                    let computed_hash = content_hash
+                        .clone()
+                        .unwrap_or_else(|| clipboard_watcher::sha256_hex(payload.as_bytes()));
+                    state.clipboard_history.record(
+                        &mime_type,
+                        &payload,
+                        &computed_hash,
+                        &source_device_id,
+                    );
                     clipboard_watcher::apply_remote_clipboard(
                         &state.clipboard,
                         &state.last_remote_clipboard,
                         &mime_type,
                         &payload,
-                        content_hash.as_deref(),
+                        Some(&computed_hash),
                     );
                 }
 

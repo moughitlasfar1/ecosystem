@@ -115,6 +115,53 @@ impl PeerPermissions {
             Self::default()
         }
     }
+
+    /// Maps the 3 Setup Wizard permission presets (`"remote"`, `"everyday"`, `"everything"`)
+    /// cleanly onto Permission Model v2 capabilities.
+    pub fn from_preset(preset: &str) -> Option<Self> {
+        match preset.trim().to_ascii_lowercase().as_str() {
+            "remote" => Some(Self {
+                input: true,
+                clipboard: false,
+                files: false,
+                files_mode: Some(FileConsentMode::Deny),
+                notifications: false,
+                screen: false,
+                camera: false,
+                mic: false,
+                audio: false,
+                storage: false,
+                quick_actions: false,
+            }),
+            "everyday" => Some(Self {
+                input: true,
+                clipboard: true,
+                files: true,
+                files_mode: Some(FileConsentMode::Ask),
+                notifications: true,
+                screen: false,
+                camera: false,
+                mic: false,
+                audio: false,
+                storage: false,
+                quick_actions: false,
+            }),
+            "everything" => Some(Self {
+                input: true,
+                clipboard: true,
+                files: true,
+                files_mode: Some(FileConsentMode::Allow),
+                notifications: true,
+                screen: true,
+                camera: true,
+                mic: true,
+                audio: true,
+                storage: true,
+                quick_actions: true,
+            }),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -999,5 +1046,40 @@ mod tests {
         assert!(!tv.audio);
         assert!(!tv.storage);
         assert!(!tv.quick_actions);
+    }
+
+    #[test]
+    fn permission_presets_map_cleanly_onto_v2_capabilities() {
+        let remote = PeerPermissions::from_preset("remote").expect("remote preset");
+        assert!(remote.input);
+        assert!(!remote.clipboard);
+        assert!(!remote.files);
+        assert_eq!(remote.effective_files_mode(), FileConsentMode::Deny);
+        assert!(!remote.notifications);
+        assert!(!remote.screen);
+
+        let everyday = PeerPermissions::from_preset("EVERYDAY").expect("everyday preset");
+        assert!(everyday.input);
+        assert!(everyday.clipboard);
+        assert!(everyday.files);
+        assert_eq!(everyday.effective_files_mode(), FileConsentMode::Ask);
+        assert!(everyday.notifications);
+        assert!(!everyday.screen);
+        assert!(!everyday.camera);
+
+        let everything = PeerPermissions::from_preset("everything").expect("everything preset");
+        assert!(everything.input);
+        assert!(everything.clipboard);
+        assert!(everything.files);
+        assert_eq!(everything.effective_files_mode(), FileConsentMode::Allow);
+        assert!(everything.notifications);
+        assert!(everything.screen);
+        assert!(everything.camera);
+        assert!(everything.mic);
+        assert!(everything.audio);
+        assert!(everything.storage);
+        assert!(everything.quick_actions);
+
+        assert!(PeerPermissions::from_preset("unknown").is_none());
     }
 }

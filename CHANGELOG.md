@@ -2,6 +2,15 @@
 
 All notable changes to Ecosystem are documented in this file.
 
+## [1.2.0] - 2026-12-06
+
+### PC Hub Quick Wins
+- **First-Run 60-Second Setup Wizard & Presets:** Auto-opens for unpaired PCs with live QR/PIN pairing, Short Auth Code confirmation, and one-click permission presets (`Remote only`, `Everyday`, `Everything`) mapped cleanly onto Permission Model v2 (`apply_permission_preset`).
+- **Simple Mode vs. Advanced Mode:** Streamlined Simple Mode with four prominent Material 3 hero actions (**Send**, **Control**, **Cast**, **Find**), while keeping Continuity Studio and granular Security/Doctor controls under **Advanced Mode**.
+- **`Ctrl+K` Command Palette:** Global quick-launch palette for ringing Phone/TV, sending files, casting clipboard links or local media, toggling Camera/Mic/Sidecar/Universal Control, running Ecosystem Doctor, and opening the Setup Wizard.
+- **Upgraded Ecosystem Doctor:** Added local firewall checks (ports `8900`/`8901` on `ufw`/`firewalld`) and LAN/Wi-Fi isolation diagnostics with plain-language guidance and copyable fix commands.
+- **Activity Feed & Pinned Clipboard History:** Added a unified Activity Feed (Open/Resend/Retry/Cancel) paired with a 30-entry deduplicated Clipboard History store with pinning protection and quick link casting.
+
 ## [1.1.0] - 2026-12-06
 
 ### Security Hardening & Permission Model v2

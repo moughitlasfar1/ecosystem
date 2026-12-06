@@ -5,6 +5,7 @@
   import QRCode from 'qrcode';
   import type {
     AdbDeviceInfo,
+    ClipboardHistorySummary,
     DeviceTelemetryInfo,
     DoctorReport,
     FileConsentMode,
@@ -18,8 +19,24 @@
   } from './lib/types';
 
   type TabId = 'hub' | 'control' | 'studio' | 'files' | 'security';
+  type UiMode = 'simple' | 'advanced';
+  type PresetId = 'remote' | 'everyday' | 'everything';
+
+  interface PaletteCommand {
+    id: string;
+    title: string;
+    subtitle: string;
+    keywords: string;
+    badge?: string;
+    run: () => void | Promise<void>;
+  }
 
   let activeTab = $state<TabId>('hub');
+  let uiMode = $state<UiMode>(
+    typeof localStorage !== 'undefined' && localStorage.getItem('ecosystem_ui_mode') === 'advanced'
+      ? 'advanced'
+      : 'simple'
+  );
   let status: HubStatus | null = $state(null);
   let adbTargets: AdbDeviceInfo[] = $state([]);
   let receivedFiles: SharedFileEntry[] = $state([]);
@@ -62,6 +79,19 @@
   let qrDataUrl = $state('');
   let lastQrUri = '';
   let copiedUri = $state(false);
+
+  // First-Run 60s Wizard state
+  let showWizard = $state(false);
+  let wizardStep = $state<1 | 2 | 3>(1);
+  let wizardPeerId = $state<string | null>(null);
+  let wizardBaselineIds = new Set<string>();
+  let wizardAutoChecked = false;
+
+  // Ctrl+K Command Palette state
+  let showPalette = $state(false);
+  let paletteQuery = $state('');
+  let paletteIdx = $state(0);
+  let paletteInputEl: HTMLInputElement | null = $state(null);
 
   const tvApps = [
     { name: 'YouTube', pkg: 'com.google.android.youtube.tv', bg: '#FFDBD0', fg: '#3A0B00' },
@@ -194,12 +224,356 @@
       adbTargets = targets;
       receivedFiles = files;
       await updateQr(next.pairing_uri);
+
+      if (!wizardAutoChecked) {
+        wizardAutoChecked = true;
+        const done = typeof localStorage !== 'undefined' && localStorage.getItem('ecosystem_wizard_done') === '1';
+        if (!done && next.paired_peers.length === 0) {
+          await openWizard();
+        }
+      }
+
+      if (showWizard) {
+        if (wizardStep === 1 && next.pending_pairs.length > 0) {
+          wizardStep = 2;
+        } else if ((wizardStep === 1 || wizardStep === 2) && next.pending_pairs.length === 0) {
+          const newlyAdded = next.paired_peers.find((p) => !wizardBaselineIds.has(p.device_id));
+          if (newlyAdded) {
+            wizardPeerId = newlyAdded.device_id;
+            wizardStep = 3;
+          }
+        }
+      }
+
       if (next.camera?.active && activeTab === 'studio') {
         const snap = await invoke<string | null>('get_camera_preview');
         if (snap) cameraPreview = snap;
       }
     } catch {
       // Ignore transient errors
+    }
+  }
+
+  function setUiMode(mode: UiMode) {
+    uiMode = mode;
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('ecosystem_ui_mode', mode);
+    }
+    if (mode === 'simple' && (activeTab === 'studio' || activeTab === 'security')) {
+      activeTab = 'hub';
+    }
+  }
+
+  function toggleUiMode() {
+    setUiMode(uiMode === 'simple' ? 'advanced' : 'simple');
+    showToast(uiMode === 'simple' ? 'Switched to Simple Mode' : 'Switched to Advanced Mode');
+  }
+
+  async function openWizard() {
+    wizardBaselineIds = new Set((status?.paired_peers ?? []).map((p) => p.device_id));
+    wizardPeerId = null;
+    wizardStep = (status?.pending_pairs?.length ?? 0) > 0 ? 2 : 1;
+    showWizard = true;
+    await invoke<string>('enable_pairing_mode');
+    await refreshStatus();
+  }
+
+  async function closeWizard(markDone: boolean) {
+    showWizard = false;
+    if (markDone && typeof localStorage !== 'undefined') {
+      localStorage.setItem('ecosystem_wizard_done', '1');
+    }
+  }
+
+  async function applyPreset(deviceId: string, preset: PresetId) {
+    try {
+      await invoke<PairedPeer>('apply_permission_preset', { deviceId, preset });
+      await refreshStatus();
+      const label =
+        preset === 'remote' ? 'Remote only' : preset === 'everyday' ? 'Everyday' : 'Everything';
+      showToast(`Applied "${label}" preset ✓`);
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  async function wizardSelectPreset(preset: PresetId) {
+    const targetId = wizardPeerId ?? selectedPeer()?.device_id ?? status?.paired_peers?.[0]?.device_id;
+    if (targetId) {
+      await applyPreset(targetId, preset);
+    }
+    await closeWizard(true);
+  }
+
+  async function pickAndDrop() {
+    try {
+      const picked = await invoke<string | null>('pick_local_file');
+      if (picked) {
+        selectedFilePath = picked;
+        droppedPaths = [picked];
+      }
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  async function pickAndSendFile(target: 'phone' | 'tv') {
+    await browseFile();
+    if (selectedFilePath.trim()) {
+      await sendFileTo(target);
+    }
+  }
+
+  async function castClipboardLink() {
+    try {
+      const url = await invoke<string>('cast_clipboard_url');
+      showToast(`Casting clipboard link: ${url}`);
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  async function castSmart() {
+    try {
+      const url = await invoke<string>('cast_clipboard_url');
+      showToast(`Casting clipboard link: ${url}`);
+    } catch {
+      await browseFile();
+      if (selectedFilePath.trim()) {
+        await castFile(selectedFilePath);
+      }
+    }
+  }
+
+  async function togglePinClipboard(id: string) {
+    try {
+      const pinned = await invoke<boolean>('toggle_pin_clipboard_item', { id });
+      await refreshStatus();
+      showToast(pinned ? 'Pinned to clipboard history' : 'Unpinned clipboard item');
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  async function applyClipboardItem(item: ClipboardHistorySummary, resend: boolean) {
+    try {
+      await invoke('apply_clipboard_history_item', { id: item.id, resend });
+      showToast(resend ? 'Copied & synced to devices ✓' : 'Copied to PC clipboard ✓');
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  async function clearUnpinnedClipboard() {
+    try {
+      await invoke('clear_unpinned_clipboard_history');
+      await refreshStatus();
+      showToast('Cleared unpinned clipboard items');
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  async function openDownloadedPath(path: string) {
+    try {
+      await invoke('open_local_path', { path });
+    } catch (err) {
+      await openFolder();
+      if (err) {
+        // Fallback opens downloads folder cleanly
+      }
+    }
+  }
+
+  const paletteCommands = $derived<PaletteCommand[]>([
+    {
+      id: 'ring_phone',
+      title: ringingTarget === 'phone' ? 'Stop Ringing Phone' : 'Ring Phone (Find My Device)',
+      subtitle: 'Play loud alarm on Phone even in Silent / DND mode',
+      keywords: 'find ring phone alarm locate',
+      badge: 'Find',
+      run: () => toggleRingDevice('phone'),
+    },
+    {
+      id: 'ping_tv',
+      title: ringingTarget === 'tv' ? 'Stop Pinging TV' : 'Ping Android TV',
+      subtitle: 'Show full-screen alarm & chime on Android TV',
+      keywords: 'find ping tv locate',
+      badge: 'Find',
+      run: () => toggleRingDevice('tv'),
+    },
+    {
+      id: 'send_phone',
+      title: 'Send File to Phone',
+      subtitle: 'Pick a local file and send to Phone',
+      keywords: 'send file drop share phone',
+      badge: 'Send',
+      run: () => pickAndSendFile('phone'),
+    },
+    {
+      id: 'send_tv',
+      title: 'Send File to Android TV',
+      subtitle: 'Pick a local file and send to Android TV',
+      keywords: 'send file drop share tv',
+      badge: 'Send',
+      run: () => pickAndSendFile('tv'),
+    },
+    {
+      id: 'cast_clipboard',
+      title: 'Cast Clipboard Link to TV / Phone',
+      subtitle: 'Validate and cast the http(s):// link currently on your clipboard',
+      keywords: 'cast url link clipboard youtube handoff',
+      badge: 'Cast',
+      run: () => castClipboardLink(),
+    },
+    {
+      id: 'cast_file',
+      title: 'Cast Local Video / Audio / Photo',
+      subtitle: 'Choose a local media file to cast over encrypted stream',
+      keywords: 'cast video media movie photo tv',
+      badge: 'Cast',
+      run: async () => {
+        await browseFile();
+        if (selectedFilePath.trim()) await castFile(selectedFilePath);
+      },
+    },
+    {
+      id: 'control_tv',
+      title: 'Open TV Remote Control',
+      subtitle: 'D-Pad, media buttons, and quick TV apps',
+      keywords: 'remote control tv dpad apps',
+      badge: 'Control',
+      run: () => {
+        activeTarget = 'tv';
+        activeTab = 'control';
+      },
+    },
+    {
+      id: 'universal_control',
+      title: ucPointerLocked ? 'Stop Universal Control' : 'Start Universal Control Cursor',
+      subtitle: 'Drive your Phone or TV directly with PC mouse & keyboard (Ctrl+Shift+U)',
+      keywords: 'universal control mouse cursor accessibility keyboard',
+      badge: 'Control',
+      run: () => {
+        if (ucPointerLocked) {
+          return releaseUniversalControl();
+        }
+        setUiMode('advanced');
+        activeTab = 'studio';
+        setTimeout(() => {
+          const pad = document.querySelector('.uc-pad') as HTMLElement | null;
+          if (pad) engageUniversalControl(pad);
+        }, 40);
+      },
+    },
+    {
+      id: 'webcam',
+      title: status?.camera?.active ? 'Stop Continuity Camera' : 'Start Phone Webcam',
+      subtitle: 'Stream Phone Camera2 feed into /dev/video10',
+      keywords: 'camera webcam studio video',
+      badge: 'Studio',
+      run: () => toggleCamera(),
+    },
+    {
+      id: 'mic',
+      title: status?.mic?.active ? 'Stop Continuity Mic' : 'Start Phone Virtual Mic',
+      subtitle: 'Stream Phone microphone to Ecosystem_Mic in PipeWire',
+      keywords: 'mic microphone studio audio',
+      badge: 'Studio',
+      run: () => toggleMic(),
+    },
+    {
+      id: 'audio_sink',
+      title: status?.audio_sink?.active ? 'Stop Audio Sink' : 'Route PC Audio to Phone / TV',
+      subtitle: 'Create Ecosystem_Audio PipeWire sink',
+      keywords: 'audio speakers sound sink airplay',
+      badge: 'Studio',
+      run: () => toggleAudioSink(),
+    },
+    {
+      id: 'sidecar',
+      title: status?.display_stream?.active ? 'Stop Sidecar Display' : 'Start Sidecar Second Screen',
+      subtitle: 'Stream KDE desktop over XDG ScreenCast portal',
+      keywords: 'sidecar display screen mirror desktop',
+      badge: 'Studio',
+      run: () => toggleSidecarDisplay(),
+    },
+    {
+      id: 'snap_photo',
+      title: 'Take Photo from Phone',
+      subtitle: 'Snap an upright photo straight to PC clipboard & Downloads',
+      keywords: 'photo camera snap import',
+      badge: 'Import',
+      run: () => captureFromPhone('photo'),
+    },
+    {
+      id: 'scan_doc',
+      title: 'Scan Document from Phone',
+      subtitle: 'High-contrast document scan to PC clipboard & Downloads',
+      keywords: 'scan document ocr pdf photo',
+      badge: 'Import',
+      run: () => captureFromPhone('document'),
+    },
+    {
+      id: 'doctor',
+      title: 'Run Ecosystem Doctor',
+      subtitle: 'Check PipeWire, v4l2loopback, firewall ports, portal & discovery',
+      keywords: 'doctor health diagnostics firewall wifi check',
+      badge: 'System',
+      run: async () => {
+        setUiMode('advanced');
+        activeTab = 'security';
+        await runDoctor();
+      },
+    },
+    {
+      id: 'wizard',
+      title: 'Open 60-Second Setup Wizard',
+      subtitle: 'Pair a new Phone or TV with QR/PIN and pick a preset',
+      keywords: 'wizard setup qr pair onboard',
+      badge: 'Setup',
+      run: () => openWizard(),
+    },
+    {
+      id: 'toggle_mode',
+      title: uiMode === 'simple' ? 'Switch to Advanced Mode' : 'Switch to Simple Mode',
+      subtitle: 'Show or simplify Continuity Studio & granular Security controls',
+      keywords: 'simple advanced mode layout studio security',
+      badge: 'View',
+      run: () => toggleUiMode(),
+    },
+    {
+      id: 'open_downloads',
+      title: 'Open Ecosystem Downloads Folder',
+      subtitle: '~/Downloads/Ecosystem',
+      keywords: 'downloads folder files',
+      badge: 'Files',
+      run: () => openFolder(),
+    },
+  ]);
+
+  const filteredPalette = $derived.by(() => {
+    const q = paletteQuery.trim().toLowerCase();
+    if (!q) return paletteCommands;
+    const tokens = q.split(/\s+/).filter(Boolean);
+    return paletteCommands.filter((cmd) => {
+      const hay = `${cmd.title} ${cmd.subtitle} ${cmd.keywords} ${cmd.badge ?? ''}`.toLowerCase();
+      return tokens.every((tok) => hay.includes(tok));
+    });
+  });
+
+  function openPalette() {
+    paletteQuery = '';
+    paletteIdx = 0;
+    showPalette = true;
+    setTimeout(() => paletteInputEl?.focus(), 20);
+  }
+
+  async function executePaletteItem(cmd?: PaletteCommand) {
+    const chosen = cmd ?? filteredPalette[paletteIdx] ?? filteredPalette[0];
+    showPalette = false;
+    if (chosen) {
+      await chosen.run();
     }
   }
 
@@ -897,11 +1271,33 @@
       }
     }, 120);
     const onGlobalKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        if (showPalette) {
+          showPalette = false;
+        } else {
+          openPalette();
+        }
+        return;
+      }
+      if (e.key === 'Escape') {
+        if (showPalette) {
+          e.preventDefault();
+          showPalette = false;
+          return;
+        }
+        if (showWizard) {
+          e.preventDefault();
+          closeWizard(true);
+          return;
+        }
+      }
       if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'u') {
         e.preventDefault();
         if (ucPointerLocked) {
           releaseUniversalControl();
         } else {
+          setUiMode('advanced');
           activeTab = 'studio';
           setTimeout(() => {
             const pad = document.querySelector('.uc-pad') as HTMLElement | null;
@@ -941,6 +1337,170 @@
   });
 </script>
 
+{#snippet permissionPresetRow(peer: PairedPeer)}
+  <div class="preset-row" role="group" aria-label="Permission presets">
+    <span class="preset-label">Presets:</span>
+    <button class="preset-chip" onclick={() => applyPreset(peer.device_id, 'remote')}>Remote only</button>
+    <button class="preset-chip" onclick={() => applyPreset(peer.device_id, 'everyday')}>Everyday</button>
+    <button class="preset-chip" onclick={() => applyPreset(peer.device_id, 'everything')}>Everything</button>
+  </div>
+{/snippet}
+
+{#snippet activityAndClipboardSection()}
+  <section class="hub-bottom">
+    <!-- Recent Activity Feed (Transfers & Handoffs) -->
+    <div class="surface-card">
+      <div class="card-top">
+        <h3>Activity Feed</h3>
+        <div class="pill-row">
+          {#if (status?.recent_handoffs?.length ?? 0) > 0}
+            <button class="btn-soft" onclick={async () => { await invoke('clear_handoffs'); await refreshStatus(); }}>Clear Links</button>
+          {/if}
+          <button class="btn-soft" onclick={openFolder}>Downloads</button>
+        </div>
+      </div>
+
+      {#if (status?.active_transfers?.length ?? 0) === 0 && (status?.recent_handoffs?.length ?? 0) === 0 && receivedFiles.length === 0}
+        <p class="muted-copy">
+          Try sharing a link or photo from your phone — recent handoffs and transfers appear here with one-tap Open, Retry, or Cancel.
+        </p>
+      {:else}
+        <div class="files-list">
+          {#if status?.active_transfers}
+            {#each status.active_transfers.slice(0, 4) as t}
+              <div class="transfer-item">
+                <div class="transfer-head">
+                  <div>
+                    <strong>{t.name}</strong>
+                    <div class="file-meta">
+                      {formatBytes(t.bytes_transferred)} / {formatBytes(t.size)} · {t.state.toUpperCase()}
+                    </div>
+                  </div>
+                  <div class="pill-row">
+                    {#if isTransferInFlight(t.state)}
+                      <button class="btn-revoke-pill" onclick={() => cancelTransfer(t.transfer_id)}>Cancel</button>
+                    {:else if t.state.toLowerCase() === 'completed'}
+                      {#if t.saved_path}
+                        <button class="btn-teal-sm" onclick={() => openDownloadedPath(t.saved_path!)}>Open</button>
+                      {/if}
+                      <button
+                        class="btn-soft"
+                        onclick={() => {
+                          if (t.saved_path) {
+                            selectedFilePath = t.saved_path;
+                            sendFileTo('phone');
+                          } else {
+                            activeTab = 'files';
+                          }
+                        }}
+                      >Resend</button>
+                    {:else}
+                      <button class="btn-soft" onclick={() => (activeTab = 'files')}>Retry</button>
+                    {/if}
+                  </div>
+                </div>
+                <div class="progress-track">
+                  <div
+                    class="progress-fill"
+                    class:done={t.state.toLowerCase() === 'completed'}
+                    style={`width: ${transferProgress(t)}%`}
+                  ></div>
+                </div>
+              </div>
+            {/each}
+          {/if}
+
+          {#if status?.recent_handoffs}
+            {#each status.recent_handoffs.slice(0, 4) as h}
+              <div class="file-item">
+                <div style="min-width: 0; flex: 1;">
+                  <strong class="clip-preview">{h.title || h.url || h.text || 'Shared Activity'}</strong>
+                  <div class="file-meta">
+                    Handoff · {new Date(h.timestamp).toLocaleTimeString()}
+                  </div>
+                </div>
+                <div class="pill-row">
+                  {#if h.url}
+                    <button class="btn-teal-sm" onclick={() => openHandoff(h.url!)}>Open</button>
+                    <button
+                      class="btn-soft"
+                      onclick={async () => {
+                        await invoke('send_handoff_url', { url: h.url!, title: h.title ?? null });
+                        showToast('Link pushed back to Phone ✓');
+                      }}
+                    >Resend</button>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+          {/if}
+
+          {#if receivedFiles.length > 0 && (status?.active_transfers?.length ?? 0) === 0}
+            {#each receivedFiles.slice(0, 4) as f}
+              <div class="file-item">
+                <div style="min-width: 0; flex: 1;">
+                  <strong class="clip-preview">{f.name}</strong>
+                  <div class="file-meta">{formatBytes(f.size_bytes)} · Saved in Downloads</div>
+                </div>
+                <div class="pill-row">
+                  <button class="btn-teal-sm" onclick={() => openDownloadedPath(f.path)}>Open</button>
+                  <button class="btn-soft" onclick={() => { selectedFilePath = f.path; droppedPaths = [f.path]; }}>Resend</button>
+                </div>
+              </div>
+            {/each}
+          {/if}
+        </div>
+      {/if}
+    </div>
+
+    <!-- Clipboard History with Pinning -->
+    <div class="surface-card">
+      <div class="card-top">
+        <h3>Clipboard History</h3>
+        {#if (status?.clipboard_history?.length ?? 0) > 0}
+          <button class="btn-soft" onclick={clearUnpinnedClipboard}>Clear Unpinned</button>
+        {/if}
+      </div>
+
+      {#if !status?.clipboard_history || status.clipboard_history.length === 0}
+        <p class="muted-copy">
+          Copy text, links, or images on your PC or Phone to build a pinned clipboard history with one-tap resend.
+        </p>
+      {:else}
+        <div class="files-list">
+          {#each status.clipboard_history.slice(0, 8) as item}
+            <div class="clip-row" class:pinned={item.pinned}>
+              <div style="min-width: 0; flex: 1;">
+                <div class="clip-preview">
+                  {item.pinned ? '📌 ' : ''}{item.preview}
+                </div>
+                <div class="file-meta">
+                  {item.source === 'pc' ? 'This PC' : 'Remote'} · {new Date(item.timestamp).toLocaleTimeString()}
+                </div>
+              </div>
+              <div class="pill-row">
+                <button
+                  class="perm-pill"
+                  class:on={item.pinned}
+                  onclick={() => togglePinClipboard(item.id)}
+                  title={item.pinned ? 'Unpin' : 'Pin forever'}
+                >
+                  {item.pinned ? 'Pinned' : 'Pin'}
+                </button>
+                <button class="btn-soft" onclick={() => applyClipboardItem(item, false)}>Copy</button>
+                <button class="btn-primary-sm" onclick={() => applyClipboardItem(item, true)}>Resend</button>
+                {#if item.is_url && item.text_payload}
+                  <button class="btn-teal-sm" onclick={() => openHandoff(item.text_payload!)}>Open</button>
+                {/if}
+              </div>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </div>
+  </section>
+{/snippet}
+
 <div class="shell">
   <!-- Material 3 Expressive Navigation Rail -->
   <nav class="rail" aria-label="Main">
@@ -963,16 +1523,6 @@
       <span>Control</span>
     </button>
 
-    <button class="rail-item" class:active={activeTab === 'studio'} onclick={() => (activeTab = 'studio')}>
-      <span class="rail-pill">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M15 10l4.553-2.276A1 1 0 0 1 21 8.618v6.764a1 1 0 0 1-1.447.894L15 14v-4z" />
-          <rect x="3" y="6" width="12" height="12" rx="2.5" />
-        </svg>
-      </span>
-      <span>Studio</span>
-    </button>
-
     <button class="rail-item" class:active={activeTab === 'files'} onclick={() => (activeTab = 'files')}>
       <span class="rail-pill">
         <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -985,13 +1535,41 @@
       <span>Files</span>
     </button>
 
-    <button class="rail-item" class:active={activeTab === 'security'} onclick={() => (activeTab = 'security')}>
+    {#if uiMode === 'advanced'}
+      <button class="rail-item" class:active={activeTab === 'studio'} onclick={() => (activeTab = 'studio')}>
+        <span class="rail-pill">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M15 10l4.553-2.276A1 1 0 0 1 21 8.618v6.764a1 1 0 0 1-1.447.894L15 14v-4z" />
+            <rect x="3" y="6" width="12" height="12" rx="2.5" />
+          </svg>
+        </span>
+        <span>Studio</span>
+      </button>
+
+      <button class="rail-item" class:active={activeTab === 'security'} onclick={() => (activeTab = 'security')}>
+        <span class="rail-pill">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z" />
+          </svg>
+        </span>
+        <span>Security</span>
+      </button>
+    {/if}
+
+    <div class="rail-spacer"></div>
+
+    <button
+      class="rail-item"
+      class:active={uiMode === 'advanced'}
+      onclick={toggleUiMode}
+      title="Switch between Simple Mode (4 big actions) and Advanced Mode (Studio & Security)"
+    >
       <span class="rail-pill">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z" />
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6" />
         </svg>
       </span>
-      <span>Security</span>
+      <span>{uiMode === 'simple' ? 'Advanced' : 'Simple'}</span>
     </button>
   </nav>
 
@@ -1005,20 +1583,155 @@
         </div>
         <div class="hero-actions">
           <button
-            class="btn-secondary-xl"
-            onclick={() => {
-              const p = selectedPeer();
-              if (p) revokePeer(p);
-              else activeTab = 'security';
-            }}
+            class="btn-soft"
+            style="height: 48px; border-radius: 24px;"
+            onclick={openPalette}
+            title="Open Command Palette (Ctrl+K)"
           >
-            Revoke device
+            ⌘ / Ctrl+K
           </button>
+          <button
+            class="btn-soft"
+            style="height: 48px; border-radius: 24px;"
+            onclick={openWizard}
+          >
+            60s Wizard
+          </button>
+          <div class="mode-seg" role="group" aria-label="Interface complexity">
+            <button
+              class="mode-btn"
+              class:active={uiMode === 'simple'}
+              onclick={() => setUiMode('simple')}
+            >Simple</button>
+            <button
+              class="mode-btn"
+              class:active={uiMode === 'advanced'}
+              onclick={() => setUiMode('advanced')}
+            >Advanced</button>
+          </div>
+          {#if uiMode === 'advanced'}
+            <button
+              class="btn-secondary-xl"
+              onclick={() => {
+                const p = selectedPeer();
+                if (p) revokePeer(p);
+                else activeTab = 'security';
+              }}
+            >
+              Revoke device
+            </button>
+          {/if}
           <button class="btn-primary-xl" onclick={enablePairingMode}>
             Pair new device
           </button>
         </div>
       </header>
+
+      {#if uiMode === 'simple'}
+        <!-- Simple Mode: 4 Big Material 3 Expressive Action Cards -->
+        <section class="simple-actions-grid" aria-label="Quick actions">
+          <div
+            class="hero-action action-send"
+            role="button"
+            tabindex="0"
+            onclick={pickAndDrop}
+            onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') pickAndDrop(); }}
+          >
+            <div class="hero-action-eyebrow">DROP OVER LAN</div>
+            <div class="hero-action-title">Send</div>
+            <div class="hero-action-sub">Pick or drag any file to Phone or TV</div>
+            <div class="quick-actions-row">
+              <button class="qa-chip" onclick={(e) => { e.stopPropagation(); pickAndSendFile('phone'); }}>To Phone</button>
+              <button class="qa-chip" onclick={(e) => { e.stopPropagation(); pickAndSendFile('tv'); }}>To TV</button>
+            </div>
+          </div>
+
+          <div
+            class="hero-action action-control"
+            role="button"
+            tabindex="0"
+            onclick={() => (activeTab = 'control')}
+            onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') activeTab = 'control'; }}
+          >
+            <div class="hero-action-eyebrow">REMOTE & CURSOR</div>
+            <div class="hero-action-title">Control</div>
+            <div class="hero-action-sub">Drive TV D-Pad, apps, or Phone cursor</div>
+            <div class="quick-actions-row">
+              <button class="qa-chip" onclick={(e) => { e.stopPropagation(); activeTarget = 'tv'; activeTab = 'control'; }}>TV Remote</button>
+              <button class="qa-chip" onclick={(e) => { e.stopPropagation(); setUiMode('advanced'); activeTab = 'studio'; }}>Phone Cursor</button>
+            </div>
+          </div>
+
+          <div
+            class="hero-action action-cast"
+            role="button"
+            tabindex="0"
+            onclick={castSmart}
+            onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') castSmart(); }}
+          >
+            <div class="hero-action-eyebrow">MEDIA & LINKS</div>
+            <div class="hero-action-title">Cast</div>
+            <div class="hero-action-sub">Stream a video or cast clipboard link</div>
+            <div class="quick-actions-row">
+              <button class="qa-chip" onclick={(e) => { e.stopPropagation(); castClipboardLink(); }}>Clipboard Link</button>
+              <button class="qa-chip" onclick={(e) => { e.stopPropagation(); browseFile().then(() => { if (selectedFilePath.trim()) castFile(selectedFilePath); }); }}>Pick Media</button>
+            </div>
+          </div>
+
+          <div
+            class="hero-action action-find"
+            role="button"
+            tabindex="0"
+            onclick={() => toggleRingDevice('phone')}
+            onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') toggleRingDevice('phone'); }}
+          >
+            <div class="hero-action-eyebrow">LOCATE DEVICES</div>
+            <div class="hero-action-title">{ringingTarget === 'phone' ? 'Ringing…' : 'Find'}</div>
+            <div class="hero-action-sub">
+              {ringingTarget === 'phone' ? 'Tap again to silence alarm' : 'Ring Phone at alarm volume'}
+            </div>
+            <div class="quick-actions-row">
+              <button class="qa-chip" onclick={(e) => { e.stopPropagation(); toggleRingDevice('phone'); }}>
+                {ringingTarget === 'phone' ? 'Stop Phone' : 'Ring Phone'}
+              </button>
+              <button class="qa-chip" onclick={(e) => { e.stopPropagation(); toggleRingDevice('tv'); }}>
+                {ringingTarget === 'tv' ? 'Stop TV' : 'Ping TV'}
+              </button>
+            </div>
+          </div>
+        </section>
+
+        {#if (status?.pending_pairs?.length ?? 0) > 0 || status?.pairing_open}
+          {@const req = status?.pending_pairs?.[0]}
+          <div class="coral-panel">
+            {#if req}
+              <div class="coral-eyebrow">PAIRING CONFIRMATION</div>
+              <h2 class="coral-heading">{req.device_name} wants to pair — matches {formatAuthCode(req.auth_code)}?</h2>
+              <div class="coral-actions">
+                <button class="btn-coral-solid" onclick={() => resolvePendingPair(req, true)}>Approve</button>
+                <button class="btn-coral-white" onclick={() => resolvePendingPair(req, false)}>Deny</button>
+              </div>
+            {:else if status?.pairing_open}
+              <div class="pair-open-grid">
+                <div>
+                  <div class="coral-eyebrow">PAIRING WINDOW · {formatCountdown(status.pairing_remaining_secs)} LEFT</div>
+                  <div class="code-giant">{status.pairing_pin}</div>
+                  <div class="coral-meta">{status.ip}:{status.ws_port} · FP {formatFp(status.fingerprint)}</div>
+                </div>
+                {#if qrDataUrl}
+                  <div class="qr-pill">
+                    <img src={qrDataUrl} alt="Pairing QR" width="110" height="110" />
+                  </div>
+                {/if}
+                <div class="pill-row">
+                  <button class="btn-coral-solid" onclick={copyPairingUri}>{copiedUri ? 'Copied!' : 'Copy Pair Link'}</button>
+                  <button class="btn-coral-white" onclick={disablePairingMode}>Close</button>
+                </div>
+              </div>
+            {/if}
+          </div>
+        {/if}
+      {/if}
 
       <!-- 3 Expressive Device Cards with Organic Blobs -->
       <section class="device-grid">
@@ -1172,12 +1885,14 @@
         {/if}
       </section>
 
-      <!-- Bottom Split: Per-Device Permissions + Interactive Pairing Window -->
-      <section class="hub-bottom">
-        <div class="surface-card">
-          {#if selectedPeer()}
-            {@const peer = selectedPeer()!}
-            <h2>{peer.device_name} can…</h2>
+      <!-- Bottom Split (Advanced Mode only) + Activity Feed & Clipboard History -->
+      {#if uiMode === 'advanced'}
+        <section class="hub-bottom">
+          <div class="surface-card">
+            {#if selectedPeer()}
+              {@const peer = selectedPeer()!}
+              <h2>{peer.device_name} can…</h2>
+              {@render permissionPresetRow(peer)}
             <div class="perm-row">
               <span>Control mouse and keyboard</span>
               <button
@@ -1303,7 +2018,10 @@
             </div>
           {/if}
         </div>
-      </section>
+        </section>
+      {/if}
+
+      {@render activityAndClipboardSection()}
 
     {:else if activeTab === 'control'}
       <header class="sub-header">
@@ -1895,6 +2613,7 @@
                     <div class="file-meta">
                       {peer.device_type}{peer.app_version ? ` · v${peer.app_version}` : ''} · SHA-256 {formatFp(peer.fingerprint)}
                     </div>
+                    {@render permissionPresetRow(peer)}
                   </div>
                   <div class="pill-row">
                     <button class="perm-pill" class:on={peer.permissions.input} onclick={() => togglePeerPerm(peer, 'input')}>Input</button>
@@ -1994,6 +2713,150 @@
           <button class="btn-coral-sm" onclick={() => sendDroppedFiles('tv')}>Send to TV</button>
           <button class="btn-teal-sm" onclick={() => sendDroppedFiles('cast')}>Cast to TV</button>
           <button class="btn-soft" onclick={() => (droppedPaths = [])}>Cancel</button>
+        </div>
+      </div>
+    </div>
+  {/if}
+
+  {#if showWizard}
+    <div class="drop-modal-backdrop" role="dialog" aria-modal="true" aria-label="Ecosystem 60-Second Setup Wizard">
+      <div class="drop-modal wizard-modal">
+        <div class="card-top">
+          <div class="eyebrow">60-SECOND SETUP WIZARD · STEP {wizardStep} OF 3</div>
+          <button class="btn-soft" onclick={() => closeWizard(true)}>Skip</button>
+        </div>
+
+        {#if wizardStep === 1}
+          <h2 style="margin-top: 6px;">Link your Phone or Android TV</h2>
+          <p class="muted-copy">
+            Scan this QR code with Ecosystem on your Phone, or open Ecosystem on your Android TV and enter the 6-digit PIN.
+          </p>
+          <div class="wizard-pair-box">
+            <div>
+              <div class="coral-eyebrow">6-DIGIT PIN · {formatCountdown(status?.pairing_remaining_secs ?? 120)}</div>
+              <div class="code-giant">{status?.pairing_pin || '------'}</div>
+              <div class="file-meta">{status?.ip}:{status?.ws_port} · FP {formatFp(status?.fingerprint)}</div>
+            </div>
+            {#if qrDataUrl}
+              <div class="qr-pill">
+                <img src={qrDataUrl} alt="Setup QR" width="144" height="144" />
+              </div>
+            {/if}
+          </div>
+          <div class="pill-row" style="margin-top: 14px;">
+            <button class="btn-soft" onclick={copyPairingUri}>{copiedUri ? 'Copied!' : 'Copy Pair Link'}</button>
+            <button class="btn-soft" onclick={rotatePin}>New PIN</button>
+            {#if (status?.paired_peers?.length ?? 0) > 0}
+              <button class="btn-primary-sm" onclick={() => (wizardStep = 3)}>Choose Preset →</button>
+            {/if}
+          </div>
+        {:else if wizardStep === 2}
+          {@const req = status?.pending_pairs?.[0]}
+          {#if req}
+            <h2 style="margin-top: 6px;">Confirm {req.device_name}</h2>
+            <p class="muted-copy">Make sure the 6-digit Short Auth Code on your screen matches your device:</p>
+            <div class="code-giant" style="margin: 12px 0;">{formatAuthCode(req.auth_code)}</div>
+            <div class="file-meta">FP {formatFp(req.fingerprint)}</div>
+            <div class="pill-row" style="margin-top: 16px;">
+              <button
+                class="btn-coral-sm"
+                onclick={async () => {
+                  await resolvePendingPair(req, true);
+                  wizardPeerId = req.device_id;
+                  wizardStep = 3;
+                }}
+              >Approve & Continue</button>
+              <button
+                class="btn-soft"
+                onclick={async () => {
+                  await resolvePendingPair(req, false);
+                  wizardStep = 1;
+                }}
+              >Deny</button>
+            </div>
+          {:else}
+            <p class="muted-copy">Waiting for device confirmation…</p>
+            <button class="btn-primary-sm" onclick={() => (wizardStep = 3)}>Continue to Presets</button>
+          {/if}
+        {:else}
+          <h2 style="margin-top: 6px;">Pick an access preset</h2>
+          <p class="muted-copy">
+            Choose what this device is allowed to do. You can adjust any capability later in Advanced Mode.
+          </p>
+          <div class="wizard-presets">
+            <button class="preset-card" onclick={() => wizardSelectPreset('remote')}>
+              <strong>Remote only</strong>
+              <span>Touchpad, keyboard & TV remote keys only. Clipboard, files & camera stay off.</span>
+            </button>
+            <button class="preset-card recommended" onclick={() => wizardSelectPreset('everyday')}>
+              <strong>Everyday (Recommended)</strong>
+              <span>Clipboard sync, notifications, Ask-first file drops & remote control.</span>
+            </button>
+            <button class="preset-card" onclick={() => wizardSelectPreset('everything')}>
+              <strong>Everything</strong>
+              <span>All Continuity powers: Phone Webcam, Virtual Mic, Sidecar Display, Storage & Quick Actions.</span>
+            </button>
+          </div>
+        {/if}
+      </div>
+    </div>
+  {/if}
+
+  {#if showPalette}
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <div
+      class="drop-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Command Palette"
+      tabindex="-1"
+      onclick={(e) => { if (e.target === e.currentTarget) showPalette = false; }}
+      onkeydown={(e) => {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          paletteIdx = Math.min(Math.max(0, filteredPalette.length - 1), paletteIdx + 1);
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          paletteIdx = Math.max(0, paletteIdx - 1);
+        } else if (e.key === 'Enter') {
+          e.preventDefault();
+          executePaletteItem();
+        }
+      }}
+    >
+      <div class="drop-modal palette-modal">
+        <div class="palette-head">
+          <input
+            bind:this={paletteInputEl}
+            type="text"
+            bind:value={paletteQuery}
+            oninput={() => (paletteIdx = 0)}
+            placeholder="Type a command: ring phone, send file, cast clipboard link, doctor..."
+            aria-label="Search commands"
+          />
+          <button class="btn-soft" onclick={() => (showPalette = false)}>Esc</button>
+        </div>
+        <div class="palette-list">
+          {#if filteredPalette.length === 0}
+            <div class="muted-copy" style="padding: 12px;">No matching commands.</div>
+          {:else}
+            {#each filteredPalette as cmd, i}
+              <button
+                class="palette-item"
+                class:selected={i === paletteIdx}
+                onmouseenter={() => (paletteIdx = i)}
+                onclick={() => executePaletteItem(cmd)}
+              >
+                <div>
+                  <strong>{cmd.title}</strong>
+                  <div class="file-meta">{cmd.subtitle}</div>
+                </div>
+                {#if cmd.badge}
+                  <span class="device-badge badge-indigo">{cmd.badge}</span>
+                {/if}
+              </button>
+            {/each}
+          {/if}
         </div>
       </div>
     </div>
@@ -2916,5 +3779,244 @@
     font-size: 14px;
     box-shadow: 0 12px 32px rgba(27, 27, 36, 0.28);
     z-index: 50;
+  }
+
+  .rail-spacer {
+    flex: 1;
+  }
+
+  .simple-actions-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 16px;
+  }
+
+  .hero-action {
+    border-radius: 36px;
+    padding: 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    cursor: pointer;
+    user-select: none;
+    transition: transform 180ms var(--m3-spring), box-shadow 180ms var(--m3-ease);
+  }
+
+  .hero-action:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 10px 24px rgba(27, 27, 36, 0.08);
+  }
+
+  .action-send {
+    background: var(--m3-primary);
+    color: #fff;
+  }
+
+  .action-send .hero-action-eyebrow,
+  .action-send .hero-action-sub {
+    color: var(--m3-primary-soft);
+  }
+
+  .action-control {
+    background: var(--m3-coral-container);
+    color: var(--m3-on-coral-container);
+  }
+
+  .action-control .hero-action-eyebrow,
+  .action-control .hero-action-sub {
+    color: var(--m3-coral-muted);
+  }
+
+  .action-cast {
+    background: var(--m3-teal-container);
+    color: var(--m3-on-teal-container);
+  }
+
+  .action-cast .hero-action-eyebrow,
+  .action-cast .hero-action-sub {
+    color: var(--m3-teal-muted);
+  }
+
+  .action-find {
+    background: #ffffff;
+    color: var(--m3-ink);
+  }
+
+  .action-find .hero-action-eyebrow {
+    color: var(--m3-coral);
+  }
+
+  .action-find .hero-action-sub {
+    color: var(--m3-ink-muted);
+  }
+
+  .hero-action-eyebrow {
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+  }
+
+  .hero-action-title {
+    font-size: 30px;
+    font-weight: 900;
+    letter-spacing: -0.02em;
+    line-height: 1.05;
+  }
+
+  .hero-action-sub {
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.35;
+    margin-bottom: 4px;
+  }
+
+  .preset-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin: 6px 0 8px;
+  }
+
+  .preset-label {
+    font-size: 12px;
+    font-weight: 800;
+    color: var(--m3-ink-muted);
+  }
+
+  .preset-chip {
+    height: 28px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 14px;
+    background: var(--m3-primary-container);
+    color: var(--m3-on-primary-container);
+    font-size: 12px;
+    font-weight: 800;
+    cursor: pointer;
+  }
+
+  .preset-chip:hover {
+    background: var(--m3-primary);
+    color: #fff;
+  }
+
+  .clip-row {
+    background: var(--m3-surface-soft);
+    border-radius: 22px;
+    padding: 12px 16px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .clip-row.pinned {
+    background: var(--m3-primary-soft);
+  }
+
+  .clip-preview {
+    font-weight: 700;
+    font-size: 14px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .wizard-modal {
+    max-width: 680px;
+    border: 0;
+  }
+
+  .wizard-pair-box {
+    margin-top: 14px;
+    padding: 18px 22px;
+    border-radius: 28px;
+    background: var(--m3-coral-container);
+    color: var(--m3-on-coral-container);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+
+  .wizard-presets {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 12px;
+    margin-top: 14px;
+  }
+
+  .preset-card {
+    border: 2px solid var(--m3-primary-soft);
+    background: var(--m3-surface-soft);
+    color: var(--m3-ink);
+    border-radius: 26px;
+    padding: 18px;
+    text-align: left;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    cursor: pointer;
+  }
+
+  .preset-card strong {
+    font-size: 16px;
+    font-weight: 900;
+  }
+
+  .preset-card span {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--m3-ink-muted);
+    line-height: 1.35;
+  }
+
+  .preset-card.recommended {
+    background: var(--m3-primary-container);
+    border-color: var(--m3-primary);
+    color: var(--m3-on-primary-container);
+  }
+
+  .palette-modal {
+    max-width: 620px;
+    border: 0;
+    padding: 20px 22px;
+  }
+
+  .palette-head {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+  }
+
+  .palette-list {
+    margin-top: 12px;
+    max-height: 360px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .palette-item {
+    border: 0;
+    border-radius: 20px;
+    padding: 12px 16px;
+    background: var(--m3-surface-soft);
+    color: var(--m3-ink);
+    text-align: left;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    cursor: pointer;
+  }
+
+  .palette-item.selected {
+    background: var(--m3-primary-container);
+    color: var(--m3-on-primary-container);
   }
 </style>
