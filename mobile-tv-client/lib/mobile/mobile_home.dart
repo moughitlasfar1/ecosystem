@@ -77,6 +77,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   double _ucCursorX = 0.5;
   double _ucCursorY = 0.5;
   Map<String, dynamic>? _pcMedia;
+  Map<String, dynamic>? _tvMedia;
   bool _trustedWifiOnly = false;
   List<String> _trustedSsids = const [];
   String _currentSsid = '';
@@ -481,6 +482,21 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     );
   }
 
+  void _sendTvMediaControl(String action, {double? volume}) {
+    final targetWs =
+        _pcAuthenticated ? _pcWs : (_tvAuthenticated ? _tvWs : null);
+    if (targetWs == null) return;
+    HapticFeedback.selectionClick();
+    targetWs.send(
+      EcosystemMessage.mediaControl(
+        deviceId: _deviceId,
+        action: action,
+        volume: volume,
+        target: 'tv',
+      ),
+    );
+  }
+
   void _showToast(
     String message, {
     String? actionLabel,
@@ -711,10 +727,15 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
       } else if (!accepted && reason != null && reason.isNotEmpty) {
         _showToast('Pairing failed: $reason');
       }
-    } else if (msg.type == 'media_state' && !isTv) {
+    } else if (msg.type == 'media_state') {
+      final target = (msg.fields['target'] as String?) ?? (isTv ? 'tv' : 'pc');
       if (mounted) {
         setState(() {
-          _pcMedia = Map<String, dynamic>.from(msg.fields);
+          if (target == 'tv') {
+            _tvMedia = Map<String, dynamic>.from(msg.fields);
+          } else {
+            _pcMedia = Map<String, dynamic>.from(msg.fields);
+          }
         });
       }
     } else if (msg.type == 'camera_stream_control' && !isTv) {
@@ -1871,6 +1892,8 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                       RemoteScreen(
                         deviceId: _deviceId,
                         wsClient: tvRemoteSocket,
+                        tvMedia: _tvMedia,
+                        onControlTvMedia: _sendTvMediaControl,
                       ),
                       FilesScreen(
                         platformBridge: widget.platformBridge,

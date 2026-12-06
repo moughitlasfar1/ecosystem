@@ -3,7 +3,7 @@ import 'package:uuid/uuid.dart';
 
 const int kProtocolMajor = 1;
 const int kProtocolMinor = 1;
-const String kAppVersion = '1.1.0';
+const String kAppVersion = '1.5.0';
 const String kSupportedProtocolRange = '1.0..1.1';
 
 const List<String> kBaselineV10Caps = ['cast', 'clipboard', 'input'];
@@ -153,13 +153,21 @@ class EcosystemMessage {
         fields: {'text': text},
       );
 
-  factory EcosystemMessage.keyAction(String deviceId, String key, {int? seq}) =>
+  factory EcosystemMessage.keyAction(
+    String deviceId,
+    String key, {
+    bool longPress = false,
+    int? seq,
+  }) =>
       EcosystemMessage(
         type: 'key_action',
         deviceId: deviceId,
         timestamp: nowMs(),
         seq: seq,
-        fields: {'key': key},
+        fields: {
+          'key': key,
+          if (longPress) 'long_press': true,
+        },
       );
 
   factory EcosystemMessage.clipboardSync(
@@ -224,6 +232,7 @@ class EcosystemMessage {
     required String deviceId,
     required String action,
     double? volume,
+    String? target,
   }) =>
       EcosystemMessage(
         type: 'media_control',
@@ -233,6 +242,7 @@ class EcosystemMessage {
         fields: {
           'action': action,
           if (volume != null) 'volume': volume,
+          if (target != null) 'target': target,
         },
       );
 

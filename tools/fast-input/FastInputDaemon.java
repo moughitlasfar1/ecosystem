@@ -30,8 +30,9 @@ import java.security.MessageDigest;
  *
  * Authenticated TCP line protocol:
  *   First line MUST be: auth <shared_secret>
- *   Subsequent lines:
+ * Subsequent lines:
  *     key <keycode>
+ *     longpress <keycode>
  *     tap <x> <y>
  *     swipe <x1> <y1> <x2> <y2> <duration_ms>
  *     text <raw_text>
@@ -71,6 +72,56 @@ public class FastInputDaemon {
                 KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
         inject(down);
         inject(up);
+    }
+
+    private static void sendLongPress(final int keyCode) {
+        new Thread(() -> {
+            try {
+                long downTime = SystemClock.uptimeMillis();
+                KeyEvent down = new KeyEvent(
+                        downTime,
+                        downTime,
+                        KeyEvent.ACTION_DOWN,
+                        keyCode,
+                        0,
+                        0,
+                        KeyCharacterMap.VIRTUAL_KEYBOARD,
+                        0,
+                        0,
+                        InputDevice.SOURCE_KEYBOARD);
+                inject(down);
+                Thread.sleep(600);
+                long holdTime = SystemClock.uptimeMillis();
+                KeyEvent longDown = new KeyEvent(
+                        downTime,
+                        holdTime,
+                        KeyEvent.ACTION_DOWN,
+                        keyCode,
+                        1,
+                        0,
+                        KeyCharacterMap.VIRTUAL_KEYBOARD,
+                        0,
+                        KeyEvent.FLAG_LONG_PRESS,
+                        InputDevice.SOURCE_KEYBOARD);
+                inject(longDown);
+                Thread.sleep(60);
+                long upTime = SystemClock.uptimeMillis();
+                KeyEvent up = new KeyEvent(
+                        downTime,
+                        upTime,
+                        KeyEvent.ACTION_UP,
+                        keyCode,
+                        0,
+                        0,
+                        KeyCharacterMap.VIRTUAL_KEYBOARD,
+                        0,
+                        0,
+                        InputDevice.SOURCE_KEYBOARD);
+                inject(up);
+            } catch (Throwable t) {
+                System.err.println("longpress error: " + t);
+            }
+        }).start();
     }
 
     private static void sendTap(float x, float y) {
@@ -129,6 +180,8 @@ public class FastInputDaemon {
         try {
             if (line.startsWith("key ")) {
                 sendKey(Integer.parseInt(line.substring(4).trim()));
+            } else if (line.startsWith("longpress ")) {
+                sendLongPress(Integer.parseInt(line.substring(10).trim()));
             } else if (line.startsWith("tap ")) {
                 String[] p = line.substring(4).trim().split("\\s+");
                 if (p.length >= 2) {

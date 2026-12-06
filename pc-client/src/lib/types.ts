@@ -101,12 +101,18 @@ export interface GuestRemoteStatus {
 }
 
 export interface MediaStateInfo {
+  target?: string;
   player: string;
+  package_name?: string | null;
   status: 'playing' | 'paused' | 'stopped' | string;
   title: string;
   artist?: string;
   album?: string;
   volume?: number;
+  volume_index?: number | null;
+  volume_max?: number | null;
+  muted?: boolean;
+  position_ms?: number | null;
   can_next: boolean;
   can_prev: boolean;
 }
@@ -267,6 +273,7 @@ export interface HubStatus {
   clipboard_history?: ClipboardHistorySummary[];
   guest_remote?: GuestRemoteStatus;
   current_media?: MediaStateInfo | null;
+  tv_media?: MediaStateInfo | null;
   audio_sink?: AudioSinkStatus;
   camera?: CameraStatus;
   mic?: MicStatus;

@@ -3,9 +3,11 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc, Notify};
+
+use crate::protocol::{EcosystemEvent, WireEnvelope};
 
 const FAST_INPUT_DEX: &[u8] = include_bytes!("../../../tools/fast-input/fast_input.dex");
 
@@ -35,6 +37,7 @@ pub struct AdbDeviceInfo {
 
 pub enum DeviceCommand {
     KeyCode { target: DeviceTarget, code: u16 },
+    LongPressKeyCode { target: DeviceTarget, code: u16 },
     LaunchApp { target: DeviceTarget, package_name: String },
     Text { target: DeviceTarget, text: String },
     Tap { target: DeviceTarget, x: i32, y: i32 },
@@ -216,6 +219,9 @@ pub fn spawn_tv_adb_bridge() -> mpsc::UnboundedSender<DeviceCommand> {
                             DeviceCommand::KeyCode { target, code } => {
                                 (target, format!("key {}\n", code))
                             }
+                            DeviceCommand::LongPressKeyCode { target, code } => {
+                                (target, format!("longpress {}\n", code))
+                            }
                             DeviceCommand::Tap { target, x, y } => {
                                 (target, format!("tap {} {}\n", x, y))
                             }
@@ -307,6 +313,29 @@ pub fn list_connected_adb_devices() -> Vec<AdbDeviceInfo> {
         .unwrap_or_default()
 }
 
+/// Classifies an ADB target as `"phone"` or `"tv"` using model heuristics before `:5555` fallback.
+pub fn classify_adb_target(serial: &str, model: &str) -> &'static str {
+    let m = model.to_lowercase();
+    let phone_tokens = [
+        "pixel", "phone", "galaxy", "oneplus", "redmi", "xiaomi", "nothing", "moto", "oppo",
+        "vivo", "realme", "poco",
+    ];
+    if phone_tokens.iter().any(|t| m.contains(t)) {
+        return "phone";
+    }
+    let tv_tokens = [
+        "tv", "shield", "chromecast", "bravia", "fire", "onn", "mi box", "bangbae", "infiniton",
+    ];
+    if tv_tokens.iter().any(|t| m.contains(t)) {
+        return "tv";
+    }
+    if serial.ends_with(":5555") {
+        "tv"
+    } else {
+        "phone"
+    }
+}
+
 fn query_adb_devices_blocking() -> Vec<AdbDeviceInfo> {
     let Ok(output) = Command::new("adb").args(["devices", "-l"]).output() else {
         return Vec::new();
@@ -331,11 +360,15 @@ fn query_adb_devices_blocking() -> Vec<AdbDeviceInfo> {
             .unwrap_or("Android Device")
             .replace('_', " ");
 
-        let is_tv = serial.ends_with(":5555") || model.to_lowercase().contains("tv");
-        let (width, height) = if is_tv { (1920, 1080) } else { (1008, 2244) };
+        let target = classify_adb_target(serial, &model);
+        let (width, height) = if target == "tv" {
+            (1920, 1080)
+        } else {
+            (1008, 2244)
+        };
 
         devices.push(AdbDeviceInfo {
-            target: if is_tv { "tv" } else { "phone" }.to_string(),
+            target: target.to_string(),
             serial: serial.to_string(),
             model,
             width,
@@ -347,14 +380,19 @@ fn query_adb_devices_blocking() -> Vec<AdbDeviceInfo> {
 }
 
 pub fn find_serial_for_target(target: DeviceTarget) -> Option<String> {
-    let want = match target {
-        DeviceTarget::Tv => "tv",
-        DeviceTarget::Phone => "phone",
-    };
-    list_connected_adb_devices()
-        .into_iter()
-        .find(|d| d.target == want)
-        .map(|d| d.serial)
+    let devices = list_connected_adb_devices();
+    match target {
+        DeviceTarget::Tv => devices
+            .iter()
+            .find(|d| d.target == "tv" && d.model.to_lowercase().contains("tv"))
+            .or_else(|| devices.iter().find(|d| d.target == "tv"))
+            .map(|d| d.serial.clone()),
+        DeviceTarget::Phone => devices
+            .iter()
+            .find(|d| d.target == "phone" && d.serial.ends_with(":5555"))
+            .or_else(|| devices.iter().find(|d| d.target == "phone"))
+            .map(|d| d.serial.clone()),
+    }
 }
 
 fn ensure_dex_on_device(serial: &str) -> bool {
@@ -519,4 +557,585 @@ pub fn push_file_to_device(target: DeviceTarget, local_path: &str) -> Result<Str
         filename, target, remote_path
     );
     Ok(format!("Sent '{}' to {:?} ({})", filename, target, remote_path))
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct TvMediaStateInfo {
+    pub target: String,
+    pub player: String,
+    pub package_name: Option<String>,
+    pub status: String,
+    pub title: String,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub volume: Option<f32>,
+    pub volume_index: Option<u32>,
+    pub volume_max: Option<u32>,
+    pub muted: bool,
+    pub position_ms: Option<u64>,
+    pub can_next: bool,
+    pub can_prev: bool,
+}
+
+pub fn friendly_tv_app_name(pkg: &str) -> String {
+    match pkg.trim() {
+        "com.google.android.youtube.tv"
+        | "com.google.android.youtube"
+        | "com.liskovsoft.smarttubetv"
+        | "app.rvx.android.youtube" => "YouTube".to_string(),
+        "com.google.android.apps.youtube.music" => "YouTube Music".to_string(),
+        "com.netflix.ninja" | "com.netflix.mediaclient" => "Netflix".to_string(),
+        "com.spotify.tv.android" | "com.spotify.music" => "Spotify".to_string(),
+        "com.stremio.one" | "com.stremio" => "Stremio".to_string(),
+        "com.amazon.amazonvideo.livingroom" => "Prime Video".to_string(),
+        "net.mbc.shahidTV" | "net.mbc.shahid" => "Shahid".to_string(),
+        "com.iptvsmartflixplayer" => "SmartFlix".to_string(),
+        "com.ytv.pronew" => "YTV Pro".to_string(),
+        "com.plexapp.android" => "Plex".to_string(),
+        "org.xbmc.kodi" => "Kodi".to_string(),
+        "org.videolan.vlc" => "VLC".to_string(),
+        "com.disney.disneyplus" => "Disney+".to_string(),
+        "tv.twitch.android.app" | "tv.twitch.android.viewer" => "Twitch".to_string(),
+        other => {
+            let tail = other
+                .rsplit('.')
+                .find(|seg| !seg.is_empty() && *seg != "android" && *seg != "tv")
+                .or_else(|| other.rsplit('.').next())
+                .unwrap_or("Android TV");
+            let mut chars = tail.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().to_string() + chars.as_str(),
+                None => "Android TV".to_string(),
+            }
+        }
+    }
+}
+
+pub fn parse_audio_stream_music(dumpsys_audio: &str) -> Option<(u32, u32, bool)> {
+    let mut in_music = false;
+    let mut muted = false;
+    let mut max_vol: Option<u32> = None;
+    let mut vol_idx: Option<u32> = None;
+
+    for raw in dumpsys_audio.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("- STREAM_MUSIC:") {
+            in_music = true;
+            continue;
+        }
+        if in_music && trimmed.starts_with("- STREAM_") {
+            break;
+        }
+        if !in_music {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("Muted:") {
+            muted = rest.trim().eq_ignore_ascii_case("true");
+        } else if let Some(rest) = trimmed.strip_prefix("Max:") {
+            max_vol = rest.trim().parse::<u32>().ok();
+        } else if let Some(rest) = trimmed.strip_prefix("streamVolume:") {
+            vol_idx = rest.trim().parse::<u32>().ok();
+        } else if vol_idx.is_none() && trimmed.starts_with("Current:") {
+            if let Some(seg) = trimmed.split("): ").nth(1) {
+                let num = seg.split(',').next().unwrap_or("").trim();
+                vol_idx = num.parse::<u32>().ok();
+            }
+        }
+    }
+
+    if vol_idx.is_some() || max_vol.is_some() {
+        let max_v = max_vol.unwrap_or(100).max(1);
+        let idx = vol_idx.unwrap_or(0).min(max_v);
+        Some((idx, max_v, muted))
+    } else {
+        None
+    }
+}
+
+pub fn parse_metadata_description(desc: &str) -> (String, Option<String>, Option<String>) {
+    let trimmed = desc.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return (String::new(), None, None);
+    }
+
+    let clean_opt = |s: &str| -> Option<String> {
+        let t = s.trim();
+        if t.is_empty() || t == "null" {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    };
+
+    // Android formats MediaDescription as "<title>, <artist/subtitle>, <album>" where title may contain commas.
+    let parts: Vec<&str> = trimmed.rsplitn(3, ", ").collect();
+    match parts.len() {
+        3 => (
+            parts[2].trim().to_string(),
+            clean_opt(parts[1]),
+            clean_opt(parts[0]),
+        ),
+        2 => (parts[1].trim().to_string(), clean_opt(parts[0]), None),
+        _ => (trimmed.to_string(), None, None),
+    }
+}
+
+#[derive(Debug, Default)]
+struct ParsedMediaSession {
+    package: String,
+    active: bool,
+    status_code: i32,
+    position_ms: Option<u64>,
+    actions: u64,
+    description: Option<String>,
+}
+
+fn extract_int_field(line: &str, key: &str) -> Option<i64> {
+    let idx = line.find(key)?;
+    let rest = &line[idx + key.len()..];
+    let num: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    num.parse::<i64>().ok()
+}
+
+pub fn parse_tv_media_session(
+    dumpsys_media: &str,
+    dumpsys_audio: Option<&str>,
+) -> Option<TvMediaStateInfo> {
+    let audio = dumpsys_audio.and_then(parse_audio_stream_music);
+    let mut in_stack = false;
+    let mut sessions: Vec<ParsedMediaSession> = Vec::new();
+    let mut current: Option<ParsedMediaSession> = None;
+
+    for raw in dumpsys_media.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("Sessions Stack") {
+            in_stack = true;
+            continue;
+        }
+        if !in_stack {
+            continue;
+        }
+        if !raw.is_empty() && !raw.starts_with(' ') && !raw.starts_with('\t') {
+            break;
+        }
+        if let Some(pkg) = trimmed.strip_prefix("package=") {
+            if let Some(prev) = current.take() {
+                sessions.push(prev);
+            }
+            current = Some(ParsedMediaSession {
+                package: pkg.trim().to_string(),
+                ..Default::default()
+            });
+            continue;
+        }
+        let Some(ref mut sess) = current else {
+            continue;
+        };
+        if let Some(act) = trimmed.strip_prefix("active=") {
+            sess.active = act.trim().eq_ignore_ascii_case("true");
+        } else if let Some(pb) = trimmed.strip_prefix("state=PlaybackState {") {
+            if let Some(code) = extract_int_field(pb, "state=") {
+                sess.status_code = code as i32;
+            }
+            if let Some(pos) = extract_int_field(pb, "position=") {
+                if pos >= 0 {
+                    sess.position_ms = Some(pos as u64);
+                }
+            }
+            if let Some(acts) = extract_int_field(pb, "actions=") {
+                if acts >= 0 {
+                    sess.actions = acts as u64;
+                }
+            }
+        } else if trimmed.starts_with("metadata:") {
+            if let Some(idx) = trimmed.find("description=") {
+                let d = trimmed[idx + "description=".len()..].trim();
+                if d != "null" && !d.is_empty() {
+                    sess.description = Some(d.to_string());
+                }
+            }
+        }
+    }
+    if let Some(last) = current.take() {
+        sessions.push(last);
+    }
+
+    let status_from_code = |code: i32| -> &'static str {
+        match code {
+            3 | 6 => "playing", // STATE_PLAYING or STATE_BUFFERING
+            2 => "paused",      // STATE_PAUSED
+            _ => "stopped",
+        }
+    };
+
+    let best = sessions
+        .into_iter()
+        .filter(|s| {
+            let st = status_from_code(s.status_code);
+            st == "playing" || st == "paused" || (s.active && s.description.is_some())
+        })
+        .max_by_key(|s| {
+            let st = status_from_code(s.status_code);
+            let mut score: i32 = 0;
+            if st == "playing" {
+                score += 100;
+            } else if st == "paused" {
+                score += 60;
+            }
+            if s.active {
+                score += 20;
+            }
+            if s.description.is_some() {
+                score += 10;
+            }
+            score
+        });
+
+    let (vol, vol_idx, vol_max, muted) = match audio {
+        Some((idx, max_v, m)) => (
+            Some((idx as f32 / max_v as f32).clamp(0.0, 1.0)),
+            Some(idx),
+            Some(max_v),
+            m,
+        ),
+        None => (None, None, None, false),
+    };
+
+    if let Some(sess) = best {
+        let status = status_from_code(sess.status_code).to_string();
+        let player = friendly_tv_app_name(&sess.package);
+        let (parsed_title, artist, album) = sess
+            .description
+            .as_deref()
+            .map(parse_metadata_description)
+            .unwrap_or_else(|| (String::new(), None, None));
+        let title = if parsed_title.is_empty() {
+            format!("{} on TV", player)
+        } else {
+            parsed_title
+        };
+        // Android PlaybackState bitmask: ACTION_SKIP_TO_PREVIOUS = 16, ACTION_SKIP_TO_NEXT = 32.
+        let can_prev = sess.actions == 0 || (sess.actions & 16) != 0 || (sess.actions & 8) != 0;
+        let can_next = sess.actions == 0 || (sess.actions & 32) != 0 || (sess.actions & 64) != 0;
+
+        return Some(TvMediaStateInfo {
+            target: "tv".to_string(),
+            player,
+            package_name: if sess.package.is_empty() {
+                None
+            } else {
+                Some(sess.package)
+            },
+            status,
+            title,
+            artist,
+            album,
+            volume: vol,
+            volume_index: vol_idx,
+            volume_max: vol_max,
+            muted,
+            position_ms: sess.position_ms,
+            can_next,
+            can_prev,
+        });
+    }
+
+    if audio.is_some() {
+        return Some(TvMediaStateInfo {
+            target: "tv".to_string(),
+            player: "Android TV".to_string(),
+            package_name: None,
+            status: "stopped".to_string(),
+            title: String::new(),
+            artist: None,
+            album: None,
+            volume: vol,
+            volume_index: vol_idx,
+            volume_max: vol_max,
+            muted,
+            position_ms: None,
+            can_next: false,
+            can_prev: false,
+        });
+    }
+
+    None
+}
+
+pub fn query_tv_media_blocking() -> Option<TvMediaStateInfo> {
+    let serial = find_serial_for_target(DeviceTarget::Tv)?;
+    let output = Command::new("adb")
+        .args([
+            "-s",
+            &serial,
+            "shell",
+            "dumpsys media_session; echo '===ECOSYSTEM_AUDIO==='; dumpsys audio | grep -A 10 'STREAM_MUSIC:'",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let (media_part, audio_part) = match stdout.split_once("===ECOSYSTEM_AUDIO===") {
+        Some((m, a)) => (m, Some(a)),
+        None => (stdout.as_ref(), None),
+    };
+    parse_tv_media_session(media_part, audio_part)
+}
+
+pub fn control_tv_media(
+    action: &str,
+    volume: Option<f32>,
+    adb_tx: &mpsc::UnboundedSender<DeviceCommand>,
+    tv_media: &Arc<Mutex<Option<TvMediaStateInfo>>>,
+) -> Result<(), String> {
+    let keycode = match action {
+        "play_pause" => Some(85),
+        "play" => Some(126),
+        "pause" => Some(127),
+        "next" => Some(87),
+        "previous" => Some(88),
+        "stop" => Some(86),
+        "rewind" => Some(89),
+        "fast_forward" => Some(90),
+        "volume_up" => Some(24),
+        "volume_down" => Some(25),
+        "volume_mute" => Some(164),
+        "set_volume" => {
+            let max_v = tv_media
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(|m| m.volume_max))
+                .unwrap_or(100)
+                .max(1);
+            let clamped = volume.unwrap_or(0.3).clamp(0.0, 1.0);
+            let idx = (clamped * max_v as f32).round() as u32;
+            spawn_oneshot_shell(
+                DeviceTarget::Tv,
+                format!("cmd media_session volume --show --stream 3 --set {}", idx),
+            );
+            if let Ok(mut guard) = tv_media.lock() {
+                if let Some(ref mut cur) = *guard {
+                    cur.volume_index = Some(idx);
+                    cur.volume = Some((idx as f32 / max_v as f32).clamp(0.0, 1.0));
+                }
+            }
+            return Ok(());
+        }
+        other => return Err(format!("Unsupported TV media_control action: {}", other)),
+    };
+
+    if let Some(code) = keycode {
+        adb_tx
+            .send(DeviceCommand::KeyCode {
+                target: DeviceTarget::Tv,
+                code,
+            })
+            .map_err(|e| format!("Failed to queue TV media command: {}", e))?;
+    }
+    Ok(())
+}
+
+#[derive(PartialEq)]
+struct TvMediaBroadcastSig {
+    player: String,
+    package_name: Option<String>,
+    status: String,
+    title: String,
+    artist: Option<String>,
+    album: Option<String>,
+    volume_index: Option<u32>,
+    muted: bool,
+    pos_bucket_5s: Option<u64>,
+}
+
+fn broadcast_sig(info: &TvMediaStateInfo) -> TvMediaBroadcastSig {
+    TvMediaBroadcastSig {
+        player: info.player.clone(),
+        package_name: info.package_name.clone(),
+        status: info.status.clone(),
+        title: info.title.clone(),
+        artist: info.artist.clone(),
+        album: info.album.clone(),
+        volume_index: info.volume_index,
+        muted: info.muted,
+        pos_bucket_5s: info.position_ms.map(|ms| ms / 5000),
+    }
+}
+
+/// Polls Android TV `media_session` + `STREAM_MUSIC` volume every 2s (or immediately when nudged)
+/// and broadcasts live `media_state { target: "tv", ... }` updates to connected phones.
+pub async fn start_tv_media_watcher(
+    device_id: String,
+    tv_media: Arc<Mutex<Option<TvMediaStateInfo>>>,
+    outbound_tx: broadcast::Sender<String>,
+    refresh_notify: Arc<Notify>,
+) {
+    let mut last_sig: Option<TvMediaBroadcastSig> = None;
+    let mut interval = tokio::time::interval(Duration::from_secs(2));
+
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {}
+            _ = refresh_notify.notified() => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+
+        let queried = tokio::task::spawn_blocking(query_tv_media_blocking)
+            .await
+            .ok()
+            .flatten();
+
+        if let Ok(mut guard) = tv_media.lock() {
+            *guard = queried.clone();
+        }
+
+        let next_sig = queried.as_ref().map(broadcast_sig);
+        if next_sig == last_sig {
+            continue;
+        }
+        last_sig = next_sig;
+
+        let Some(info) = queried else {
+            continue;
+        };
+
+        let envelope = WireEnvelope::new(
+            device_id.clone(),
+            EcosystemEvent::MediaState {
+                player: info.player,
+                status: info.status,
+                title: info.title,
+                artist: info.artist,
+                album: info.album,
+                volume: info.volume,
+                can_next: Some(info.can_next),
+                can_prev: Some(info.can_prev),
+                target: Some("tv".to_string()),
+                package_name: info.package_name,
+                position_ms: info.position_ms,
+                muted: Some(info.muted),
+            },
+        );
+        if let Ok(serialized) = serde_json::to_string(&envelope) {
+            let _ = outbound_tx.send(serialized);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_real_arabic_youtube_session_and_volume() {
+        let dumpsys_media = r#"MEDIA SESSION SERVICE (dumpsys media_session)
+
+1 sessions listeners.
+Global priority session is null
+User Records:
+UserRecord {userId=0, ...}
+Media button session is com.google.android.youtube.tv/starboard (userId=0)
+Sessions Stack - have 2 sessions:
+  starboard com.google.android.youtube.tv/starboard (userId=0)
+    ownerPid=15021, ownerUid=10063, userId=0
+    package=com.google.android.youtube.tv
+    launchIntent=null
+    active=true
+    flags=3
+    rating type=0
+    controllers: 1
+    state=PlaybackState {state=3, position=2858814, buffered position=0, speed=1.0, updated=3002809340, actions=382, custom actions=[], active item id=-1, error=null}
+    volumeType=1, controlType=2, max=0, current=0
+    metadata: size=5, description=من شاب نايم فالزنقة لاقوى مهووس بالشخصية.. قصة غريبة وحزينة جدا, AniKaju, null
+    queueTitle=null, size=0
+  SpotifyService com.spotify.tv.android/SpotifyService (userId=0)
+    ownerPid=9800, ownerUid=10070, userId=0
+    package=com.spotify.tv.android
+    active=false
+    state=PlaybackState {state=0, position=0, actions=0}
+    metadata: size=0, description=null
+AudioPlaybackMonitor:
+"#;
+        let dumpsys_audio = r#"
+- STREAM_MUSIC:
+   Muted: false
+   Muted Internally: false
+   Min: 0
+   Max: 100
+   streamVolume:26
+   Current: 2 (speaker): 26, 4 (headset): 10
+"#;
+        let info = parse_tv_media_session(dumpsys_media, Some(dumpsys_audio)).unwrap();
+        assert_eq!(info.target, "tv");
+        assert_eq!(info.player, "YouTube");
+        assert_eq!(
+            info.package_name.as_deref(),
+            Some("com.google.android.youtube.tv")
+        );
+        assert_eq!(info.status, "playing");
+        assert_eq!(
+            info.title,
+            "من شاب نايم فالزنقة لاقوى مهووس بالشخصية.. قصة غريبة وحزينة جدا"
+        );
+        assert_eq!(info.artist.as_deref(), Some("AniKaju"));
+        assert_eq!(info.album, None);
+        assert_eq!(info.position_ms, Some(2858814));
+        assert_eq!(info.volume_index, Some(26));
+        assert_eq!(info.volume_max, Some(100));
+        assert!(!info.muted);
+    }
+
+    #[test]
+    fn parses_paused_title_with_commas_and_muted_audio() {
+        let dumpsys_media = r#"Sessions Stack - have 1 sessions:
+  Netflix com.netflix.ninja/Netflix (userId=0)
+    package=com.netflix.ninja
+    active=true
+    state=PlaybackState {state=2, position=45000, actions=55}
+    metadata: size=4, description=Part 1, The Return, Netflix Original, Season 2
+"#;
+        let dumpsys_audio = "- STREAM_MUSIC:\n   Muted: true\n   Max: 100\n   streamVolume:42\n";
+        let info = parse_tv_media_session(dumpsys_media, Some(dumpsys_audio)).unwrap();
+        assert_eq!(info.player, "Netflix");
+        assert_eq!(info.status, "paused");
+        assert_eq!(info.title, "Part 1, The Return");
+        assert_eq!(info.artist.as_deref(), Some("Netflix Original"));
+        assert_eq!(info.album.as_deref(), Some("Season 2"));
+        assert!(info.muted);
+        assert_eq!(info.volume_index, Some(42));
+    }
+
+    #[test]
+    fn idle_tv_still_reports_speaker_volume() {
+        let dumpsys_media = r#"Sessions Stack - have 1 sessions:
+  Spotify com.spotify.tv.android/Spotify (userId=0)
+    package=com.spotify.tv.android
+    active=false
+    state=PlaybackState {state=0, position=0, actions=0}
+    metadata: size=0, description=null
+"#;
+        let dumpsys_audio = "- STREAM_MUSIC:\n   Muted: false\n   Max: 100\n   streamVolume:15\n";
+        let info = parse_tv_media_session(dumpsys_media, Some(dumpsys_audio)).unwrap();
+        assert_eq!(info.status, "stopped");
+        assert_eq!(info.volume_index, Some(15));
+        assert!(!info.muted);
+    }
+
+    #[test]
+    fn classifies_pixel_over_wireless_adb_as_phone_and_infiniton_as_tv() {
+        assert_eq!(
+            classify_adb_target("192.168.1.35:5555", "Pixel 9 Pro XL"),
+            "phone"
+        );
+        assert_eq!(
+            classify_adb_target("192.168.1.245:5555", "Infiniton 4K Android TV"),
+            "tv"
+        );
+    }
 }

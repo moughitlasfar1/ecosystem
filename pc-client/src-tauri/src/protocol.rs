@@ -138,7 +138,11 @@ pub enum EcosystemEvent {
     },
 
     #[serde(rename = "key_action")]
-    KeyAction { key: String },
+    KeyAction {
+        key: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        long_press: bool,
+    },
 
     #[serde(rename = "discovery_beacon")]
     DiscoveryBeacon {
@@ -335,6 +339,14 @@ pub enum EcosystemEvent {
         can_next: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         can_prev: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        package_name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        position_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        muted: Option<bool>,
     },
 
     #[serde(rename = "media_control")]
@@ -342,6 +354,8 @@ pub enum EcosystemEvent {
         action: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         volume: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
     },
 
     #[serde(rename = "device_telemetry")]
@@ -538,6 +552,10 @@ pub enum EcosystemEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 fn default_mime_type() -> String {

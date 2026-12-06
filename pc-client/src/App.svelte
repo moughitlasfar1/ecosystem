@@ -46,6 +46,7 @@
 
   let remoteText = $state('');
   let showNumpad = $state(false);
+  let tvVolDraft = $state<number | null>(null);
   let toastMsg = $state('');
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -701,11 +702,78 @@
     }
   }
 
-  async function sendKey(key: string) {
+  let holdRepeatDelayTimer: ReturnType<typeof setTimeout> | null = null;
+  let holdRepeatInterval: ReturnType<typeof setInterval> | null = null;
+  let longPressTimer: ReturnType<typeof setTimeout> | null = null;
+  let longPressFired = false;
+  let longPressKeyActive: string | null = null;
+
+  function stopHoldKey() {
+    if (holdRepeatDelayTimer) {
+      clearTimeout(holdRepeatDelayTimer);
+      holdRepeatDelayTimer = null;
+    }
+    if (holdRepeatInterval) {
+      clearInterval(holdRepeatInterval);
+      holdRepeatInterval = null;
+    }
+  }
+
+  function cancelLongPressKey() {
+    if (longPressTimer) {
+      clearTimeout(longPressTimer);
+      longPressTimer = null;
+    }
+    longPressFired = false;
+    longPressKeyActive = null;
+  }
+
+  function clearAllHoldTimers() {
+    stopHoldKey();
+    cancelLongPressKey();
+  }
+
+  async function sendKey(key: string, longPress = false) {
     try {
-      await invoke('send_device_key', { target: activeTarget, key });
+      await invoke('send_device_key', { target: activeTarget, key, longPress });
     } catch (err) {
       showToast(String(err));
+    }
+  }
+
+  function startRepeatKey(key: string, e: PointerEvent) {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    clearAllHoldTimers();
+    sendKey(key, false);
+    holdRepeatDelayTimer = setTimeout(() => {
+      holdRepeatDelayTimer = null;
+      holdRepeatInterval = setInterval(() => {
+        sendKey(key, false);
+      }, 110);
+    }, 320);
+  }
+
+  function startLongPressKey(key: string, label: string, e: PointerEvent) {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    clearAllHoldTimers();
+    longPressKeyActive = key;
+    longPressFired = false;
+    longPressTimer = setTimeout(() => {
+      longPressTimer = null;
+      longPressFired = true;
+      sendKey(key, true);
+      showToast(`Long-pressed ${label}`);
+    }, 500);
+  }
+
+  function endLongPressKey(key: string) {
+    if (longPressKeyActive !== key) return;
+    const fired = longPressFired;
+    cancelLongPressKey();
+    if (!fired) {
+      sendKey(key, false);
     }
   }
 
@@ -1046,6 +1114,27 @@
     } catch (err) {
       showToast(String(err));
     }
+  }
+
+  async function controlTvMedia(action: string, volume: number | null = null) {
+    try {
+      await invoke('control_tv_media', { action, volume });
+      setTimeout(() => {
+        refreshStatus();
+      }, 180);
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  function formatDurationMs(ms?: number | null): string {
+    if (ms === null || ms === undefined || ms < 0) return '';
+    const totalSecs = Math.floor(ms / 1000);
+    const hrs = Math.floor(totalSecs / 3600);
+    const mins = Math.floor((totalSecs % 3600) / 60);
+    const secs = totalSecs % 60;
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${mins}:${pad(secs)}`;
   }
 
   async function toggleAudioSink() {
@@ -1434,6 +1523,9 @@
       }
     };
     window.addEventListener('keydown', onGlobalKey);
+    window.addEventListener('pointerup', clearAllHoldTimers);
+    window.addEventListener('pointercancel', clearAllHoldTimers);
+    window.addEventListener('blur', clearAllHoldTimers);
     let unlistenDrop: (() => void) | null = null;
     getCurrentWebview()
       .onDragDropEvent((event) => {
@@ -1453,9 +1545,13 @@
       })
       .catch(() => {});
     return () => {
+      clearAllHoldTimers();
       clearInterval(timer);
       clearInterval(camTimer);
       window.removeEventListener('keydown', onGlobalKey);
+      window.removeEventListener('pointerup', clearAllHoldTimers);
+      window.removeEventListener('pointercancel', clearAllHoldTimers);
+      window.removeEventListener('blur', clearAllHoldTimers);
       if (unlistenDrop) unlistenDrop();
     };
   });
@@ -2033,6 +2129,36 @@
             </div>
           </div>
         {/if}
+
+        {#if status?.tv_media && status.tv_media.status !== 'stopped'}
+          <div class="surface-card continuity-card">
+            <div class="card-top">
+              <div style="min-width: 0; flex: 1;">
+                <div class="eyebrow">
+                  NOW ON ANDROID TV · {status.tv_media.player.toUpperCase()} · {status.tv_media.status.toUpperCase()}
+                </div>
+                <strong class="media-title" dir="auto">{status.tv_media.title}</strong>
+                {#if status.tv_media.artist}
+                  <div class="file-meta" dir="auto">{status.tv_media.artist}</div>
+                {/if}
+              </div>
+              <div class="pill-row">
+                <button class="btn-soft" onclick={() => controlTvMedia('previous')}>⏮</button>
+                <button class="btn-primary-sm" onclick={() => controlTvMedia('play_pause')}>
+                  {status.tv_media.status === 'playing' ? 'Pause' : 'Play'}
+                </button>
+                <button class="btn-soft" onclick={() => controlTvMedia('next')}>⏭</button>
+                <button class="btn-soft" onclick={() => controlTvMedia('volume_mute')}>
+                  {status.tv_media.muted ? 'Unmute' : 'Mute'}
+                </button>
+                <button
+                  class="btn-soft"
+                  onclick={() => { activeTarget = 'tv'; activeTab = 'control'; }}
+                >Remote</button>
+              </div>
+            </div>
+          </div>
+        {/if}
       </section>
 
       <!-- Bottom Split (Advanced Mode only) + Activity Feed & Clipboard History -->
@@ -2193,6 +2319,92 @@
         </div>
       </header>
 
+      {#if activeTarget === 'tv' && status?.tv_media}
+        {@const tvm = status.tv_media}
+        {@const tvVolPct = tvVolDraft ?? Math.round((tvm.volume ?? 0) * 100)}
+        <div class="surface-card tv-media-card">
+          <div class="tv-media-head">
+            <div style="min-width: 0; flex: 1;">
+              <div class="eyebrow">
+                <span class="tv-status-pill" class:playing={tvm.status === 'playing'}>
+                  {tvm.status === 'playing' ? 'PLAYING' : tvm.status === 'paused' ? 'PAUSED' : 'IDLE'}
+                </span>
+                <span>{tvm.player}</span>
+                {#if formatDurationMs(tvm.position_ms)}
+                  <span>· {formatDurationMs(tvm.position_ms)}</span>
+                {/if}
+              </div>
+              {#if tvm.status !== 'stopped' && tvm.title}
+                <strong class="media-title" dir="auto">{tvm.title}</strong>
+                {#if tvm.artist || tvm.album}
+                  <div class="file-meta" dir="auto">
+                    {[tvm.artist, tvm.album].filter(Boolean).join(' · ')}
+                  </div>
+                {/if}
+              {:else}
+                <strong class="media-title">Android TV Ready</strong>
+                <div class="file-meta">Start a video or music app on TV to manage live playback here</div>
+              {/if}
+            </div>
+            {#if tvm.status !== 'stopped'}
+              <div class="pill-row">
+                <button class="btn-soft" title="Previous" onclick={() => controlTvMedia('previous')}>⏮</button>
+                <button
+                  class="btn-soft"
+                  title="Hold to rewind"
+                  onpointerdown={(e) => startRepeatKey('MediaRewind', e)}
+                  onpointerup={stopHoldKey}
+                  onpointerleave={stopHoldKey}
+                  onpointercancel={stopHoldKey}
+                  onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sendKey('MediaRewind', false); } }}
+                >⏪</button>
+                <button
+                  class="btn-primary-sm"
+                  onclick={() => controlTvMedia('play_pause')}
+                >{tvm.status === 'playing' ? '⏸ Pause' : '▶ Play'}</button>
+                <button
+                  class="btn-soft"
+                  title="Hold to fast-forward"
+                  onpointerdown={(e) => startRepeatKey('MediaFastForward', e)}
+                  onpointerup={stopHoldKey}
+                  onpointerleave={stopHoldKey}
+                  onpointercancel={stopHoldKey}
+                  onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sendKey('MediaFastForward', false); } }}
+                >⏩</button>
+                <button class="btn-soft" title="Next" onclick={() => controlTvMedia('next')}>⏭</button>
+                <button class="btn-soft" title="Stop" onclick={() => controlTvMedia('stop')}>⏹</button>
+              </div>
+            {/if}
+          </div>
+
+          {#if tvm.volume !== undefined && tvm.volume !== null}
+            <div class="tv-vol-row">
+              <button class="btn-soft" onclick={() => controlTvMedia('volume_mute')}>
+                {tvm.muted ? '🔇 Muted' : '🔊 TV Vol'}
+              </button>
+              <input
+                class="tv-vol-slider"
+                type="range"
+                min="0"
+                max="100"
+                step="1"
+                value={tvVolPct}
+                aria-label="Android TV volume"
+                oninput={(e) => {
+                  tvVolDraft = Number((e.currentTarget as HTMLInputElement).value);
+                }}
+                onchange={(e) => {
+                  const pct = Number((e.currentTarget as HTMLInputElement).value);
+                  tvVolDraft = null;
+                  controlTvMedia('set_volume', pct / 100);
+                }}
+              />
+              <span class="tv-vol-pct">{tvVolPct}%</span>
+            </div>
+          {/if}
+        </div>
+      {/if}
+
       <div class="control-layout">
         <div class="surface-card">
           <div class="card-top">
@@ -2202,28 +2414,129 @@
 
           <div class="dpad-cluster">
             <div></div>
-            <button class="key-circle" onclick={() => sendKey('DpadUp')}>▲</button>
+            <button
+              class="key-circle"
+              onpointerdown={(e) => startRepeatKey('DpadUp', e)}
+              onpointerup={stopHoldKey}
+              onpointerleave={stopHoldKey}
+              onpointercancel={stopHoldKey}
+              onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sendKey('DpadUp', false); } }}
+            >▲</button>
             <div></div>
-            <button class="key-circle" onclick={() => sendKey('DpadLeft')}>◀</button>
-            <button class="key-ok" onclick={() => sendKey('DpadCenter')}>OK</button>
-            <button class="key-circle" onclick={() => sendKey('DpadRight')}>▶</button>
+            <button
+              class="key-circle"
+              onpointerdown={(e) => startRepeatKey('DpadLeft', e)}
+              onpointerup={stopHoldKey}
+              onpointerleave={stopHoldKey}
+              onpointercancel={stopHoldKey}
+              onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sendKey('DpadLeft', false); } }}
+            >◀</button>
+            <button
+              class="key-ok"
+              onpointerdown={(e) => startLongPressKey('DpadCenter', 'OK', e)}
+              onpointerup={() => endLongPressKey('DpadCenter')}
+              onpointerleave={cancelLongPressKey}
+              onpointercancel={cancelLongPressKey}
+              onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sendKey('DpadCenter', e.shiftKey); } }}
+            >OK</button>
+            <button
+              class="key-circle"
+              onpointerdown={(e) => startRepeatKey('DpadRight', e)}
+              onpointerup={stopHoldKey}
+              onpointerleave={stopHoldKey}
+              onpointercancel={stopHoldKey}
+              onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sendKey('DpadRight', false); } }}
+            >▶</button>
             <div></div>
-            <button class="key-circle" onclick={() => sendKey('DpadDown')}>▼</button>
+            <button
+              class="key-circle"
+              onpointerdown={(e) => startRepeatKey('DpadDown', e)}
+              onpointerup={stopHoldKey}
+              onpointerleave={stopHoldKey}
+              onpointercancel={stopHoldKey}
+              onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sendKey('DpadDown', false); } }}
+            >▼</button>
             <div></div>
           </div>
 
+          <div class="hint-caption">Hold arrows / Vol / Ch to repeat · Long-press OK / Home / Back / Power for menu</div>
+
           <div class="pill-row">
-            <button class="btn-soft" onclick={() => sendKey('Back')}>Back</button>
-            <button class="btn-soft" onclick={() => sendKey('Home')}>Home</button>
-            <button class="btn-soft" onclick={() => sendKey('MediaPlayPause')}>Play / Pause</button>
-            <button class="btn-soft" onclick={() => sendKey('Menu')}>Menu</button>
+            <button
+              class="btn-soft"
+              onpointerdown={(e) => startLongPressKey('Back', 'Back', e)}
+              onpointerup={() => endLongPressKey('Back')}
+              onpointerleave={cancelLongPressKey}
+              onpointercancel={cancelLongPressKey}
+              onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sendKey('Back', e.shiftKey); } }}
+            >Back</button>
+            <button
+              class="btn-soft"
+              onpointerdown={(e) => startLongPressKey('Home', 'Home', e)}
+              onpointerup={() => endLongPressKey('Home')}
+              onpointerleave={cancelLongPressKey}
+              onpointercancel={cancelLongPressKey}
+              onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sendKey('Home', e.shiftKey); } }}
+            >Home</button>
+            <button
+              class="btn-soft"
+              onpointerdown={(e) => startLongPressKey('MediaPlayPause', 'Play/Pause', e)}
+              onpointerup={() => endLongPressKey('MediaPlayPause')}
+              onpointerleave={cancelLongPressKey}
+              onpointercancel={cancelLongPressKey}
+              onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sendKey('MediaPlayPause', e.shiftKey); } }}
+            >Play / Pause</button>
+            <button
+              class="btn-soft"
+              onpointerdown={(e) => startLongPressKey('Menu', 'Menu', e)}
+              onpointerup={() => endLongPressKey('Menu')}
+              onpointerleave={cancelLongPressKey}
+              onpointercancel={cancelLongPressKey}
+              onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sendKey('Menu', e.shiftKey); } }}
+            >Menu</button>
             <button class="btn-soft" onclick={() => sendKey('Voice')}>Voice</button>
-            <button class="btn-soft" onclick={() => sendKey('VolumeDown')}>Vol −</button>
-            <button class="btn-soft" onclick={() => sendKey('VolumeUp')}>Vol +</button>
+            <button
+              class="btn-soft"
+              onpointerdown={(e) => startLongPressKey('Power', 'Power', e)}
+              onpointerup={() => endLongPressKey('Power')}
+              onpointerleave={cancelLongPressKey}
+              onpointercancel={cancelLongPressKey}
+              onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sendKey('Power', e.shiftKey); } }}
+            >Power</button>
+            <button
+              class="btn-soft"
+              onpointerdown={(e) => startRepeatKey('VolumeDown', e)}
+              onpointerup={stopHoldKey}
+              onpointerleave={stopHoldKey}
+              onpointercancel={stopHoldKey}
+              onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sendKey('VolumeDown', false); } }}
+            >Vol −</button>
+            <button
+              class="btn-soft"
+              onpointerdown={(e) => startRepeatKey('VolumeUp', e)}
+              onpointerup={stopHoldKey}
+              onpointerleave={stopHoldKey}
+              onpointercancel={stopHoldKey}
+              onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sendKey('VolumeUp', false); } }}
+            >Vol +</button>
             <button class="btn-soft" onclick={() => sendKey('VolumeMute')}>Mute</button>
             {#if activeTarget === 'tv'}
-              <button class="btn-soft" onclick={() => sendKey('ChannelDown')}>Ch −</button>
-              <button class="btn-soft" onclick={() => sendKey('ChannelUp')}>Ch +</button>
+              <button
+                class="btn-soft"
+                onpointerdown={(e) => startRepeatKey('ChannelDown', e)}
+                onpointerup={stopHoldKey}
+                onpointerleave={stopHoldKey}
+                onpointercancel={stopHoldKey}
+                onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sendKey('ChannelDown', false); } }}
+              >Ch −</button>
+              <button
+                class="btn-soft"
+                onpointerdown={(e) => startRepeatKey('ChannelUp', e)}
+                onpointerup={stopHoldKey}
+                onpointerleave={stopHoldKey}
+                onpointercancel={stopHoldKey}
+                onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sendKey('ChannelUp', false); } }}
+              >Ch +</button>
               <button class="btn-soft" onclick={() => (showNumpad = !showNumpad)}>123</button>
             {:else}
               <button class="btn-soft" onclick={() => sendKey('Recents')}>Recents</button>
@@ -3542,6 +3855,20 @@
     font-size: 16px;
     font-weight: 900;
     cursor: pointer;
+    user-select: none;
+  }
+
+  .key-circle:active,
+  .key-ok:active {
+    transform: scale(0.95);
+  }
+
+  .hint-caption {
+    text-align: center;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--m3-ink-muted, #6b6f86);
+    margin: -2px 0 12px;
   }
 
   .pill-row {
@@ -3813,6 +4140,57 @@
   .continuity-card {
     padding: 18px 24px;
     border-radius: 32px;
+  }
+
+  .tv-media-card {
+    padding: 18px 24px;
+    border-radius: 30px;
+    margin-bottom: 16px;
+  }
+
+  .tv-media-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+
+  .tv-status-pill {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--m3-surface-soft);
+    color: var(--m3-ink);
+    font-size: 11px;
+    font-weight: 800;
+    margin-inline-end: 6px;
+  }
+
+  .tv-status-pill.playing {
+    background: rgba(63, 67, 176, 0.14);
+    color: var(--m3-primary);
+  }
+
+  .tv-vol-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-top: 12px;
+  }
+
+  .tv-vol-slider {
+    flex: 1;
+    accent-color: var(--m3-primary);
+    cursor: pointer;
+  }
+
+  .tv-vol-pct {
+    min-width: 42px;
+    text-align: end;
+    font-size: 13px;
+    font-weight: 800;
+    color: var(--m3-ink);
   }
 
   .media-title {

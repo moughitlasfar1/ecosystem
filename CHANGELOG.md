@@ -2,6 +2,17 @@
 
 All notable changes to Ecosystem are documented in this file.
 
+## [1.5.0] - 2026-12-06
+
+### TV Remote Hold-Press & Native Long-Press
+- **Hold-to-Repeat Remote Keys:** Holding D-Pad arrows (`DpadUp/Down/Left/Right`), Volume (`VolumeUp/Down`), Channel (`ChannelUp/Down`), Rewind, or Fast-Forward on either the **PC Hub Control tab** or the **Phone TV Remote** fires immediately and repeats smoothly until released, with safe pointer/blur cleanup and subtle haptic ticks on mobile.
+- **Native Android Long-Press (`longpress <code>`):** Added real Android `FLAG_LONG_PRESS` key injection inside `tools/fast-input/FastInputDaemon.java` (`fast_input.dex`), wired via optional `long_press` on `key_action` across PC ADB bridge, Rust protocol, Flutter TV Remote, and `LocalPeerServer.kt` for `OK` (`DpadCenter`), `Home`, `Back`, `Menu`, `Power`, and `Play/Pause`.
+
+### Live "Now Playing on Android TV" & Playback/Volume Management
+- **Real-Time TV Media Session Watcher (`tv_adb_bridge.rs`):** Polls Android TV `dumpsys media_session` and `STREAM_MUSIC` audio state every 2s (plus immediate refresh after media/volume actions), parsing multi-session priority, Unicode/Arabic titles with commas, friendly TV player names, elapsed position, mute state, and speaker volume.
+- **Cross-Device TV Media Controls:** Added the live **Now Playing on Android TV** card to both the **PC Hub** (`Hub` + `Control` tabs) and the **Phone TV Remote** (`remote_screen.dart`), with full transport controls (`⏮`, `⏪`, `⏯`, `⏩`, `⏭`, `⏹`), Mute toggle, and TV Volume slider routed via `media_control { target: "tv" }` and `control_tv_media`.
+- **ADB Target Classification Fix:** Fixed wireless-ADB `:5555` target classification (`classify_adb_target`) so paired phones on wireless ADB (`Pixel_9_Pro_XL`) are classified as `phone` rather than colliding with `tv`.
+
 ## [1.4.0] - 2026-12-06
 
 ### Smart Automation & Scenes

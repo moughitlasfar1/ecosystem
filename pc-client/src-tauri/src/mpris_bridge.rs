@@ -198,6 +198,10 @@ pub async fn start_mpris_watcher(
                 volume: info.volume,
                 can_next: Some(info.can_next),
                 can_prev: Some(info.can_prev),
+                target: Some("pc".to_string()),
+                package_name: None,
+                position_ms: None,
+                muted: None,
             },
         );
         if let Ok(serialized) = serde_json::to_string(&envelope) {

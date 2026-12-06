@@ -791,7 +791,7 @@ class EcosystemClipboardService : Service() {
                     .put("client_nonce", CryptoPrimitives.encodeBase64(cliNonce))
                     .put("proto", JSONObject().put("major", 1).put("minor", 1))
                     .put("caps", JSONArray(myCaps))
-                    .put("app_version", "1.4.0")
+                    .put("app_version", "1.5.0")
                     .toString()
                 ws.send(kex)
 

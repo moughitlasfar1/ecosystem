@@ -11,7 +11,7 @@ use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Se
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{broadcast, mpsc, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio_tungstenite::accept_hdr_async_with_config;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
@@ -37,7 +37,7 @@ use crate::protocol::{
 use crate::screen_bridge::ScreenStreamManager;
 use crate::secure_channel::{EphemeralKeypair, SecureChannel};
 use crate::transfer::TransferManager;
-use crate::tv_adb_bridge::{self, DeviceCommand, DeviceTarget};
+use crate::tv_adb_bridge::{self, DeviceCommand, DeviceTarget, TvMediaStateInfo};
 use crate::universal_control::UniversalControlManager;
 #[cfg(target_os = "linux")]
 use crate::wayland_ei::{self, WaylandEiDriver};
@@ -136,6 +136,8 @@ pub struct ServiceState {
     pub last_capture_path: Mutex<Option<String>>,
     pub storage_snapshot: Mutex<Option<PhoneStorageSnapshot>>,
     pub current_media: Arc<Mutex<Option<MediaStateInfo>>>,
+    pub tv_media: Arc<Mutex<Option<TvMediaStateInfo>>>,
+    pub tv_media_refresh: Arc<Notify>,
     pub audio: Arc<AudioSinkManager>,
     pub mic: Arc<MicBridgeManager>,
     pub camera: Arc<CameraBridgeManager>,
@@ -399,6 +401,8 @@ impl ServiceState {
             last_capture_path: Mutex::new(None),
             storage_snapshot: Mutex::new(None),
             current_media: Arc::new(Mutex::new(None)),
+            tv_media: Arc::new(Mutex::new(None)),
+            tv_media_refresh: Arc::new(Notify::new()),
             audio: Arc::new(AudioSinkManager::new()),
             mic: Arc::new(MicBridgeManager::new()),
             camera: Arc::new(CameraBridgeManager::new()),
@@ -451,6 +455,8 @@ impl ServiceState {
             last_capture_path: Mutex::new(None),
             storage_snapshot: Mutex::new(None),
             current_media: Arc::new(Mutex::new(None)),
+            tv_media: Arc::new(Mutex::new(None)),
+            tv_media_refresh: Arc::new(Notify::new()),
             audio: Arc::new(AudioSinkManager::new()),
             mic: Arc::new(MicBridgeManager::new()),
             camera: Arc::new(CameraBridgeManager::new()),
@@ -504,6 +510,8 @@ impl ServiceState {
             last_capture_path: Mutex::new(None),
             storage_snapshot: Mutex::new(None),
             current_media: Arc::new(Mutex::new(None)),
+            tv_media: Arc::new(Mutex::new(None)),
+            tv_media_refresh: Arc::new(Notify::new()),
             audio: Arc::new(AudioSinkManager::new()),
             mic: Arc::new(MicBridgeManager::new()),
             camera: Arc::new(CameraBridgeManager::new()),
@@ -555,6 +563,10 @@ impl ServiceState {
 
     pub fn current_media(&self) -> Option<MediaStateInfo> {
         self.current_media.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn tv_media(&self) -> Option<TvMediaStateInfo> {
+        self.tv_media.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn list_telemetry(&self) -> Vec<DeviceTelemetryInfo> {
@@ -1481,6 +1493,16 @@ async fn handle_connection(
                                     )
                                     .await
                                     {
+                                        let push_media_snapshot = matches!(
+                                            &reply.event,
+                                            EcosystemEvent::AuthResult {
+                                                authenticated: true,
+                                                ..
+                                            } | EcosystemEvent::PairResponse {
+                                                accepted: true,
+                                                ..
+                                            }
+                                        );
                                         if let Ok(reply_json) = serde_json::to_string(&reply) {
                                             let ch = auth.channel.as_mut().unwrap();
                                             if let Ok(wrapped) = wrap_encrypted_envelope(
@@ -1489,6 +1511,57 @@ async fn handle_connection(
                                                 &reply_json,
                                             ) {
                                                 ws_write.send(Message::Text(wrapped)).await?;
+                                            }
+                                        }
+                                        if push_media_snapshot {
+                                            let ch = auth.channel.as_mut().unwrap();
+                                            if let Some(pc_info) = state.current_media() {
+                                                let env = WireEnvelope::new(
+                                                    state.device_id.clone(),
+                                                    EcosystemEvent::MediaState {
+                                                        player: pc_info.player,
+                                                        status: pc_info.status,
+                                                        title: pc_info.title,
+                                                        artist: pc_info.artist,
+                                                        album: pc_info.album,
+                                                        volume: pc_info.volume,
+                                                        can_next: Some(pc_info.can_next),
+                                                        can_prev: Some(pc_info.can_prev),
+                                                        target: Some("pc".to_string()),
+                                                        package_name: None,
+                                                        position_ms: None,
+                                                        muted: None,
+                                                    },
+                                                );
+                                                if let Ok(mj) = serde_json::to_string(&env) {
+                                                    if let Ok(w) = wrap_encrypted_envelope(&state.device_id, ch, &mj) {
+                                                        ws_write.send(Message::Text(w)).await?;
+                                                    }
+                                                }
+                                            }
+                                            if let Some(tv_info) = state.tv_media() {
+                                                let env = WireEnvelope::new(
+                                                    state.device_id.clone(),
+                                                    EcosystemEvent::MediaState {
+                                                        player: tv_info.player,
+                                                        status: tv_info.status,
+                                                        title: tv_info.title,
+                                                        artist: tv_info.artist,
+                                                        album: tv_info.album,
+                                                        volume: tv_info.volume,
+                                                        can_next: Some(tv_info.can_next),
+                                                        can_prev: Some(tv_info.can_prev),
+                                                        target: Some("tv".to_string()),
+                                                        package_name: tv_info.package_name,
+                                                        position_ms: tv_info.position_ms,
+                                                        muted: Some(tv_info.muted),
+                                                    },
+                                                );
+                                                if let Ok(tj) = serde_json::to_string(&env) {
+                                                    if let Ok(w) = wrap_encrypted_envelope(&state.device_id, ch, &tj) {
+                                                        ws_write.send(Message::Text(w)).await?;
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1820,6 +1893,15 @@ async fn process_envelope_async(
                         None
                     }
                 }
+                EcosystemEvent::MediaControl { ref target, .. }
+                    if target.as_deref() == Some("tv") =>
+                {
+                    if !perms.input {
+                        Some("permission_denied:input")
+                    } else {
+                        None
+                    }
+                }
                 EcosystemEvent::ClipboardSync { .. } => {
                     if !perms.clipboard {
                         Some("permission_denied:clipboard")
@@ -1961,13 +2043,24 @@ async fn process_envelope_async(
                     );
                 }
 
-                EcosystemEvent::KeyAction { key } => {
+                EcosystemEvent::KeyAction { key, long_press } => {
                     if tv_adb_bridge::is_tv_remote_key(&key) {
                         if let Some(keycode) = tv_adb_bridge::tv_key_to_android_keycode(&key) {
-                            let _ = state.adb_tx.send(DeviceCommand::KeyCode {
-                                target: DeviceTarget::Tv,
-                                code: keycode,
-                            });
+                            let cmd = if long_press {
+                                DeviceCommand::LongPressKeyCode {
+                                    target: DeviceTarget::Tv,
+                                    code: keycode,
+                                }
+                            } else {
+                                DeviceCommand::KeyCode {
+                                    target: DeviceTarget::Tv,
+                                    code: keycode,
+                                }
+                            };
+                            let _ = state.adb_tx.send(cmd);
+                        }
+                        if key.starts_with("Volume") || key.starts_with("Media") {
+                            state.tv_media_refresh.notify_one();
                         }
                         let _ = state.outbound_tx.send(raw_json.to_string());
                     } else {
@@ -2083,8 +2176,23 @@ async fn process_envelope_async(
                     }
                 }
 
-                EcosystemEvent::MediaControl { action, volume } => {
-                    if let Err(err) = mpris_bridge::handle_media_control(&action, volume) {
+                EcosystemEvent::MediaControl {
+                    action,
+                    volume,
+                    target,
+                } => {
+                    if target.as_deref() == Some("tv") {
+                        if let Err(err) = tv_adb_bridge::control_tv_media(
+                            &action,
+                            volume,
+                            &state.adb_tx,
+                            &state.tv_media,
+                        ) {
+                            eprintln!("[Ecosystem][TV] control '{}' failed: {}", action, err);
+                        } else {
+                            state.tv_media_refresh.notify_one();
+                        }
+                    } else if let Err(err) = mpris_bridge::handle_media_control(&action, volume) {
                         eprintln!("[Ecosystem][MPRIS] control '{}' failed: {}", action, err);
                     }
                 }

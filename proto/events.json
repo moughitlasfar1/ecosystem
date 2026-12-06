@@ -129,7 +129,8 @@
         "key": {
           "type": "string",
           "description": "e.g., Return, Backspace, Escape, Space, LeftArrow, RightArrow, UpArrow, DownArrow, DpadUp, DpadDown, DpadLeft, DpadRight, DpadCenter, Back, Home, MediaPlayPause"
-        }
+        },
+        "long_press": { "type": "boolean", "default": false }
       },
       "required": ["key"]
     },
@@ -382,7 +383,11 @@
         "album": { "type": "string" },
         "volume": { "type": "number", "minimum": 0, "maximum": 1 },
         "can_next": { "type": "boolean" },
-        "can_prev": { "type": "boolean" }
+        "can_prev": { "type": "boolean" },
+        "target": { "type": "string", "enum": ["pc", "tv"] },
+        "package_name": { "type": "string" },
+        "position_ms": { "type": "integer", "minimum": 0 },
+        "muted": { "type": "boolean" }
       },
       "required": ["player", "status", "title"]
     },
@@ -398,13 +403,16 @@
             "next",
             "previous",
             "stop",
+            "rewind",
+            "fast_forward",
             "volume_up",
             "volume_down",
             "volume_mute",
             "set_volume"
           ]
         },
-        "volume": { "type": "number", "minimum": 0, "maximum": 1 }
+        "volume": { "type": "number", "minimum": 0, "maximum": 1 },
+        "target": { "type": "string", "enum": ["pc", "tv"] }
       },
       "required": ["action"]
     },

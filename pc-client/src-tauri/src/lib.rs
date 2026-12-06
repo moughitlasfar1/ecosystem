@@ -49,7 +49,7 @@ use crate::transfer::{
     PendingTransferPrompt, TransferManager, TransferSummary, DEFAULT_MAX_TRANSFER_BYTES,
 };
 use crate::trust_circle::{TrustCircleManager, TrustCircleStatus};
-use crate::tv_adb_bridge::{AdbDeviceInfo, DeviceCommand, DeviceTarget};
+use crate::tv_adb_bridge::{AdbDeviceInfo, DeviceCommand, DeviceTarget, TvMediaStateInfo};
 use crate::universal_control::UniversalControlInfo;
 
 pub const WS_PORT: u16 = 8900;
@@ -97,6 +97,7 @@ pub struct HubStatus {
     pub clipboard_history: Vec<ClipboardHistorySummary>,
     pub guest_remote: GuestRemoteStatus,
     pub current_media: Option<MediaStateInfo>,
+    pub tv_media: Option<TvMediaStateInfo>,
     pub audio_sink: AudioSinkStatus,
     pub mic: MicStatus,
     pub camera: CameraStatus,
@@ -170,6 +171,7 @@ fn get_hub_status(ctx: State<'_, AppContext>) -> HubStatus {
         clipboard_history,
         guest_remote,
         current_media: ctx.service_state.current_media(),
+        tv_media: ctx.service_state.tv_media(),
         audio_sink: ctx.service_state.audio.status(),
         mic: ctx.service_state.mic.status(),
         camera: ctx.service_state.camera.status(),
@@ -446,6 +448,22 @@ fn clear_handoffs(ctx: State<'_, AppContext>) {
 #[tauri::command]
 fn control_pc_media(action: String, volume: Option<f32>) -> Result<(), String> {
     mpris_bridge::handle_media_control(&action, volume)
+}
+
+#[tauri::command]
+fn control_tv_media(
+    ctx: State<'_, AppContext>,
+    action: String,
+    volume: Option<f32>,
+) -> Result<(), String> {
+    tv_adb_bridge::control_tv_media(
+        &action,
+        volume,
+        &ctx.service_state.adb_tx,
+        &ctx.service_state.tv_media,
+    )?;
+    ctx.service_state.tv_media_refresh.notify_one();
+    Ok(())
 }
 
 #[tauri::command]
@@ -808,7 +826,12 @@ fn list_adb_targets() -> Vec<AdbDeviceInfo> {
 }
 
 #[tauri::command]
-fn send_device_key(ctx: State<'_, AppContext>, target: String, key: String) -> Result<(), String> {
+fn send_device_key(
+    ctx: State<'_, AppContext>,
+    target: String,
+    key: String,
+    long_press: Option<bool>,
+) -> Result<(), String> {
     let env = WireEnvelope::new(
         ctx.device_id.clone(),
         EcosystemEvent::RemotePointer {
@@ -836,10 +859,15 @@ fn send_device_key(ctx: State<'_, AppContext>, target: String, key: String) -> R
     }
     let code = tv_adb_bridge::tv_key_to_android_keycode(&key)
         .ok_or_else(|| format!("Unknown remote key: {}", key))?;
-    let _ = ctx
-        .service_state
-        .adb_tx
-        .send(DeviceCommand::KeyCode { target: dev, code });
+    let cmd = if long_press.unwrap_or(false) {
+        DeviceCommand::LongPressKeyCode { target: dev, code }
+    } else {
+        DeviceCommand::KeyCode { target: dev, code }
+    };
+    let _ = ctx.service_state.adb_tx.send(cmd);
+    if dev == DeviceTarget::Tv && (key.starts_with("Volume") || key.starts_with("Media")) {
+        ctx.service_state.tv_media_refresh.notify_one();
+    }
     Ok(())
 }
 
@@ -1514,6 +1542,7 @@ pub fn run() {
             open_handoff_url,
             clear_handoffs,
             control_pc_media,
+            control_tv_media,
             start_audio_sink,
             stop_audio_sink,
             start_continuity_mic,
@@ -1608,6 +1637,20 @@ pub fn run() {
             let mpris_tx = outbound_tx.clone();
             tauri::async_runtime::spawn(async move {
                 mpris_bridge::start_mpris_watcher(mpris_device, mpris_state, mpris_tx).await;
+            });
+
+            let tv_media_device = device_id.clone();
+            let tv_media_state = Arc::clone(&service_state.tv_media);
+            let tv_media_tx = outbound_tx.clone();
+            let tv_media_notify = Arc::clone(&service_state.tv_media_refresh);
+            tauri::async_runtime::spawn(async move {
+                tv_adb_bridge::start_tv_media_watcher(
+                    tv_media_device,
+                    tv_media_state,
+                    tv_media_tx,
+                    tv_media_notify,
+                )
+                .await;
             });
 
             Ok(())

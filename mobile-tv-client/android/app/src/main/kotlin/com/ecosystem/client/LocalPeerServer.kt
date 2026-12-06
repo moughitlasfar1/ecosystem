@@ -130,7 +130,7 @@ class LocalPeerServer(
     )
 
     private val transfers = java.util.concurrent.ConcurrentHashMap<String, PendingTransfer>()
-    private val defaultTvCaps = listOf("cast", "clipboard", "files.v2", "input", "notifications")
+    private val defaultTvCaps = listOf("cast", "clipboard", "files.v2", "input", "media_control", "notifications")
 
     private val executor = Executors.newCachedThreadPool()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -275,7 +275,7 @@ class LocalPeerServer(
                 .put("ip", getLocalIpv4())
                 .put("port", WS_PORT)
                 .put("fingerprint", security.fingerprint())
-                .put("app_version", "0.5.0")
+                .put("app_version", "1.5.0")
                 .toString()
             writeWsText(output, beacon)
 
@@ -293,7 +293,7 @@ class LocalPeerServer(
                 .put("server_signature", srvSig)
                 .put("proto", JSONObject().put("major", 1).put("minor", 1))
                 .put("caps", JSONArray(defaultTvCaps))
-                .put("app_version", "0.5.0")
+                .put("app_version", "1.5.0")
                 .toString()
             writeWsText(output, challenge)
 
@@ -656,9 +656,46 @@ class LocalPeerServer(
 
             "key_action" -> {
                 val key = obj.optString("key", "")
+                val longPress = obj.optBoolean("long_press", false)
                 if (key.isNotEmpty()) {
-                    dispatchTvKey(key)
+                    dispatchTvKey(key, longPress)
                     forwardToFlutter(raw)
+                }
+            }
+
+            "media_control" -> {
+                val action = obj.optString("action", "")
+                val vol = if (obj.has("volume") && !obj.isNull("volume")) obj.optDouble("volume", Double.NaN) else Double.NaN
+                val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                when (action) {
+                    "play_pause" -> dispatchTvKey("MediaPlayPause", false)
+                    "play" -> dispatchTvKey("MediaPlay", false)
+                    "pause" -> dispatchTvKey("MediaPause", false)
+                    "next" -> dispatchTvKey("MediaNext", false)
+                    "previous" -> dispatchTvKey("MediaPrev", false)
+                    "stop" -> dispatchTvKey("MediaStop", false)
+                    "rewind" -> dispatchTvKey("MediaRewind", false)
+                    "fast_forward" -> dispatchTvKey("MediaFastForward", false)
+                    "volume_up" -> audio.adjustStreamVolume(
+                        AudioManager.STREAM_MUSIC,
+                        AudioManager.ADJUST_RAISE,
+                        AudioManager.FLAG_SHOW_UI
+                    )
+                    "volume_down" -> audio.adjustStreamVolume(
+                        AudioManager.STREAM_MUSIC,
+                        AudioManager.ADJUST_LOWER,
+                        AudioManager.FLAG_SHOW_UI
+                    )
+                    "volume_mute" -> audio.adjustStreamVolume(
+                        AudioManager.STREAM_MUSIC,
+                        AudioManager.ADJUST_TOGGLE_MUTE,
+                        AudioManager.FLAG_SHOW_UI
+                    )
+                    "set_volume" -> if (!vol.isNaN()) {
+                        val maxVol = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                        val idx = (vol.coerceIn(0.0, 1.0) * maxVol).toInt().coerceIn(0, maxVol)
+                        audio.setStreamVolume(AudioManager.STREAM_MUSIC, idx, AudioManager.FLAG_SHOW_UI)
+                    }
                 }
             }
 
@@ -736,9 +773,10 @@ class LocalPeerServer(
         }
     }
 
-    private fun dispatchTvKey(key: String) {
+    private fun dispatchTvKey(key: String, longPress: Boolean = false) {
         val code = KEY_MAP[key]
-        if (code != null && sendToFastInput("key $code")) {
+        val fastCmd = if (longPress) "longpress $code" else "key $code"
+        if (code != null && sendToFastInput(fastCmd)) {
             return
         }
 
