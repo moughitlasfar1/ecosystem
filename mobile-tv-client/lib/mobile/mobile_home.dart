@@ -80,6 +80,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   StreamSubscription? _tvInSub;
   StreamSubscription? _sharedFilesSub;
   StreamSubscription? _sharedTextSub;
+  StreamSubscription? _launchActionSub;
 
   @override
   void initState() {
@@ -140,6 +141,11 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     _peersSub = _discovery.peersStream.listen(_onPeersDiscovered);
     _sharedFilesSub = widget.platformBridge.sharedFilesStream.listen(_onSharedFilesReceived);
     _sharedTextSub = widget.platformBridge.sharedTextStream.listen(_onSharedTextReceived);
+    _launchActionSub = widget.platformBridge.launchActionStream.listen(_handleLaunchAction);
+    final pendingAction = await widget.platformBridge.consumePendingLaunchAction();
+    if (pendingAction != null) {
+      unawaited(_handleLaunchAction(pendingAction));
+    }
     final pendingShared = await widget.platformBridge.consumePendingSharedFiles();
     if (pendingShared.isNotEmpty) {
       unawaited(_onSharedFilesReceived(pendingShared));
@@ -316,8 +322,17 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
         peer: targetPeer,
         file: file,
       );
-      if (job.status == TransferJobStatus.completed ||
-          job.status == TransferJobStatus.cancelled) {
+      if (job.status == TransferJobStatus.completed) {
+        await widget.platformBridge.deleteCachedShareFile(path);
+        await HapticFeedback.mediumImpact();
+        _showToast(
+          'Sent ✓ ${job.fileName}',
+          actionLabel: 'Open',
+          onAction: () {
+            if (mounted) setState(() => _tabIndex = 2);
+          },
+        );
+      } else if (job.status == TransferJobStatus.cancelled) {
         await widget.platformBridge.deleteCachedShareFile(path);
       }
     }
@@ -351,7 +366,8 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           autoOpen: true,
         ),
       );
-      _showToast('Opened link on ${_pcPeer?.name ?? "PC"}');
+      await HapticFeedback.lightImpact();
+      _showToast('Sent ✓ Opened link on ${_pcPeer?.name ?? "PC"}');
     } else {
       _pcWs.send(
         EcosystemMessage.handoffActivity(
@@ -361,7 +377,43 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           title: title.isNotEmpty ? title : null,
         ),
       );
-      _showToast('Sent text to ${_pcPeer?.name ?? "PC"} clipboard');
+      await HapticFeedback.lightImpact();
+      _showToast('Sent ✓ Text copied to ${_pcPeer?.name ?? "PC"}');
+    }
+  }
+
+  Future<void> _handleLaunchAction(String action) async {
+    if (!mounted) return;
+    HapticFeedback.selectionClick();
+    switch (action) {
+      case 'touchpad':
+        setState(() {
+          _tabIndex = 0;
+          _keyboardBarOpen = false;
+        });
+        break;
+      case 'remote':
+        setState(() {
+          _tabIndex = 1;
+          _keyboardBarOpen = false;
+        });
+        break;
+      case 'files':
+        setState(() {
+          _tabIndex = 2;
+          _keyboardBarOpen = false;
+        });
+        break;
+      case 'send_clipboard':
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+        for (var i = 0; i < 10; i++) {
+          if (_pcAuthenticated || _tvAuthenticated) break;
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+        }
+        if (mounted) {
+          await _sendPhoneClipboard();
+        }
+        break;
     }
   }
 
@@ -376,14 +428,25 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     );
   }
 
-  void _showToast(String message) {
+  void _showToast(
+    String message, {
+    String? actionLabel,
+    VoidCallback? onAction,
+  }) {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
         SnackBar(
           content: Text(message),
-          duration: const Duration(seconds: 2),
+          duration: Duration(seconds: actionLabel != null ? 4 : 2),
+          action: actionLabel != null && onAction != null
+              ? SnackBarAction(
+                  label: actionLabel,
+                  textColor: const Color(0xFFFFDBD0),
+                  onPressed: onAction,
+                )
+              : null,
         ),
       );
   }
@@ -405,9 +468,10 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
       return;
     }
     targetWs.send(EcosystemMessage.clipboardSync(_deviceId, text));
+    await HapticFeedback.lightImpact();
     final targetName =
         targetWs == _tvWs ? (_tvPeer?.name ?? 'Android TV') : (_pcPeer?.name ?? 'Linux PC');
-    _showToast('Clipboard sent to $targetName');
+    _showToast('Sent ✓ Clipboard pushed to $targetName');
   }
 
   Future<void> _handleIncoming(EcosystemMessage msg, {required bool isTv}) async {
@@ -1265,9 +1329,10 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                         final ok = await widget.platformBridge.capturePhotoToPc(
                           mode: 'photo',
                         );
+                        if (ok) await HapticFeedback.lightImpact();
                         _showToast(
                           ok
-                              ? 'Photo sent to PC clipboard & Downloads'
+                              ? 'Sent ✓ Photo copied to PC clipboard & Downloads'
                               : 'Grant Camera permission & try again',
                         );
                       },
@@ -1293,9 +1358,10 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                         final ok = await widget.platformBridge.capturePhotoToPc(
                           mode: 'document',
                         );
+                        if (ok) await HapticFeedback.lightImpact();
                         _showToast(
                           ok
-                              ? 'Scanned doc sent to PC clipboard & Downloads'
+                              ? 'Sent ✓ Scanned doc copied to PC clipboard & Downloads'
                               : 'Grant Camera permission & try again',
                         );
                       },
@@ -1453,6 +1519,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     _tvInSub?.cancel();
     _sharedFilesSub?.cancel();
     _sharedTextSub?.cancel();
+    _launchActionSub?.cancel();
     _transferService?.dispose();
     _discovery.dispose();
     _pcWs.dispose();

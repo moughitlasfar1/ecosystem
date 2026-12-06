@@ -27,6 +27,7 @@ import java.io.FileOutputStream
 class MainActivity : FlutterActivity() {
     companion object {
         const val CHANNEL = "com.ecosystem.client/platform"
+        const val EXTRA_LAUNCH_ACTION = "ecosystem_launch_action"
         private const val REQ_PICK_FILE = 8901
 
         @Volatile
@@ -39,6 +40,7 @@ class MainActivity : FlutterActivity() {
     private var pendingMicResult: MethodChannel.Result? = null
     private val pendingSharedPaths = mutableListOf<String>()
     private val pendingSharedTexts = mutableListOf<Map<String, String>>()
+    private var pendingLaunchAction: String? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -333,16 +335,34 @@ class MainActivity : FlutterActivity() {
                     result.success(staged)
                 }
 
+                "consumePendingLaunchAction" -> {
+                    val act = pendingLaunchAction
+                    pendingLaunchAction = null
+                    result.success(act)
+                }
+
                 else -> result.notImplemented()
             }
         }
 
         handleShareIntent(intent)
+        handleLaunchActionIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleShareIntent(intent)
+        handleLaunchActionIntent(intent)
+    }
+
+    private fun handleLaunchActionIntent(intent: Intent?) {
+        val raw = intent?.getStringExtra(EXTRA_LAUNCH_ACTION)
+        val normalized = QuickActionHelpers.normalizeLaunchAction(raw) ?: return
+        intent?.removeExtra(EXTRA_LAUNCH_ACTION)
+        mainHandler.post {
+            pendingLaunchAction = normalized
+            platformChannel?.invokeMethod("onLaunchAction", normalized)
+        }
     }
 
     override fun onRequestPermissionsResult(

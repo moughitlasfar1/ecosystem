@@ -116,9 +116,42 @@ class _FilesScreenState extends State<FilesScreen> {
       );
       if (job.status == TransferJobStatus.completed) {
         await widget.platformBridge.deleteCachedShareFile(path);
+        await HapticFeedback.mediumImpact();
         if (mounted) {
           setState(() => _bannerMsg =
-              'Verified SHA-256 · Sent ${job.fileName} (${_formatBytes(job.totalBytes)})');
+              'Verified SHA-256 · Sent ✓ ${job.fileName} (${_formatBytes(job.totalBytes)})');
+          ScaffoldMessenger.of(context)
+            ..hideCurrentSnackBar()
+            ..showSnackBar(
+              SnackBar(
+                content: Text('Sent ✓ ${job.fileName}'),
+                action: SnackBarAction(
+                  label: 'Open',
+                  textColor: const Color(0xFFFFDBD0),
+                  onPressed: () {
+                    if (!mounted) return;
+                    showDialog<void>(
+                      context: context,
+                      builder: (ctx) => AlertDialog(
+                        title: const Text('Encrypted Transfer Complete'),
+                        content: Text(
+                          'File: ${job.fileName}\n'
+                          'Size: ${_formatBytes(job.totalBytes)}\n'
+                          'Peer: ${job.peer.name}\n'
+                          'Integrity: SHA-256 + ChaCha20-Poly1305 Verified ✓',
+                        ),
+                        actions: [
+                          FilledButton(
+                            onPressed: () => Navigator.pop(ctx),
+                            child: const Text('Done'),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ),
+            );
         }
       } else if (job.status == TransferJobStatus.failed && mounted) {
         setState(() => _bannerMsg = job.errorMessage ?? 'Transfer failed');

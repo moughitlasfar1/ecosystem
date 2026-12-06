@@ -238,6 +238,50 @@ pub fn notify_camera_capture(mode: String, filename: String, saved_path: PathBuf
     }
 }
 
+/// Alerts the user loudly on Linux when a trusted Phone/TV triggers "Find My PC".
+pub fn notify_find_pc(source_label: String, message: String) {
+    #[cfg(target_os = "linux")]
+    std::thread::spawn(move || {
+        let summary = format!("Find My PC — {}", source_label);
+        let body = if message.trim().is_empty() {
+            "Locate ping triggered from your Android device".to_string()
+        } else {
+            message
+        };
+        let _ = Command::new("notify-send")
+            .args([
+                "-a",
+                "Ecosystem",
+                "-u",
+                "critical",
+                "-i",
+                "audio-volume-high",
+                "-t",
+                "12000",
+                &summary,
+                &body,
+            ])
+            .status();
+
+        // Play an audible chime if canberra-gtk-play or paplay + freedesktop alarm exists
+        let played = Command::new("canberra-gtk-play")
+            .args(["-i", "phone-incoming-call", "-d", "Ecosystem Find My PC"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !played {
+            let sound_path = "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga";
+            if std::path::Path::new(sound_path).exists() {
+                let _ = Command::new("paplay").arg(sound_path).status();
+            }
+        }
+    });
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (source_label, message);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

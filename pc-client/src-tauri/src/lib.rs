@@ -1291,12 +1291,33 @@ fn install_kde_launcher() -> Result<String, String> {
             .ok()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| "ecosystem-pc".to_string());
+        let send_bin = PathBuf::from(&home)
+            .join(".local/bin/ecosystem-send")
+            .to_string_lossy()
+            .to_string();
         let desktop_path = apps_dir.join("ecosystem-pc.desktop");
         let content = format!(
-            "[Desktop Entry]\nType=Application\nName=Ecosystem PC Hub\nGenericName=Cross-Device Continuity Hub\nComment=Encrypted LAN Continuity for Linux, Android Phone & Android TV\nExec={}\nIcon=network-wireless\nTerminal=false\nCategories=Utility;Network;\nKeywords=airdrop;continuity;phone;tv;clipboard;webcam;\nStartupNotify=true\n",
-            exe
+            "[Desktop Entry]\nType=Application\nName=Ecosystem PC Hub\nGenericName=Cross-Device Continuity Hub\nComment=Encrypted LAN Continuity for Linux, Android Phone & Android TV\nExec={0}\nIcon=network-wireless\nTerminal=false\nCategories=Utility;Network;\nKeywords=airdrop;continuity;phone;tv;clipboard;webcam;krunner;\nActions=SendToPhone;SendToTV;OpenHub;\nStartupNotify=true\n\n[Desktop Action SendToPhone]\nName=Send File to Phone\nIcon=phone\nExec={1} --target phone --pick\n\n[Desktop Action SendToTV]\nName=Send File to Android TV\nIcon=video-television\nExec={1} --target tv --pick\n\n[Desktop Action OpenHub]\nName=Open Ecosystem Hub\nIcon=network-wireless\nExec={0}\n",
+            exe, send_bin
         );
         std::fs::write(&desktop_path, content).map_err(|e| e.to_string())?;
+
+        let send_phone = format!(
+            "[Desktop Entry]\nType=Application\nName=Send File to Phone (Ecosystem)\nGenericName=Quick Share to Phone\nComment=Pick a file and send via Ecosystem to your Android Phone\nExec={} --target phone --pick\nIcon=document-send\nTerminal=false\nCategories=Utility;Network;\nKeywords=send;phone;airdrop;file;ecosystem;\n",
+            send_bin
+        );
+        let _ = std::fs::write(apps_dir.join("ecosystem-send-phone.desktop"), send_phone);
+
+        let send_tv = format!(
+            "[Desktop Entry]\nType=Application\nName=Send File to Android TV (Ecosystem)\nGenericName=Quick Share to TV\nComment=Pick a file and send via Ecosystem to your Android TV\nExec={} --target tv --pick\nIcon=video-television\nTerminal=false\nCategories=Utility;Network;\nKeywords=send;tv;airdrop;file;ecosystem;\n",
+            send_bin
+        );
+        let _ = std::fs::write(apps_dir.join("ecosystem-send-tv.desktop"), send_tv);
+
+        let _ = std::process::Command::new("update-desktop-database")
+            .arg(&apps_dir)
+            .status();
+
         Ok(desktop_path.to_string_lossy().to_string())
     }
     #[cfg(not(target_os = "linux"))]

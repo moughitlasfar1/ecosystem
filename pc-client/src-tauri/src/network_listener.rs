@@ -1845,11 +1845,18 @@ async fn process_envelope_async(
                         None
                     }
                 }
-                EcosystemEvent::DeviceQuickAction { .. } | EcosystemEvent::FindDevice { .. } => {
+                EcosystemEvent::DeviceQuickAction { .. } => {
                     if !perms.quick_actions {
                         Some("permission_denied:quick_actions")
                     } else {
                         None
+                    }
+                }
+                EcosystemEvent::FindDevice { ref target, .. } => {
+                    if perms.quick_actions || (target == "pc" && perms.notifications) {
+                        None
+                    } else {
+                        Some("permission_denied:quick_actions")
                     }
                 }
                 EcosystemEvent::TransferOffer { .. }
@@ -2117,8 +2124,26 @@ async fn process_envelope_async(
                     }
                 }
 
-                EcosystemEvent::FindDevice { .. } => {
-                    let _ = state.outbound_tx.send(raw_json.to_string());
+                EcosystemEvent::FindDevice {
+                    action,
+                    target,
+                    message,
+                } => {
+                    if target == "pc" && action == "ring" && state.native_notify {
+                        let source_label = state
+                            .pairing
+                            .list_peers()
+                            .into_iter()
+                            .find(|p| p.device_id == source_device_id)
+                            .map(|p| p.device_name)
+                            .unwrap_or_else(|| "Phone".to_string());
+                        desktop_notify::notify_find_pc(
+                            source_label,
+                            message.unwrap_or_else(|| "Ping from Phone".to_string()),
+                        );
+                    } else {
+                        let _ = state.outbound_tx.send(raw_json.to_string());
+                    }
                 }
 
                 EcosystemEvent::CameraCapture {

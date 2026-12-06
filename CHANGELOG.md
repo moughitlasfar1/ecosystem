@@ -2,6 +2,14 @@
 
 All notable changes to Ecosystem are documented in this file.
 
+## [1.3.0] - 2026-12-06
+
+### Reachable From Anywhere
+- **Android Quick Settings Tiles:** Added `SendClipboardTileService` (*Send Clipboard*) and `FindPcTileService` (*Find My PC*) in Android Quick Settings (`android.service.quicksettings.TileService`), paired with urgent KDE desktop + audible notifications in `desktop_notify::notify_find_pc`.
+- **Android Home-Screen Widget:** Added `EcosystemWidgetProvider` (`widget_ecosystem.xml`) with one-tap home-screen launch shortcuts for **Touchpad**, **TV Remote**, and **Send File**, wired through `MainActivity.EXTRA_LAUNCH_ACTION`.
+- **Phone Haptic Confirmations (`Sent ✓ Open`):** Added tactile haptics (`HapticFeedback.mediumImpact` / `lightImpact`) and floating confirmation SnackBars with quick **Open** actions across file transfers, Share Sheet drops, clipboard pushes, and Continuity photo/document captures.
+- **KDE KRunner & Launcher Actions:** Added `--pick` native `kdialog`/`zenity` file-picker support to `ecosystem-send` and registered `Send File to Phone (Ecosystem)`, `Send File to Android TV (Ecosystem)`, and `[Desktop Action ...]` launcher shortcuts in `tools/linux/install_kde_integration.sh` and `install_kde_launcher`.
+
 ## [1.2.0] - 2026-12-06
 
 ### PC Hub Quick Wins

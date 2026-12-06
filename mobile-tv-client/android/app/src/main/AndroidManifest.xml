@@ -113,6 +113,42 @@
                 android:resource="@xml/accessibility_service_config" />
         </service>
 
+        <!-- Android Quick Settings Tiles: Send Clipboard & Find My PC -->
+        <service
+            android:name=".SendClipboardTileService"
+            android:label="Send Clipboard"
+            android:icon="@drawable/ic_tile_clipboard"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name=".FindPcTileService"
+            android:label="Find My PC"
+            android:icon="@drawable/ic_tile_find"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- Android Home-Screen Widget: Touchpad, TV Remote, Send File -->
+        <receiver
+            android:name=".EcosystemWidgetProvider"
+            android:label="Ecosystem Quick Launch"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/ecosystem_widget_info" />
+        </receiver>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

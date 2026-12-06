@@ -14,10 +14,13 @@ class PlatformBridge {
       StreamController<List<String>>.broadcast();
   final StreamController<Map<String, String>> _sharedTextController =
       StreamController<Map<String, String>>.broadcast();
+  final StreamController<String> _launchActionController =
+      StreamController<String>.broadcast();
 
   Stream<EcosystemMessage> get localPeerMessages => _localPeerMsgController.stream;
   Stream<List<String>> get sharedFilesStream => _sharedFilesController.stream;
   Stream<Map<String, String>> get sharedTextStream => _sharedTextController.stream;
+  Stream<String> get launchActionStream => _launchActionController.stream;
 
   PlatformBridge() {
     _channel.setMethodCallHandler((call) async {
@@ -41,6 +44,11 @@ class PlatformBridge {
         if (raw != null && !_sharedTextController.isClosed) {
           final map = raw.map((k, v) => MapEntry(k.toString(), v.toString()));
           _sharedTextController.add(map);
+        }
+      } else if (call.method == 'onLaunchAction') {
+        final act = call.arguments as String?;
+        if (act != null && act.isNotEmpty && !_launchActionController.isClosed) {
+          _launchActionController.add(act);
         }
       }
     });
@@ -329,9 +337,18 @@ class PlatformBridge {
     }
   }
 
+  Future<String?> consumePendingLaunchAction() async {
+    try {
+      return await _channel.invokeMethod<String>('consumePendingLaunchAction');
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<void> dispose() async {
     await _localPeerMsgController.close();
     await _sharedFilesController.close();
     await _sharedTextController.close();
+    await _launchActionController.close();
   }
 }

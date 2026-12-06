@@ -215,6 +215,35 @@ class EcosystemClipboardService : Service() {
         fun capturePhotoToPc(mode: String = "photo", facing: String = "back"): Boolean {
             return instance?.triggerCameraCaptureToPc(mode, facing) ?: false
         }
+
+        fun ringPcFromTile(context: Context): Boolean {
+            val svc = instance ?: return false
+            val payload = QuickActionHelpers.buildFindPcPayload(
+                deviceId = currentDeviceId(context),
+                timestampMs = System.currentTimeMillis(),
+                message = "Find My PC from Quick Settings"
+            )
+            val pcPeer = svc.peers["pc"]
+            if (pcPeer != null && pcPeer.connected && pcPeer.authenticated &&
+                pcPeer.socket != null && pcPeer.channel != null
+            ) {
+                return svc.sendEncrypted(pcPeer.socket!!, pcPeer.channel!!, payload)
+            }
+            return svc.broadcastToAllPeers(payload)
+        }
+
+        fun pushClipboardTextNow(context: Context, text: String): Boolean {
+            if (text.isEmpty()) return false
+            val svc = instance ?: return false
+            val hash = sha256Hex(text.toByteArray(Charsets.UTF_8))
+            val payload = QuickActionHelpers.buildClipboardPayload(
+                deviceId = currentDeviceId(context),
+                timestampMs = System.currentTimeMillis(),
+                text = text,
+                sha256Hex = hash
+            )
+            return svc.broadcastToAllPeers(payload)
+        }
     }
 
     private data class PeerSocketState(

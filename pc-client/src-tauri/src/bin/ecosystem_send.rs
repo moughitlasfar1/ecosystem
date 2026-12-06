@@ -26,9 +26,38 @@ fn desktop_toast(summary: &str, body: &str, urgent: bool) {
     }
 }
 
+fn pick_file_native() -> Option<String> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    if let Ok(out) = Command::new("kdialog")
+        .args(["--getopenfilename", &home, "*|All Files"])
+        .output()
+    {
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() {
+                return Some(p);
+            }
+        }
+        return None;
+    }
+    if let Ok(out) = Command::new("zenity")
+        .args(["--file-selection", "--title=Send via Ecosystem"])
+        .output()
+    {
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut target_str = "phone".to_string();
+    let mut pick_mode = false;
     let mut files: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -41,8 +70,11 @@ fn main() {
                     continue;
                 }
             }
+            "--pick" | "-p" => {
+                pick_mode = true;
+            }
             "--help" | "-h" => {
-                println!("Usage: ecosystem-send [--target phone|tv] <file1> [file2 ...]");
+                println!("Usage: ecosystem-send [--target phone|tv] [--pick] <file1> [file2 ...]");
                 return;
             }
             other => files.push(other.to_string()),
@@ -50,8 +82,16 @@ fn main() {
         i += 1;
     }
 
+    if files.is_empty() && pick_mode {
+        if let Some(picked) = pick_file_native() {
+            files.push(picked);
+        } else {
+            return;
+        }
+    }
+
     if files.is_empty() {
-        eprintln!("Usage: ecosystem-send [--target phone|tv] <file1> [file2 ...]");
+        eprintln!("Usage: ecosystem-send [--target phone|tv] [--pick] <file1> [file2 ...]");
         std::process::exit(2);
     }
 
