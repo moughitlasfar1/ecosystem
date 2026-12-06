@@ -6,6 +6,12 @@ export interface PeerPermissions {
   files: boolean;
   files_mode?: FileConsentMode;
   notifications?: boolean;
+  screen?: boolean;
+  camera?: boolean;
+  mic?: boolean;
+  audio?: boolean;
+  storage?: boolean;
+  quick_actions?: boolean;
 }
 
 export interface PairedPeer {
@@ -139,6 +145,43 @@ export interface UpdateCheckResult {
   release_url: string;
 }
 
+export interface DoctorCheck {
+  id: string;
+  name: string;
+  category: string;
+  status: 'ok' | 'warn' | 'missing' | string;
+  detail: string;
+  fix_command?: string | null;
+}
+
+export interface DoctorReport {
+  healthy_count: number;
+  total_count: number;
+  checks: DoctorCheck[];
+}
+
+export interface DeviceCertificate {
+  circle_id: string;
+  circle_pubkey: string;
+  device_id: string;
+  device_name: string;
+  device_type: string;
+  device_pubkey: string;
+  issued_at: number;
+  expires_at: number;
+  serial: number;
+  signature: string;
+}
+
+export interface TrustCircleStatus {
+  circle_id: string;
+  circle_pubkey: string;
+  member_count: number;
+  revoked_count: number;
+  crl_version: number;
+  members: DeviceCertificate[];
+}
+
 export interface DeviceTelemetryInfo {
   device_id: string;
   device_type: 'pc' | 'phone' | 'tv' | string;
@@ -191,6 +234,7 @@ export interface HubStatus {
   pairing_uri: string;
   pending_pairs: PendingPairInfo[];
   paired_peers: PairedPeer[];
+  trust_circle?: TrustCircleStatus;
   peer_telemetry?: DeviceTelemetryInfo[];
   phone_storage?: PhoneStorageSnapshot | null;
   last_capture_path?: string | null;

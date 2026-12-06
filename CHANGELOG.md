@@ -2,6 +2,20 @@
 
 All notable changes to Ecosystem are documented in this file.
 
+## [1.1.0] - 2026-12-06
+
+### Security Hardening & Permission Model v2
+- **ScreenCast Portal Refusal Respected:** Fixed `screen_bridge.rs` to distinguish `ResponseError::Cancelled` from portal unavailability so clicking **Cancel** on the KDE/XDG ScreenCast dialog aborts cleanly (`declined`) and never falls back to `spectacle`.
+- **Permission Model v2:** Expanded `PeerPermissions` with least-privilege per-device toggles (`screen`, `camera`, `mic`, `audio`, `storage`, `quick_actions`, all default `false`) and changed new-pair file transfer defaults to `ask`. Enforced on `stream_open` and continuity events with per-session PC-initiated grants.
+- **Accessibility Service Guardrails:** Added a 15-minute idle auto-timeout, a persistent "Universal Control Active — Tap to Stop" notification, and automatic cursor hide/revoke on WebSocket disconnect in `EcosystemAccessibilityService.kt` & `EcosystemClipboardService.kt`.
+
+### Trust Circle (Root-Signed Device Certificates & Gossip CRL)
+- Added `trust_circle.rs` and `proto/trust_circle.json` (`trust_circle_sync`): Circle Root Ed25519 identity signs device certificates and a monotonically versioned Certificate Revocation List (CRL) with anti-rollback verification; revoking a peer on PC propagates signed revocations across connected peers.
+
+### Ecosystem Doctor, Expanded Tests & Threat Model Refresh
+- Added `doctor.rs` (`run_ecosystem_doctor`) checking all 9 runtime dependencies (PipeWire, `v4l2loopback`, GStreamer, XDG Portal, Keyring, `notify-send`, `playerctl`, `adb`, Dolphin menu) with copyable fix commands in the PC Hub Security tab.
+- Expanded Rust (25 tests), real-server Python E2E, Flutter/Dart (4 tests), and Android Kotlin (6 tests) suites, refreshed `THREAT_MODEL.md`, and added `docs/DEVICE_TEST_MATRIX.md`.
+
 ## [1.0.0] - 2026-12-05
 
 ### Pure Wi-Fi Universal Control (Android Accessibility Service — Zero ADB Required)

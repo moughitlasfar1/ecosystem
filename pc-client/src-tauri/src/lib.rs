@@ -3,6 +3,7 @@ pub mod camera_bridge;
 pub mod clipboard_watcher;
 pub mod desktop_notify;
 pub mod discovery;
+pub mod doctor;
 pub mod media_server;
 pub mod mic_bridge;
 pub mod mpris_bridge;
@@ -13,6 +14,7 @@ pub mod screen_bridge;
 pub mod secure_channel;
 pub mod transfer;
 pub mod tray;
+pub mod trust_circle;
 pub mod tv_adb_bridge;
 pub mod universal_control;
 #[cfg(target_os = "linux")]
@@ -43,6 +45,7 @@ use crate::screen_bridge::DisplayStreamStatus;
 use crate::transfer::{
     PendingTransferPrompt, TransferManager, TransferSummary, DEFAULT_MAX_TRANSFER_BYTES,
 };
+use crate::trust_circle::{TrustCircleManager, TrustCircleStatus};
 use crate::tv_adb_bridge::{AdbDeviceInfo, DeviceCommand, DeviceTarget};
 use crate::universal_control::UniversalControlInfo;
 
@@ -53,6 +56,7 @@ pub struct AppContext {
     pub device_id: String,
     pub device_name: String,
     pub pairing: Arc<PairingManager>,
+    pub trust_circle: Arc<TrustCircleManager>,
     pub sessions: Arc<SessionTokenStore>,
     pub transfers: Arc<TransferManager>,
     pub service_state: Arc<ServiceState>,
@@ -80,6 +84,7 @@ pub struct HubStatus {
     pub pairing_uri: String,
     pub pending_pairs: Vec<PendingPairInfo>,
     pub paired_peers: Vec<PairedPeer>,
+    pub trust_circle: TrustCircleStatus,
     pub peer_telemetry: Vec<DeviceTelemetryInfo>,
     pub phone_storage: Option<PhoneStorageSnapshot>,
     pub last_capture_path: Option<String>,
@@ -147,6 +152,7 @@ fn get_hub_status(ctx: State<'_, AppContext>) -> HubStatus {
         pairing_uri,
         pending_pairs: ctx.pairing.list_pending_pairs(),
         paired_peers: ctx.pairing.list_peers(),
+        trust_circle: ctx.trust_circle.status(),
         peer_telemetry: ctx.service_state.list_telemetry(),
         phone_storage: ctx.service_state.phone_storage(),
         last_capture_path: ctx.service_state.last_capture_path(),
@@ -179,6 +185,7 @@ fn rotate_pairing_pin(ctx: State<'_, AppContext>) -> String {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn approve_pending_pair(
     ctx: State<'_, AppContext>,
     device_id: String,
@@ -188,6 +195,12 @@ fn approve_pending_pair(
     files: Option<bool>,
     notifications: Option<bool>,
     files_mode: Option<FileConsentMode>,
+    screen: Option<bool>,
+    camera: Option<bool>,
+    mic: Option<bool>,
+    audio: Option<bool>,
+    storage: Option<bool>,
+    quick_actions: Option<bool>,
 ) -> bool {
     let perms = match (input, clipboard, files) {
         (Some(i), Some(c), Some(f)) => Some(PeerPermissions {
@@ -195,11 +208,17 @@ fn approve_pending_pair(
             clipboard: c,
             files: f,
             files_mode: files_mode.or(Some(if f {
-                FileConsentMode::Allow
+                FileConsentMode::Ask
             } else {
                 FileConsentMode::Deny
             })),
             notifications: notifications.unwrap_or(true),
+            screen: screen.unwrap_or(false),
+            camera: camera.unwrap_or(false),
+            mic: mic.unwrap_or(false),
+            audio: audio.unwrap_or(false),
+            storage: storage.unwrap_or(false),
+            quick_actions: quick_actions.unwrap_or(false),
         }),
         _ => None,
     };
@@ -220,15 +239,67 @@ fn cancel_transfer(ctx: State<'_, AppContext>, transfer_id: String) -> bool {
     ctx.transfers.cancel_transfer(&transfer_id, true)
 }
 
+fn broadcast_trust_circle_sync(
+    device_id: &str,
+    trust_circle: &TrustCircleManager,
+    outbound_tx: &broadcast::Sender<String>,
+) {
+    let payload = trust_circle.build_sync_payload();
+    let certs: Vec<serde_json::Value> = payload
+        .certificates
+        .into_iter()
+        .filter_map(|c| serde_json::to_value(c).ok())
+        .collect();
+    let env = WireEnvelope::new(
+        device_id.to_string(),
+        EcosystemEvent::TrustCircleSync {
+            circle_id: payload.circle_id,
+            circle_pubkey: payload.circle_pubkey,
+            certificates: certs,
+            crl_version: payload.crl_version,
+            revoked_device_ids: payload.revoked_device_ids,
+            crl_signature: payload.crl_signature,
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&env) {
+        let _ = outbound_tx.send(json);
+    }
+}
+
+#[tauri::command]
+fn sync_trust_circle(ctx: State<'_, AppContext>) -> TrustCircleStatus {
+    for peer in ctx.pairing.list_peers() {
+        let already = ctx
+            .trust_circle
+            .status()
+            .members
+            .iter()
+            .any(|m| m.device_id == peer.device_id && m.device_pubkey == peer.public_key);
+        if !already {
+            ctx.trust_circle.issue_certificate(
+                &peer.device_id,
+                &peer.device_name,
+                &peer.device_type,
+                &peer.public_key,
+            );
+        }
+    }
+    broadcast_trust_circle_sync(&ctx.device_id, &ctx.trust_circle, &ctx.outbound_tx);
+    ctx.trust_circle.status()
+}
+
 #[tauri::command]
 fn revoke_peer(ctx: State<'_, AppContext>, device_id: String) -> bool {
     let removed = ctx.pairing.revoke_peer(&device_id);
     ctx.sessions.revoke_device(&device_id);
     ctx.media_registry.revoke_for_device(&device_id);
+    let _ = ctx.trust_circle.revoke_member(&device_id);
+    broadcast_trust_circle_sync(&ctx.device_id, &ctx.trust_circle, &ctx.outbound_tx);
     removed
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn update_peer_permissions(
     ctx: State<'_, AppContext>,
     device_id: String,
@@ -237,9 +308,16 @@ fn update_peer_permissions(
     files: bool,
     notifications: Option<bool>,
     files_mode: Option<FileConsentMode>,
+    screen: Option<bool>,
+    camera: Option<bool>,
+    mic: Option<bool>,
+    audio: Option<bool>,
+    storage: Option<bool>,
+    quick_actions: Option<bool>,
 ) -> Option<PairedPeer> {
+    let existing = ctx.pairing.peer_permissions(&device_id).unwrap_or_default();
     let mode = files_mode.unwrap_or(if files {
-        FileConsentMode::Allow
+        FileConsentMode::Ask
     } else {
         FileConsentMode::Deny
     });
@@ -250,7 +328,13 @@ fn update_peer_permissions(
             clipboard,
             files: mode != FileConsentMode::Deny,
             files_mode: Some(mode),
-            notifications: notifications.unwrap_or(true),
+            notifications: notifications.unwrap_or(existing.notifications),
+            screen: screen.unwrap_or(existing.screen),
+            camera: camera.unwrap_or(existing.camera),
+            mic: mic.unwrap_or(existing.mic),
+            audio: audio.unwrap_or(existing.audio),
+            storage: storage.unwrap_or(existing.storage),
+            quick_actions: quick_actions.unwrap_or(existing.quick_actions),
         },
     )
 }
@@ -380,6 +464,9 @@ fn stop_audio_sink(ctx: State<'_, AppContext>) -> AudioSinkStatus {
 
 #[tauri::command]
 fn start_continuity_mic(ctx: State<'_, AppContext>) -> MicStatus {
+    ctx.service_state
+        .mic_session_granted
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let env = WireEnvelope::new(
         ctx.device_id.clone(),
         EcosystemEvent::MicStreamControl {
@@ -397,6 +484,9 @@ fn start_continuity_mic(ctx: State<'_, AppContext>) -> MicStatus {
 
 #[tauri::command]
 fn stop_continuity_mic(ctx: State<'_, AppContext>) -> MicStatus {
+    ctx.service_state
+        .mic_session_granted
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     ctx.service_state.mic.end_incoming_stream();
     let env = WireEnvelope::new(
         ctx.device_id.clone(),
@@ -418,6 +508,9 @@ fn start_continuity_camera(
     ctx: State<'_, AppContext>,
     facing: Option<String>,
 ) -> CameraStatus {
+    ctx.service_state
+        .camera_session_granted
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let face = facing.unwrap_or_else(|| ctx.service_state.camera.current_facing());
     ctx.service_state.camera.set_facing(face.clone());
     let env = WireEnvelope::new(
@@ -439,6 +532,9 @@ fn start_continuity_camera(
 
 #[tauri::command]
 fn stop_continuity_camera(ctx: State<'_, AppContext>) -> CameraStatus {
+    ctx.service_state
+        .camera_session_granted
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     ctx.service_state.camera.end_incoming_stream();
     let env = WireEnvelope::new(
         ctx.device_id.clone(),
@@ -912,6 +1008,9 @@ fn request_phone_capture(
     mode: Option<String>,
     facing: Option<String>,
 ) -> Result<(), String> {
+    ctx.service_state
+        .camera_session_granted
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let env = WireEnvelope::new(
         ctx.device_id.clone(),
         EcosystemEvent::CameraCapture {
@@ -948,6 +1047,9 @@ fn request_phone_storage_list(
     folder: String,
     limit: Option<u32>,
 ) -> Result<String, String> {
+    ctx.service_state
+        .storage_session_granted
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let req_id = uuid::Uuid::new_v4().to_string();
     let env = WireEnvelope::new(
         ctx.device_id.clone(),
@@ -1043,6 +1145,15 @@ async fn check_for_updates() -> Result<UpdateCheckResult, String> {
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn run_ecosystem_doctor(ctx: State<'_, AppContext>) -> Result<doctor::DoctorReport, String> {
+    let keyring = ctx.pairing.keyring_backend();
+    let display = ctx.service_state.display_backend.clone();
+    tauri::async_runtime::spawn_blocking(move || doctor::run_diagnostics(&keyring, &display))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1162,10 +1273,32 @@ pub fn run() {
         outbound_tx.clone(),
     ));
 
+    let trust_circle = Arc::new(TrustCircleManager::new(
+        &device_id,
+        &device_name,
+        &pairing.public_key_b64(),
+    ));
+    for peer in pairing.list_peers() {
+        let already = trust_circle
+            .status()
+            .members
+            .iter()
+            .any(|m| m.device_id == peer.device_id && m.device_pubkey == peer.public_key);
+        if !already {
+            trust_circle.issue_certificate(
+                &peer.device_id,
+                &peer.device_name,
+                &peer.device_type,
+                &peer.public_key,
+            );
+        }
+    }
+
     let app_ctx = AppContext {
         device_id: device_id.clone(),
         device_name,
         pairing: Arc::clone(&pairing),
+        trust_circle: Arc::clone(&trust_circle),
         sessions: Arc::clone(&sessions),
         transfers: Arc::clone(&transfers),
         service_state: Arc::clone(&service_state),
@@ -1235,7 +1368,9 @@ pub fn run() {
             request_phone_storage_list,
             pull_phone_storage_file,
             check_for_updates,
-            install_kde_launcher
+            install_kde_launcher,
+            run_ecosystem_doctor,
+            sync_trust_circle
         ])
         .setup(move |app| {
             let _ = tray::setup_tray(app);

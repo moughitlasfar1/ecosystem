@@ -13,6 +13,17 @@ import java.io.File
  * and verifies canonical paths so path traversal (`..`) is impossible.
  */
 object PhoneStorageHelper {
+    val ALLOWED_FOLDERS = setOf("camera", "screenshots", "downloads", "documents")
+
+    fun isAllowedFolder(folder: String): Boolean = folder in ALLOWED_FOLDERS
+
+    fun isSafeRelativeFileName(relPath: String): Boolean {
+        if (relPath.isBlank()) return false
+        if (relPath.startsWith(".")) return false
+        if (relPath.contains("/") || relPath.contains("\\") || relPath.contains("..")) return false
+        return true
+    }
+
     private fun resolveFolderRoot(folder: String): File? {
         return when (folder) {
             "camera" -> File(
@@ -67,10 +78,8 @@ object PhoneStorageHelper {
      * so Dart's AEAD `TransferService` (`files.v2`) can upload it securely to the PC.
      */
     fun stageFileForPull(context: Context, folder: String, relPath: String): String? {
+        if (!isAllowedFolder(folder) || !isSafeRelativeFileName(relPath)) return null
         val root = resolveFolderRoot(folder) ?: return null
-        if (relPath.isBlank() || relPath.contains("/") || relPath.contains("\\") || relPath.contains("..")) {
-            return null
-        }
         return try {
             val rootCanon = root.canonicalPath
             val target = File(root, relPath)

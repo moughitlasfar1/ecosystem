@@ -181,4 +181,66 @@ void main() {
     expect(parsed.peer.fingerprint, '3fc4c9e7461006e4');
     expect(parsed.peer.host, '192.168.1.6');
   });
+
+  test('Continuity v1.0+ wire factories serialize required schema fields cleanly', () {
+    final tel = jsonDecode(
+      EcosystemMessage.deviceTelemetry(
+        deviceId: 'phone-1',
+        deviceType: 'phone',
+        batteryPct: 82,
+        charging: true,
+        wifiRssi: -55,
+      ).encode(),
+    ) as Map<String, dynamic>;
+    expect(tel['type'], 'device_telemetry');
+    expect(tel['battery_pct'], 82);
+    expect(tel['charging'], isTrue);
+
+    final ptr = jsonDecode(
+      EcosystemMessage.remotePointer(
+        deviceId: 'pc-1',
+        action: 'tap',
+        target: 'phone',
+        x: 0.4,
+        y: 0.6,
+      ).encode(),
+    ) as Map<String, dynamic>;
+    expect(ptr['type'], 'remote_pointer');
+    expect(ptr['action'], 'tap');
+    expect(ptr['x'], 0.4);
+
+    final qa = jsonDecode(
+      EcosystemMessage.deviceQuickAction(
+        deviceId: 'pc-1',
+        action: 'toggle_flashlight',
+        target: 'phone',
+      ).encode(),
+    ) as Map<String, dynamic>;
+    expect(qa['type'], 'device_quick_action');
+    expect(qa['action'], 'toggle_flashlight');
+
+    final stor = jsonDecode(
+      EcosystemMessage.storageListRequest(
+        deviceId: 'pc-1',
+        requestId: 'req-42',
+        folder: 'camera',
+        action: 'pull',
+        relPath: 'IMG_001.jpg',
+      ).encode(),
+    ) as Map<String, dynamic>;
+    expect(stor['type'], 'storage_list_request');
+    expect(stor['folder'], 'camera');
+    expect(stor['rel_path'], 'IMG_001.jpg');
+
+    final castStream = jsonDecode(
+      EcosystemMessage.streamOpen(
+        deviceId: 'tv-1',
+        streamKind: 'cast_out',
+        token: 'tok-abc',
+      ).encode(),
+    ) as Map<String, dynamic>;
+    expect(castStream['type'], 'stream_open');
+    expect(castStream['stream_kind'], 'cast_out');
+    expect(castStream['token'], 'tok-abc');
+  });
 }

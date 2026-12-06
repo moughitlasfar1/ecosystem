@@ -293,6 +293,17 @@ def main() -> int:
             "entries": [],
         },
         {
+            "type": "trust_circle_sync",
+            "device_id": "pc-1",
+            "timestamp": 1700000000010,
+            "circle_id": "circle-abcdef0123456789",
+            "circle_pubkey": "K" * 44,
+            "certificates": [],
+            "crl_version": 1,
+            "revoked_device_ids": [],
+            "crl_signature": "S" * 88,
+        },
+        {
             "type": "audio_stream_control",
             "device_id": "pc-1",
             "timestamp": 1700000000010,

@@ -2,6 +2,11 @@ package com.ecosystem.client
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -19,11 +24,20 @@ import android.view.accessibility.AccessibilityNodeInfo
 
 /**
  * Pure Wi-Fi Universal Control injector + system-wide floating cursor overlay.
- * Receives normalized `(x, y)` cursor moves, taps, swipes, global navigation actions,
- * and text input over the AEAD-encrypted LAN channel without needing ADB.
+ *
+ * Security guardrails:
+ * - Zero passive event scraping; never logs or transmits window content.
+ * - Time-limited active cursor session (15-minute idle auto-timeout).
+ * - Persistent notification indicator with one-tap Stop while active.
+ * - Auto-disabled immediately when the encrypted peer socket disconnects.
  */
 class EcosystemAccessibilityService : AccessibilityService() {
     companion object {
+        const val ACTION_STOP_UC_SESSION = "com.ecosystem.client.ACTION_STOP_UC_SESSION"
+        private const val UC_CHANNEL_ID = "ecosystem_uc_active"
+        private const val UC_NOTIF_ID = 8995
+        private const val SESSION_IDLE_TIMEOUT_MS = 15 * 60 * 1000L
+
         @Volatile
         var instance: EcosystemAccessibilityService? = null
             private set
@@ -35,6 +49,7 @@ class EcosystemAccessibilityService : AccessibilityService() {
     private var cursorView: View? = null
     private var cursorParams: WindowManager.LayoutParams? = null
     private var cursorAttached = false
+    private val idleTimeoutRunnable = Runnable { hideCursor() }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -127,19 +142,63 @@ class EcosystemAccessibilityService : AccessibilityService() {
                     cursorView = dot
                     cursorParams = lp
                     cursorAttached = true
+                    showActiveSessionNotification()
                 } else {
                     val lp = cursorParams!!
                     lp.x = xPx
                     lp.y = yPx
                     wm.updateViewLayout(cursorView, lp)
                 }
+                mainHandler.removeCallbacks(idleTimeoutRunnable)
+                mainHandler.postDelayed(idleTimeoutRunnable, SESSION_IDLE_TIMEOUT_MS)
             } catch (_: Exception) {
             }
         }
     }
 
+    private fun showActiveSessionNotification() {
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val ch = NotificationChannel(
+                    UC_CHANNEL_ID,
+                    "Universal Control Active",
+                    NotificationManager.IMPORTANCE_LOW
+                )
+                nm.createNotificationChannel(ch)
+            }
+            val stopIntent = Intent(this, EcosystemClipboardService::class.java).apply {
+                action = ACTION_STOP_UC_SESSION
+            }
+            val stopPending = PendingIntent.getService(
+                this,
+                8996,
+                stopIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(this, UC_CHANNEL_ID)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(this)
+            }
+            @Suppress("DEPRECATION")
+            val notif = builder
+                .setContentTitle("Universal Control Active")
+                .setContentText("Your PC is controlling this screen — Tap to stop")
+                .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+                .setOngoing(true)
+                .setContentIntent(stopPending)
+                .addAction(android.R.drawable.ic_media_pause, "Stop Control", stopPending)
+                .build()
+            nm.notify(UC_NOTIF_ID, notif)
+        } catch (_: Exception) {
+        }
+    }
+
     fun hideCursor() {
         mainHandler.post {
+            mainHandler.removeCallbacks(idleTimeoutRunnable)
             try {
                 if (cursorAttached && cursorView != null) {
                     val wm = getSystemService(WINDOW_SERVICE) as WindowManager
@@ -150,6 +209,11 @@ class EcosystemAccessibilityService : AccessibilityService() {
                 cursorView = null
                 cursorParams = null
                 cursorAttached = false
+            }
+            try {
+                val nm = getSystemService(NotificationManager::class.java)
+                nm.cancel(UC_NOTIF_ID)
+            } catch (_: Exception) {
             }
         }
     }

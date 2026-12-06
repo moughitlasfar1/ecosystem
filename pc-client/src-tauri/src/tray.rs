@@ -125,9 +125,15 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
                     let active = ctx.service_state.camera.status().active;
                     let facing = ctx.service_state.camera.current_facing();
                     let action = if active {
+                        ctx.service_state
+                            .camera_session_granted
+                            .store(false, std::sync::atomic::Ordering::SeqCst);
                         ctx.service_state.camera.end_incoming_stream();
                         "stop"
                     } else {
+                        ctx.service_state
+                            .camera_session_granted
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
                         "start"
                     };
                     let env = WireEnvelope::new(
@@ -148,9 +154,15 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
                 "toggle_mic" => {
                     let active = ctx.service_state.mic.status().active;
                     let action = if active {
+                        ctx.service_state
+                            .mic_session_granted
+                            .store(false, std::sync::atomic::Ordering::SeqCst);
                         ctx.service_state.mic.end_incoming_stream();
                         "stop"
                     } else {
+                        ctx.service_state
+                            .mic_session_granted
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
                         "start"
                     };
                     let env = WireEnvelope::new(

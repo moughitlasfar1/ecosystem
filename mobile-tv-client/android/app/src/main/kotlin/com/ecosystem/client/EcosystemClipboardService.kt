@@ -416,6 +416,10 @@ class EcosystemClipboardService : Service() {
             FindDeviceAlarm.stop(this)
             return START_STICKY
         }
+        if (intent?.action == EcosystemAccessibilityService.ACTION_STOP_UC_SESSION) {
+            EcosystemAccessibilityService.instance?.hideCursor()
+            return START_STICKY
+        }
         acquireNetworkLocks()
         connectRole("pc")
         if (!isRunningOnTv()) {
@@ -450,6 +454,7 @@ class EcosystemClipboardService : Service() {
         mainHandler.removeCallbacks(wakeRenewRunnable)
         mainHandler.removeCallbacks(telemetryRunnable)
         FindDeviceAlarm.stop(this)
+        EcosystemAccessibilityService.instance?.hideCursor()
         releaseNetworkLocks()
         stopAudioStream()
         stopContinuityCamera()
@@ -516,6 +521,7 @@ class EcosystemClipboardService : Service() {
                 state.connected = false
                 state.authenticated = false
                 state.channel = null
+                EcosystemAccessibilityService.instance?.hideCursor()
                 refreshStatusNotification()
                 scheduleReconnect(role, state)
             }
@@ -524,6 +530,7 @@ class EcosystemClipboardService : Service() {
                 state.connected = false
                 state.authenticated = false
                 state.channel = null
+                EcosystemAccessibilityService.instance?.hideCursor()
                 refreshStatusNotification()
                 scheduleReconnect(role, state)
             }
@@ -654,7 +661,7 @@ class EcosystemClipboardService : Service() {
                     .put("client_nonce", CryptoPrimitives.encodeBase64(cliNonce))
                     .put("proto", JSONObject().put("major", 1).put("minor", 1))
                     .put("caps", JSONArray(myCaps))
-                    .put("app_version", "1.0.0")
+                    .put("app_version", "1.1.0")
                     .toString()
                 ws.send(kex)
 
@@ -903,6 +910,11 @@ class EcosystemClipboardService : Service() {
                     }
                 }
 
+                "trust_circle_sync" -> {
+                    if (!state.authenticated) return
+                    handleTrustCircleSync(obj)
+                }
+
                 "launch_app" -> {
                     if (!state.authenticated) return
                     val pkg = obj.optString("package_name", "")
@@ -1123,6 +1135,49 @@ class EcosystemClipboardService : Service() {
                         startActivity(intent)
                     }
                 }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun handleTrustCircleSync(obj: JSONObject) {
+        try {
+            val circleId = obj.optString("circle_id", "")
+            val circlePub = obj.optString("circle_pubkey", "")
+            val crlVersion = obj.optLong("crl_version", 0L)
+            val crlSig = obj.optString("crl_signature", "")
+            val revArr = obj.optJSONArray("revoked_device_ids") ?: JSONArray()
+            if (circleId.isEmpty() || circlePub.isEmpty() || crlSig.isEmpty()) return
+
+            val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val pinnedCirclePub = prefs.getString("trust_circle_pubkey", null)
+            if (pinnedCirclePub != null && !CryptoPrimitives.constantTimeEquals(pinnedCirclePub, circlePub)) {
+                return
+            }
+            val lastCrl = prefs.getLong("trust_circle_crl_version", 0L)
+            if (crlVersion < lastCrl) return
+
+            val revoked = mutableListOf<String>()
+            for (i in 0 until revArr.length()) {
+                val id = revArr.optString(i, "")
+                if (id.isNotEmpty()) revoked.add(id)
+            }
+            val sorted = revoked.distinct().sorted()
+            val canonicalCrl = "ecosystem-crl-v1|$circleId|$crlVersion|${sorted.joinToString(",")}"
+                .toByteArray(Charsets.UTF_8)
+            if (!CryptoPrimitives.ed25519Verify(circlePub, canonicalCrl, crlSig)) {
+                return
+            }
+
+            prefs.edit()
+                .putString("trust_circle_id", circleId)
+                .putString("trust_circle_pubkey", circlePub)
+                .putLong("trust_circle_crl_version", crlVersion)
+                .apply()
+
+            // Propagate revocations immediately across local peer trust store
+            for (revId in sorted) {
+                securityStore.policy.revokePeer(revId)
             }
         } catch (_: Exception) {
         }

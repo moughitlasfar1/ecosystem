@@ -434,6 +434,99 @@ class RealRustServerE2ETests(unittest.IsolatedAsyncioTestCase):
             closed_msg = await asyncio.wait_for(rconn.recv_text(), timeout=2.0)
             self.assertIsNone(closed_msg, "Server must close socket on replayed bulk chunk")
             await rconn.close()
+
+            # 5b) Permission Model v2: unsolicited screen_out, camera_in, mic_in, quick_actions, and storage MUST be denied with E_FORBIDDEN
+            for denied_ev, expected_reason in [
+                (
+                    {
+                        "type": "display_stream_control",
+                        "device_id": "real-phone-1",
+                        "timestamp": now_ms(),
+                        "action": "start",
+                        "fps": 30,
+                        "quality": 75,
+                    },
+                    "permission_denied:screen",
+                ),
+                (
+                    {
+                        "type": "device_quick_action",
+                        "device_id": "real-phone-1",
+                        "timestamp": now_ms(),
+                        "action": "toggle_flashlight",
+                        "target": "phone",
+                    },
+                    "permission_denied:quick_actions",
+                ),
+                (
+                    {
+                        "type": "storage_list_request",
+                        "device_id": "real-phone-1",
+                        "timestamp": now_ms(),
+                        "request_id": "req-denied",
+                        "action": "list",
+                        "folder": "camera",
+                    },
+                    "permission_denied:storage",
+                ),
+            ]:
+                await _send_enc(conn, ch, denied_ev)
+                err_reply = await _recv_enc(conn, ch)
+                self.assertEqual(err_reply["type"], "error")
+                self.assertEqual(err_reply["code"], "E_FORBIDDEN")
+                self.assertEqual(err_reply["message"], expected_reason)
+
+            # Unsolicited stream_open(screen_out) on a dedicated stream socket MUST also return E_FORBIDDEN
+            sconn = await connect_ws("127.0.0.1", ws_port)
+            try:
+                sch, _ = await _establish_encrypted(sconn, "real-phone-1", fp)
+                await _send_enc(
+                    sconn,
+                    sch,
+                    {
+                        "type": "auth_response",
+                        "device_id": "real-phone-1",
+                        "timestamp": now_ms(),
+                        "signature": kp.sign_b64(sch.channel_binding),
+                    },
+                )
+                self.assertTrue((await _recv_enc(sconn, sch))["authenticated"])
+                await _send_enc(
+                    sconn,
+                    sch,
+                    {
+                        "type": "stream_open",
+                        "device_id": "real-phone-1",
+                        "timestamp": now_ms(),
+                        "stream_kind": "screen_out",
+                        "fps": 30,
+                    },
+                )
+                serr = await _recv_enc(sconn, sch)
+                self.assertEqual(serr["type"], "error")
+                self.assertEqual(serr["code"], "E_FORBIDDEN")
+                self.assertEqual(serr["message"], "permission_denied:screen")
+            finally:
+                await sconn.close()
+
+            # Telemetry + remote_pointer (input=true) are accepted cleanly
+            await _send_enc(
+                conn,
+                ch,
+                {
+                    "type": "device_telemetry",
+                    "device_id": "real-phone-1",
+                    "timestamp": now_ms(),
+                    "seq": 901,
+                    "device_type": "phone",
+                    "battery_pct": 88,
+                    "charging": False,
+                    "wifi_rssi": -52,
+                },
+            )
+            ack_tel = await _recv_enc(conn, ch)
+            self.assertEqual(ack_tel["type"], "ack")
+            self.assertEqual(ack_tel["status"], "ok")
         finally:
             await conn.close()
 

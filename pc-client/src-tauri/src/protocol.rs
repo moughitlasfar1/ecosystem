@@ -37,6 +37,7 @@ pub const DEFAULT_PC_CAPS: &[&str] = &[
     "quick_actions",
     "storage_browser",
     "telemetry",
+    "trust_circle",
     "tv_adb",
     "universal_control",
 ];
@@ -422,6 +423,16 @@ pub enum EcosystemEvent {
         entries: Vec<serde_json::Value>,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+
+    #[serde(rename = "trust_circle_sync")]
+    TrustCircleSync {
+        circle_id: String,
+        circle_pubkey: String,
+        certificates: Vec<serde_json::Value>,
+        crl_version: u64,
+        revoked_device_ids: Vec<String>,
+        crl_signature: String,
     },
 
     #[serde(rename = "audio_stream_control")]

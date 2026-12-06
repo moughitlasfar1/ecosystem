@@ -7,6 +7,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::broadcast;
 
+/// Distinguishes an explicit user refusal of the XDG ScreenCast dialog from
+/// an unavailable portal backend. A user refusal MUST NEVER fall back to
+/// unprompted screen capture (`spectacle`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortalError {
+    Cancelled,
+    Unavailable(String),
+}
+
+pub fn should_fallback_to_spectacle(err: &PortalError) -> bool {
+    matches!(err, PortalError::Unavailable(_))
+}
 /// Maximum Sidecar JPEG frame size (512 KiB) so binary AEAD frames stay well under 1 MiB.
 const MAX_SIDECAR_JPEG_BYTES: usize = 512 * 1024;
 
@@ -131,35 +143,52 @@ impl ScreenStreamManager {
                         .enable_all()
                         .build();
                     if let Ok(rt) = rt {
-                        let portal_res = rt.block_on(open_screencast_pipewire_node());
-                        if let Ok((_session, node_id)) = portal_res {
-                            if let Ok(mut b) = backend_ref.lock() {
-                                *b = "pipewire-screencast".to_string();
-                            }
-                            let target_fps = fps_ref.load(Ordering::SeqCst).clamp(10, 60);
-                            let q = q_ref.load(Ordering::SeqCst).clamp(40, 90);
-                            println!(
-                                "[Ecosystem][Sidecar] PipeWire XDG ScreenCast active (node={}, {} fps)",
-                                node_id, target_fps
-                            );
-                            run_gstreamer_mjpeg_loop(
-                                node_id,
-                                target_fps,
-                                q,
-                                &active,
-                                &gst_child_ref,
-                                &tx,
-                            );
-                            if !active.load(Ordering::SeqCst) {
+                        match rt.block_on(open_screencast_pipewire_node()) {
+                            Ok((_session, node_id)) => {
                                 if let Ok(mut b) = backend_ref.lock() {
-                                    *b = "idle".to_string();
+                                    *b = "pipewire-screencast".to_string();
+                                }
+                                let target_fps = fps_ref.load(Ordering::SeqCst).clamp(10, 60);
+                                let q = q_ref.load(Ordering::SeqCst).clamp(40, 90);
+                                println!(
+                                    "[Ecosystem][Sidecar] PipeWire XDG ScreenCast active (node={}, {} fps)",
+                                    node_id, target_fps
+                                );
+                                run_gstreamer_mjpeg_loop(
+                                    node_id,
+                                    target_fps,
+                                    q,
+                                    &active,
+                                    &gst_child_ref,
+                                    &tx,
+                                );
+                                if !active.load(Ordering::SeqCst) {
+                                    if let Ok(mut b) = backend_ref.lock() {
+                                        *b = "idle".to_string();
+                                    }
+                                    return;
+                                }
+                            }
+                            Err(PortalError::Cancelled) => {
+                                eprintln!(
+                                    "[Ecosystem][Sidecar] User declined XDG ScreenCast dialog — aborting capture (no fallback)"
+                                );
+                                active.store(false, Ordering::SeqCst);
+                                if let Ok(mut b) = backend_ref.lock() {
+                                    *b = "declined".to_string();
                                 }
                                 return;
                             }
-                        } else {
-                            eprintln!(
-                                "[Ecosystem][Sidecar] XDG ScreenCast unavailable/cancelled; falling back to spectacle"
-                            );
+                            Err(ref err) if should_fallback_to_spectacle(err) => {
+                                eprintln!(
+                                    "[Ecosystem][Sidecar] XDG ScreenCast portal unavailable ({:?}); falling back to spectacle",
+                                    err
+                                );
+                            }
+                            Err(_) => {
+                                active.store(false, Ordering::SeqCst);
+                                return;
+                            }
                         }
                     }
                 }
@@ -205,18 +234,26 @@ impl ScreenStreamManager {
 }
 
 #[cfg(target_os = "linux")]
+fn classify_ashpd_error(err: ashpd::Error) -> PortalError {
+    match err {
+        ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => PortalError::Cancelled,
+        other => PortalError::Unavailable(other.to_string()),
+    }
+}
+
+#[cfg(target_os = "linux")]
 async fn open_screencast_pipewire_node() -> Result<
     (
         ashpd::desktop::Session<'static, ashpd::desktop::screencast::Screencast<'static>>,
         u32,
     ),
-    String,
+    PortalError,
 > {
     use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
     use ashpd::desktop::PersistMode;
 
-    let proxy = Screencast::new().await.map_err(|e| e.to_string())?;
-    let session = proxy.create_session().await.map_err(|e| e.to_string())?;
+    let proxy = Screencast::new().await.map_err(classify_ashpd_error)?;
+    let session = proxy.create_session().await.map_err(classify_ashpd_error)?;
     proxy
         .select_sources(
             &session,
@@ -227,17 +264,17 @@ async fn open_screencast_pipewire_node() -> Result<
             PersistMode::Application,
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(classify_ashpd_error)?;
     let response = proxy
         .start(&session, None)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(classify_ashpd_error)?
         .response()
-        .map_err(|e| e.to_string())?;
+        .map_err(classify_ashpd_error)?;
     let stream = response
         .streams()
         .first()
-        .ok_or_else(|| "No screencast stream returned".to_string())?;
+        .ok_or_else(|| PortalError::Unavailable("No screencast stream returned".to_string()))?;
     Ok((session, stream.pipe_wire_node_id()))
 }
 
@@ -397,5 +434,13 @@ mod tests {
         assert_eq!(frames2.len(), 1);
         assert_eq!(frames2[0], vec![0xFF, 0xD8, 0xCC, 0xDD, 0xFF, 0xD9]);
         assert!(acc.is_empty());
+    }
+
+    #[test]
+    fn portal_cancel_never_falls_back_to_spectacle() {
+        assert!(!should_fallback_to_spectacle(&PortalError::Cancelled));
+        assert!(should_fallback_to_spectacle(&PortalError::Unavailable(
+            "portal dbus service missing".to_string()
+        )));
     }
 }

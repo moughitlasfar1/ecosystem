@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ecosystem.local/proto/trust_circle.json",
+  "title": "EcosystemTrustCircleSync",
+  "description": "v1.1.0 Trust Circle gossip payload carrying root-signed Ed25519 device certificates and a monotonically versioned signed Certificate Revocation List (CRL).",
+  "type": "object",
+  "required": [
+    "type",
+    "device_id",
+    "timestamp",
+    "circle_id",
+    "circle_pubkey",
+    "certificates",
+    "crl_version",
+    "revoked_device_ids",
+    "crl_signature"
+  ],
+  "properties": {
+    "type": { "const": "trust_circle_sync" },
+    "device_id": { "type": "string", "minLength": 1 },
+    "timestamp": { "type": "integer", "minimum": 0 },
+    "id": { "type": "string", "minLength": 1 },
+    "ref": { "type": "string", "minLength": 1 },
+    "circle_id": { "type": "string", "minLength": 8 },
+    "circle_pubkey": { "type": "string", "minLength": 32 },
+    "certificates": { "type": "array" },
+    "crl_version": { "type": "integer", "minimum": 0 },
+    "revoked_device_ids": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "crl_signature": { "type": "string", "minLength": 64 }
+  },
+  "additionalProperties": false
+}

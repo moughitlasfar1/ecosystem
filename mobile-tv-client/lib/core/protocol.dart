@@ -3,7 +3,7 @@ import 'package:uuid/uuid.dart';
 
 const int kProtocolMajor = 1;
 const int kProtocolMinor = 1;
-const String kAppVersion = '1.0.0';
+const String kAppVersion = '1.1.0';
 const String kSupportedProtocolRange = '1.0..1.1';
 
 const List<String> kBaselineV10Caps = ['cast', 'clipboard', 'input'];
@@ -28,6 +28,7 @@ const List<String> kDefaultClientCaps = [
   'quick_actions',
   'storage_browser',
   'telemetry',
+  'trust_circle',
   'universal_control',
 ];
 
@@ -495,6 +496,30 @@ class EcosystemMessage {
           'folder': folder,
           'entries': entries,
           if (error != null) 'error': error,
+        },
+      );
+
+  factory EcosystemMessage.trustCircleSync({
+    required String deviceId,
+    required String circleId,
+    required String circlePubkey,
+    required List<Map<String, dynamic>> certificates,
+    required int crlVersion,
+    required List<String> revokedDeviceIds,
+    required String crlSignature,
+  }) =>
+      EcosystemMessage(
+        type: 'trust_circle_sync',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'circle_id': circleId,
+          'circle_pubkey': circlePubkey,
+          'certificates': certificates,
+          'crl_version': crlVersion,
+          'revoked_device_ids': revokedDeviceIds,
+          'crl_signature': crlSignature,
         },
       );
 

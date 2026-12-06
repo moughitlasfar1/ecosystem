@@ -139,6 +139,9 @@ pub struct ServiceState {
     pub camera: Arc<CameraBridgeManager>,
     pub screen: Arc<ScreenStreamManager>,
     pub universal_control: Arc<UniversalControlManager>,
+    pub camera_session_granted: Arc<AtomicBool>,
+    pub mic_session_granted: Arc<AtomicBool>,
+    pub storage_session_granted: Arc<AtomicBool>,
     pub native_notify: bool,
 }
 
@@ -398,6 +401,9 @@ impl ServiceState {
             camera: Arc::new(CameraBridgeManager::new()),
             screen: Arc::new(ScreenStreamManager::new()),
             universal_control: Arc::new(UniversalControlManager::new()),
+            camera_session_granted: Arc::new(AtomicBool::new(false)),
+            mic_session_granted: Arc::new(AtomicBool::new(false)),
+            storage_session_granted: Arc::new(AtomicBool::new(false)),
             native_notify: true,
         }
     }
@@ -446,6 +452,9 @@ impl ServiceState {
             camera: Arc::new(CameraBridgeManager::new()),
             screen: Arc::new(ScreenStreamManager::new()),
             universal_control: Arc::new(UniversalControlManager::new()),
+            camera_session_granted: Arc::new(AtomicBool::new(false)),
+            mic_session_granted: Arc::new(AtomicBool::new(false)),
+            storage_session_granted: Arc::new(AtomicBool::new(false)),
             native_notify: false,
         }
     }
@@ -495,6 +504,9 @@ impl ServiceState {
             camera: Arc::new(CameraBridgeManager::new()),
             screen: Arc::new(ScreenStreamManager::new()),
             universal_control: Arc::new(UniversalControlManager::new()),
+            camera_session_granted: Arc::new(AtomicBool::new(false)),
+            mic_session_granted: Arc::new(AtomicBool::new(false)),
+            storage_session_granted: Arc::new(AtomicBool::new(false)),
             native_notify: false,
         };
         (state, input_rx, adb_rx)
@@ -1183,7 +1195,67 @@ async fn handle_connection(
                                         let Some(authed_id) = auth.authenticated_device_id.clone() else {
                                             break;
                                         };
-                                        if authed_id != inner_env.device_id || !state.pairing.is_trusted(&authed_id) {
+                                        let Some(peer_perms) = state.pairing.peer_permissions(&authed_id) else {
+                                            break;
+                                        };
+                                        if authed_id != inner_env.device_id {
+                                            break;
+                                        }
+
+                                        // Permission Model v2: enforce per-capability consent or active PC-initiated session
+                                        let stream_denied = match stream_kind.as_str() {
+                                            "screen_out" => {
+                                                if !peer_perms.screen && !state.screen.is_active() {
+                                                    Some("permission_denied:screen")
+                                                } else {
+                                                    None
+                                                }
+                                            }
+                                            "camera_in" => {
+                                                if !peer_perms.camera
+                                                    && !state.camera_session_granted.load(Ordering::SeqCst)
+                                                {
+                                                    Some("permission_denied:camera")
+                                                } else {
+                                                    None
+                                                }
+                                            }
+                                            "mic_in" => {
+                                                if !peer_perms.mic
+                                                    && !state.mic_session_granted.load(Ordering::SeqCst)
+                                                {
+                                                    Some("permission_denied:mic")
+                                                } else {
+                                                    None
+                                                }
+                                            }
+                                            "audio_out" => {
+                                                if !peer_perms.audio && !state.audio.status().active {
+                                                    Some("permission_denied:audio")
+                                                } else {
+                                                    None
+                                                }
+                                            }
+                                            _ => None,
+                                        };
+                                        if let Some(reason) = stream_denied {
+                                            eprintln!(
+                                                "[Ecosystem][Security] Blocked stream_open({}) -> {} for device_id={}",
+                                                stream_kind, reason, authed_id
+                                            );
+                                            let err_env = WireEnvelope::error_reply(
+                                                &state.device_id,
+                                                E_FORBIDDEN,
+                                                reason,
+                                                inner_env.id.clone(),
+                                                false,
+                                            );
+                                            if let Ok(ej) = serde_json::to_string(&err_env) {
+                                                let ch = auth.channel.as_mut().unwrap();
+                                                if let Ok(w) = wrap_encrypted_envelope(&state.device_id, ch, &ej) {
+                                                    let _ = ws_write.send(Message::Text(w)).await;
+                                                }
+                                            }
                                             break;
                                         }
 
@@ -1714,14 +1786,15 @@ async fn process_envelope_async(
                 ));
             };
 
-            // Enforce per-device granular permissions (`input`, `clipboard`, `files`, `notifications`)
+            // Enforce per-device granular permissions (Permission Model v2)
             let required_perm_denied = match &other_event {
                 EcosystemEvent::MouseMove { .. }
                 | EcosystemEvent::MouseClick { .. }
                 | EcosystemEvent::MouseScroll { .. }
                 | EcosystemEvent::TextInput { .. }
                 | EcosystemEvent::KeyAction { .. }
-                | EcosystemEvent::LaunchApp { .. } => {
+                | EcosystemEvent::LaunchApp { .. }
+                | EcosystemEvent::RemotePointer { .. } => {
                     if !perms.input {
                         Some("permission_denied:input")
                     } else {
@@ -1738,6 +1811,35 @@ async fn process_envelope_async(
                 EcosystemEvent::NotificationMirror { .. } => {
                     if !perms.notifications {
                         Some("permission_denied:notifications")
+                    } else {
+                        None
+                    }
+                }
+                EcosystemEvent::DisplayStreamControl { action, .. } if action == "start" => {
+                    if !perms.screen {
+                        Some("permission_denied:screen")
+                    } else {
+                        None
+                    }
+                }
+                EcosystemEvent::CameraCapture { .. } => {
+                    if !perms.camera && !state.camera_session_granted.load(Ordering::SeqCst) {
+                        Some("permission_denied:camera")
+                    } else {
+                        None
+                    }
+                }
+                EcosystemEvent::StorageListRequest { .. }
+                | EcosystemEvent::StorageListResponse { .. } => {
+                    if !perms.storage && !state.storage_session_granted.load(Ordering::SeqCst) {
+                        Some("permission_denied:storage")
+                    } else {
+                        None
+                    }
+                }
+                EcosystemEvent::DeviceQuickAction { .. } | EcosystemEvent::FindDevice { .. } => {
+                    if !perms.quick_actions {
+                        Some("permission_denied:quick_actions")
                     } else {
                         None
                     }
@@ -2091,6 +2193,7 @@ async fn process_envelope_async(
                 EcosystemEvent::RemotePointer { .. }
                 | EcosystemEvent::DeviceQuickAction { .. }
                 | EcosystemEvent::StorageListRequest { .. }
+                | EcosystemEvent::TrustCircleSync { .. }
                 | EcosystemEvent::NotificationAction { .. }
                 | EcosystemEvent::MediaState { .. }
                 | EcosystemEvent::AudioStreamControl { .. }

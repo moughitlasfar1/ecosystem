@@ -32,7 +32,7 @@ pub enum FileConsentMode {
 
 impl Default for FileConsentMode {
     fn default() -> Self {
-        Self::Allow
+        Self::Ask
     }
 }
 
@@ -48,6 +48,19 @@ pub struct PeerPermissions {
     pub files_mode: Option<FileConsentMode>,
     #[serde(default = "default_true")]
     pub notifications: bool,
+    /// Permission Model v2 (least-privilege defaults: false until explicitly enabled)
+    #[serde(default)]
+    pub screen: bool,
+    #[serde(default)]
+    pub camera: bool,
+    #[serde(default)]
+    pub mic: bool,
+    #[serde(default)]
+    pub audio: bool,
+    #[serde(default)]
+    pub storage: bool,
+    #[serde(default)]
+    pub quick_actions: bool,
 }
 
 fn default_true() -> bool {
@@ -60,8 +73,14 @@ impl Default for PeerPermissions {
             input: true,
             clipboard: true,
             files: true,
-            files_mode: Some(FileConsentMode::Allow),
+            files_mode: Some(FileConsentMode::Ask),
             notifications: true,
+            screen: false,
+            camera: false,
+            mic: false,
+            audio: false,
+            storage: false,
+            quick_actions: false,
         }
     }
 }
@@ -71,7 +90,7 @@ impl PeerPermissions {
         if let Some(mode) = self.files_mode {
             mode
         } else if self.files {
-            FileConsentMode::Allow
+            FileConsentMode::Ask
         } else {
             FileConsentMode::Deny
         }
@@ -83,8 +102,14 @@ impl PeerPermissions {
                 input: false,
                 clipboard: true,
                 files: true,
-                files_mode: Some(FileConsentMode::Allow),
+                files_mode: Some(FileConsentMode::Ask),
                 notifications: false,
+                screen: false,
+                camera: false,
+                mic: false,
+                audio: false,
+                storage: false,
+                quick_actions: false,
             }
         } else {
             Self::default()
@@ -952,5 +977,27 @@ mod tests {
         assert_eq!(fp.len(), 16);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permission_model_v2_defaults_sensitive_caps_to_deny_and_files_to_ask() {
+        let phone = PeerPermissions::default_for_device_type("phone");
+        assert_eq!(phone.effective_files_mode(), FileConsentMode::Ask);
+        assert!(!phone.screen);
+        assert!(!phone.camera);
+        assert!(!phone.mic);
+        assert!(!phone.audio);
+        assert!(!phone.storage);
+        assert!(!phone.quick_actions);
+
+        let tv = PeerPermissions::default_for_device_type("tv");
+        assert_eq!(tv.effective_files_mode(), FileConsentMode::Ask);
+        assert!(!tv.input);
+        assert!(!tv.screen);
+        assert!(!tv.camera);
+        assert!(!tv.mic);
+        assert!(!tv.audio);
+        assert!(!tv.storage);
+        assert!(!tv.quick_actions);
     }
 }

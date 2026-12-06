@@ -70,6 +70,7 @@
         "device_quick_action",
         "storage_list_request",
         "storage_list_response",
+        "trust_circle_sync",
         "audio_stream_control",
         "mic_stream_control",
         "camera_stream_control",
@@ -492,6 +493,28 @@
         "error": { "type": "string" }
       },
       "required": ["request_id", "folder", "entries"]
+    },
+    {
+      "properties": {
+        "type": { "const": "trust_circle_sync" },
+        "circle_id": { "type": "string", "minLength": 8 },
+        "circle_pubkey": { "type": "string", "minLength": 32 },
+        "certificates": { "type": "array" },
+        "crl_version": { "type": "integer", "minimum": 0 },
+        "revoked_device_ids": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "crl_signature": { "type": "string", "minLength": 64 }
+      },
+      "required": [
+        "circle_id",
+        "circle_pubkey",
+        "certificates",
+        "crl_version",
+        "revoked_device_ids",
+        "crl_signature"
+      ]
     },
     {
       "properties": {

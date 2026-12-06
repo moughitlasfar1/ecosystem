@@ -6,6 +6,7 @@
   import type {
     AdbDeviceInfo,
     DeviceTelemetryInfo,
+    DoctorReport,
     FileConsentMode,
     HubStatus,
     PairedPeer,
@@ -55,6 +56,8 @@
   let loadingStorage = $state(false);
   let updateInfo = $state<UpdateCheckResult | null>(null);
   let checkingUpdates = $state(false);
+  let doctorReport = $state<DoctorReport | null>(null);
+  let runningDoctor = $state(false);
 
   let qrDataUrl = $state('');
   let lastQrUri = '';
@@ -397,18 +400,39 @@
 
   async function togglePeerPerm(
     peer: PairedPeer,
-    perm: 'input' | 'clipboard' | 'files' | 'notifications'
+    perm:
+      | 'input'
+      | 'clipboard'
+      | 'files'
+      | 'notifications'
+      | 'screen'
+      | 'camera'
+      | 'mic'
+      | 'audio'
+      | 'storage'
+      | 'quick_actions'
   ) {
     const currentFilesMode = effectiveFilesMode(peer);
-    const currentNotif = peer.permissions.notifications ?? true;
     let nextInput = peer.permissions.input;
     let nextClipboard = peer.permissions.clipboard;
-    let nextNotif = currentNotif;
+    let nextNotif = peer.permissions.notifications ?? true;
     let nextFilesMode: FileConsentMode = currentFilesMode;
+    let nextScreen = peer.permissions.screen ?? false;
+    let nextCamera = peer.permissions.camera ?? false;
+    let nextMic = peer.permissions.mic ?? false;
+    let nextAudio = peer.permissions.audio ?? false;
+    let nextStorage = peer.permissions.storage ?? false;
+    let nextQuickActions = peer.permissions.quick_actions ?? false;
 
     if (perm === 'input') nextInput = !nextInput;
     else if (perm === 'clipboard') nextClipboard = !nextClipboard;
     else if (perm === 'notifications') nextNotif = !nextNotif;
+    else if (perm === 'screen') nextScreen = !nextScreen;
+    else if (perm === 'camera') nextCamera = !nextCamera;
+    else if (perm === 'mic') nextMic = !nextMic;
+    else if (perm === 'audio') nextAudio = !nextAudio;
+    else if (perm === 'storage') nextStorage = !nextStorage;
+    else if (perm === 'quick_actions') nextQuickActions = !nextQuickActions;
     else if (perm === 'files') {
       nextFilesMode =
         currentFilesMode === 'deny'
@@ -425,6 +449,12 @@
       files: nextFilesMode !== 'deny',
       notifications: nextNotif,
       filesMode: nextFilesMode,
+      screen: nextScreen,
+      camera: nextCamera,
+      mic: nextMic,
+      audio: nextAudio,
+      storage: nextStorage,
+      quickActions: nextQuickActions,
     });
     await refreshStatus();
   }
@@ -804,6 +834,32 @@
     }
   }
 
+  async function runDoctor() {
+    runningDoctor = true;
+    try {
+      doctorReport = await invoke<DoctorReport>('run_ecosystem_doctor');
+    } catch (err) {
+      showToast(String(err));
+    } finally {
+      runningDoctor = false;
+    }
+  }
+
+  async function copyFixCommand(cmd: string) {
+    await navigator.clipboard.writeText(cmd);
+    showToast(`Copied fix command: ${cmd}`);
+  }
+
+  async function syncTrustCircle() {
+    try {
+      await invoke('sync_trust_circle');
+      await refreshStatus();
+      showToast('Broadcasted signed Trust Circle & CRL to connected peers');
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
   async function sendDroppedFiles(target: 'phone' | 'tv' | 'cast') {
     const files = [...droppedPaths];
     droppedPaths = [];
@@ -974,7 +1030,7 @@
             </svg>
           </div>
           <div class="device-title">This PC</div>
-          <div class="device-sub">Hub · v{status?.app_version ?? '1.0.0'} · FP {formatFp(status?.fingerprint)}</div>
+          <div class="device-sub">Hub · v{status?.app_version ?? '1.1.0'} · FP {formatFp(status?.fingerprint)}</div>
           <div class="device-badge badge-indigo">
             {status?.input_ready ? 'Hosting · libei' : 'Hosting'}
           </div>
@@ -1771,6 +1827,62 @@
         </div>
       </div>
 
+      <div class="surface-card" style="display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap;">
+        <div>
+          <h3 style="margin: 0 0 4px;">Trust Circle (Root-Signed Certificates & Gossip CRL)</h3>
+          <div class="file-meta">
+            {#if status?.trust_circle}
+              ID: <code>{status.trust_circle.circle_id}</code> · {status.trust_circle.member_count} signed member(s) · CRL v{status.trust_circle.crl_version} ({status.trust_circle.revoked_count} revoked)
+            {:else}
+              Initializing Trust Circle root identity...
+            {/if}
+          </div>
+        </div>
+        <button class="btn-primary-sm" onclick={syncTrustCircle}>Sync Circle Now</button>
+      </div>
+
+      <div class="surface-card">
+        <div class="card-top">
+          <div>
+            <h3 style="margin: 0 0 4px;">Ecosystem Doctor</h3>
+            <div class="file-meta">
+              {#if doctorReport}
+                {doctorReport.healthy_count} / {doctorReport.total_count} system dependencies healthy
+              {:else}
+                Verify PipeWire, v4l2loopback, GStreamer, XDG Portal, Keyring, and KDE integration.
+              {/if}
+            </div>
+          </div>
+          <button class="btn-primary-sm" disabled={runningDoctor} onclick={runDoctor}>
+            {runningDoctor ? 'Checking...' : doctorReport ? 'Re-run Doctor' : 'Run Health Check'}
+          </button>
+        </div>
+        {#if doctorReport}
+          <div class="files-list" style="margin-top: 12px;">
+            {#each doctorReport.checks as chk}
+              <div class="file-item">
+                <div>
+                  <strong>
+                    {chk.status === 'ok' ? '✓' : chk.status === 'warn' ? '!' : '✕'} {chk.name}
+                  </strong>
+                  <div class="file-meta">{chk.detail}</div>
+                  {#if chk.fix_command}
+                    <div class="file-meta"><code>{chk.fix_command}</code></div>
+                  {/if}
+                </div>
+                {#if chk.fix_command}
+                  <button class="btn-soft" onclick={() => copyFixCommand(chk.fix_command!)}>
+                    Copy Fix
+                  </button>
+                {:else}
+                  <span class="device-badge badge-indigo">Ready</span>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </div>
+
       <div class="hub-bottom">
         <div class="surface-card">
           <h3>Paired Devices ({status?.paired_peers.length ?? 0})</h3>
@@ -1791,6 +1903,12 @@
                     <button class="perm-pill" class:on={effectiveFilesMode(peer) !== 'deny'} onclick={() => togglePeerPerm(peer, 'files')}>
                       Files: {effectiveFilesMode(peer)}
                     </button>
+                    <button class="perm-pill" class:on={peer.permissions.screen ?? false} onclick={() => togglePeerPerm(peer, 'screen')}>Screen</button>
+                    <button class="perm-pill" class:on={peer.permissions.camera ?? false} onclick={() => togglePeerPerm(peer, 'camera')}>Cam</button>
+                    <button class="perm-pill" class:on={peer.permissions.mic ?? false} onclick={() => togglePeerPerm(peer, 'mic')}>Mic</button>
+                    <button class="perm-pill" class:on={peer.permissions.audio ?? false} onclick={() => togglePeerPerm(peer, 'audio')}>Audio</button>
+                    <button class="perm-pill" class:on={peer.permissions.storage ?? false} onclick={() => togglePeerPerm(peer, 'storage')}>Storage</button>
+                    <button class="perm-pill" class:on={peer.permissions.quick_actions ?? false} onclick={() => togglePeerPerm(peer, 'quick_actions')}>Actions</button>
                     <button class="btn-revoke-pill" onclick={() => revokePeer(peer)}>Revoke</button>
                   </div>
                 </div>

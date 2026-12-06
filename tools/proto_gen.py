@@ -154,6 +154,7 @@ def check_sync(
         "device_quick_action",
         "storage_list_request",
         "storage_list_response",
+        "trust_circle_sync",
         "audio_stream_control",
         "mic_stream_control",
         "camera_stream_control",
