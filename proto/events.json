@@ -78,6 +78,7 @@
         "stream_open",
         "universal_control_state",
         "tv_voice_search",
+        "theme_sync",
         "error",
         "ack"
       ]
@@ -627,6 +628,21 @@
         "message": { "type": "string" }
       },
       "required": ["action"]
+    },
+    {
+      "properties": {
+        "type": { "const": "theme_sync" },
+        "seed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "description": "32-bit ARGB seed color integer"
+        },
+        "mode": { "type": "string", "enum": ["light", "dark", "system"] },
+        "use_dynamic_color": { "type": "boolean" },
+        "preset_id": { "type": "string" }
+      },
+      "required": ["seed", "mode"]
     },
     {
       "properties": {

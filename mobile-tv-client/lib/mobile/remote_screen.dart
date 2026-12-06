@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import '../core/clipboard_bridge.dart';
 import '../core/protocol.dart';
+import '../core/theme_manager.dart';
 import '../core/ws_client.dart';
 
 class _AppShortcut {
@@ -35,12 +36,15 @@ class _AppShortcut {
       );
 }
 
-/// Material 3 Expressive Smart TV Remote harmonized with the Warm Terracotta Phone UI.
+/// Material 3 Expressive Compact Remote Deck with Symmetrical VOL / CH Pills and Unified Player Card.
 class RemoteScreen extends StatefulWidget {
   final String deviceId;
   final EcosystemWsClient wsClient;
   final Map<String, dynamic>? tvMedia;
+  final Map<String, dynamic>? pcMedia;
   final void Function(String action, {double? volume})? onControlTvMedia;
+  final void Function(String action, {double? volume})? onControlPcMedia;
+  final void Function(int direction)? onControlPhoneVolume;
   final PlatformBridge? platformBridge;
   final bool pcConnected;
   final void Function(EcosystemMessage msg)? onSendPcVoiceMessage;
@@ -52,7 +56,10 @@ class RemoteScreen extends StatefulWidget {
     required this.deviceId,
     required this.wsClient,
     this.tvMedia,
+    this.pcMedia,
     this.onControlTvMedia,
+    this.onControlPcMedia,
+    this.onControlPhoneVolume,
     this.platformBridge,
     this.pcConnected = false,
     this.onSendPcVoiceMessage,
@@ -133,11 +140,11 @@ class _RemoteScreenState extends State<RemoteScreen> {
 
   List<_AppShortcut> _shortcuts = List.of(_defaultShortcuts);
   bool _showNumpad = false;
-  double? _draggingVolume;
-  bool? _localMuted;
-  double? _lastSentVolume;
-  double? _pendingThrottledVolume;
-  Timer? _volumeThrottleTimer;
+  late String _volumeTarget; // tv | pc | phone
+  bool _volumeTargetManuallyChosen = false;
+  double? _phoneVolume;
+  bool _phoneMuted = false;
+
   String? _longPressBadge;
   Timer? _longPressBadgeTimer;
 
@@ -154,6 +161,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
   @override
   void initState() {
     super.initState();
+    _volumeTarget = _target == 'pc' ? 'pc' : 'tv';
     _loadShortcuts();
     _voiceSub =
         widget.platformBridge?.voiceEventStream.listen(_onLocalVoiceEvent);
@@ -161,7 +169,6 @@ class _RemoteScreenState extends State<RemoteScreen> {
 
   @override
   void dispose() {
-    _volumeThrottleTimer?.cancel();
     _longPressBadgeTimer?.cancel();
     _voiceSub?.cancel();
     _voiceQueryCtrl.dispose();
@@ -171,16 +178,8 @@ class _RemoteScreenState extends State<RemoteScreen> {
   @override
   void didUpdateWidget(covariant RemoteScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final newVol = widget.tvMedia?['volume'];
-    if (_draggingVolume != null && newVol is num) {
-      if ((newVol.toDouble() - _draggingVolume!).abs() < 0.02) {
-        _draggingVolume = null;
-      }
-    }
-    final oldMuted = oldWidget.tvMedia?['muted'];
-    final newMuted = widget.tvMedia?['muted'];
-    if (_localMuted != null && oldMuted != newMuted) {
-      _localMuted = null;
+    if (widget.target != oldWidget.target && !_volumeTargetManuallyChosen) {
+      _volumeTarget = _target == 'pc' ? 'pc' : 'tv';
     }
     if (widget.openVoiceSeq != oldWidget.openVoiceSeq) {
       _openVoiceSearch();
@@ -222,9 +221,17 @@ class _RemoteScreenState extends State<RemoteScreen> {
   String get _target =>
       widget.target ?? (widget.tvMedia?['target'] as String?) ?? 'tv';
 
+  Map<String, dynamic>? get _activePlayerMedia =>
+      _target == 'pc' ? (widget.pcMedia ?? widget.tvMedia) : widget.tvMedia;
+
   void _sendMedia(String action, {double? volume}) {
     HapticFeedback.selectionClick();
-    if (widget.onControlTvMedia != null) {
+    if (_target == 'pc') {
+      if (widget.onControlPcMedia != null) {
+        widget.onControlPcMedia!(action, volume: volume);
+        return;
+      }
+    } else if (widget.onControlTvMedia != null) {
       widget.onControlTvMedia!(action, volume: volume);
       return;
     }
@@ -238,46 +245,102 @@ class _RemoteScreenState extends State<RemoteScreen> {
     );
   }
 
-  void _flushThrottledVolume() {
-    _volumeThrottleTimer = null;
-    if (!mounted) return;
-    final pending = _pendingThrottledVolume;
-    _pendingThrottledVolume = null;
-    if (pending != null) {
-      _lastSentVolume = pending;
-      _sendMedia('set_volume', volume: pending);
-      _volumeThrottleTimer =
-          Timer(const Duration(milliseconds: 100), _flushThrottledVolume);
+  Future<void> _cycleVolumeTarget() async {
+    HapticFeedback.selectionClick();
+    final next = switch (_volumeTarget) {
+      'tv' => 'pc',
+      'pc' => 'phone',
+      _ => 'tv',
+    };
+    setState(() {
+      _volumeTarget = next;
+      _volumeTargetManuallyChosen = true;
+    });
+    if (next == 'phone' && widget.platformBridge != null) {
+      final info = await widget.platformBridge!.getLocalVolume();
+      if (info != null && mounted) {
+        setState(() {
+          _phoneVolume = (info['volume'] as num?)?.toDouble();
+          _phoneMuted = info['muted'] == true;
+        });
+      }
     }
   }
 
-  void _onSmartVolumeChanged(double v) {
-    final clamped = v.clamp(0.0, 1.0);
-    setState(() => _draggingVolume = clamped);
-    if (_volumeThrottleTimer != null && _volumeThrottleTimer!.isActive) {
-      _pendingThrottledVolume = clamped;
+  Future<void> _stepVolume(int direction) async {
+    HapticFeedback.selectionClick();
+    final action = direction > 0
+        ? 'volume_up'
+        : (direction < 0 ? 'volume_down' : 'volume_mute');
+
+    if (_volumeTarget == 'phone') {
+      if (widget.onControlPhoneVolume != null) {
+        widget.onControlPhoneVolume!(direction);
+        return;
+      }
+      final info = await widget.platformBridge?.adjustLocalVolume(direction);
+      if (info != null && mounted) {
+        setState(() {
+          _phoneVolume = (info['volume'] as num?)?.toDouble();
+          _phoneMuted = info['muted'] == true;
+        });
+      }
       return;
     }
-    _pendingThrottledVolume = null;
-    _lastSentVolume = clamped;
-    _sendMedia('set_volume', volume: clamped);
-    _volumeThrottleTimer =
-        Timer(const Duration(milliseconds: 100), _flushThrottledVolume);
+
+    if (_volumeTarget == 'pc') {
+      if (widget.onControlPcMedia != null) {
+        widget.onControlPcMedia!(action);
+        return;
+      }
+      widget.wsClient.send(
+        EcosystemMessage.mediaControl(
+          deviceId: widget.deviceId,
+          action: action,
+          target: 'pc',
+        ),
+      );
+      return;
+    }
+
+    // TV Master Volume
+    if (widget.onControlTvMedia != null) {
+      widget.onControlTvMedia!(action);
+      return;
+    }
+    widget.wsClient.send(
+      EcosystemMessage.mediaControl(
+        deviceId: widget.deviceId,
+        action: action,
+        target: 'tv',
+      ),
+    );
   }
 
-  void _onSmartVolumeChangeEnd(double v) {
-    final clamped = v.clamp(0.0, 1.0);
-    _volumeThrottleTimer?.cancel();
-    _volumeThrottleTimer = null;
-    final hadPending = _pendingThrottledVolume != null;
-    _pendingThrottledVolume = null;
-    if (hadPending ||
-        _lastSentVolume == null ||
-        (_lastSentVolume! - clamped).abs() > 0.001) {
-      _lastSentVolume = clamped;
-      _sendMedia('set_volume', volume: clamped);
+  String _volumeTargetCode() => switch (_volumeTarget) {
+        'pc' => 'PC',
+        'phone' => 'PH',
+        _ => 'TV',
+      };
+
+  double? _activeVolumeScalar() {
+    if (_volumeTarget == 'phone') return _phoneVolume;
+    if (_volumeTarget == 'pc') {
+      final pc = widget.pcMedia;
+      if (pc?['volume'] is num) return (pc!['volume'] as num).toDouble();
+      if (widget.tvMedia?['target'] == 'pc' && widget.tvMedia?['volume'] is num) {
+        return (widget.tvMedia!['volume'] as num).toDouble();
+      }
+      return null;
     }
-    setState(() => _draggingVolume = clamped);
+    final raw = widget.tvMedia?['volume'];
+    return raw is num ? raw.toDouble() : null;
+  }
+
+  bool _activeVolumeMuted() {
+    if (_volumeTarget == 'phone') return _phoneMuted;
+    if (_volumeTarget == 'pc') return widget.pcMedia?['muted'] == true;
+    return widget.tvMedia?['muted'] == true;
   }
 
   void _onLocalVoiceEvent(Map<String, dynamic> ev) {
@@ -368,7 +431,6 @@ class _RemoteScreenState extends State<RemoteScreen> {
       return;
     }
 
-    // When initiated on the Phone UI (`auto` or `phone`), the user is holding their Phone mic.
     final sid = 'vs-phone-${DateTime.now().millisecondsSinceEpoch}';
     _localVoiceSessionId = sid;
     setState(() {
@@ -521,12 +583,13 @@ class _RemoteScreenState extends State<RemoteScreen> {
     final pkg = pkgCtrl.text.trim();
     if (name.isEmpty || pkg.isEmpty) return;
 
+    final cs = Theme.of(context).colorScheme;
     setState(() {
       _shortcuts.add(_AppShortcut(
         name: name,
         packageName: pkg,
-        bgValue: 0xFFFFDBD0,
-        fgValue: 0xFF3A0B00,
+        bgValue: cs.primaryContainer.toARGB32(),
+        fgValue: cs.onPrimaryContainer.toARGB32(),
       ));
     });
     await _saveShortcuts();
@@ -558,12 +621,14 @@ class _RemoteScreenState extends State<RemoteScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+
     return SingleChildScrollView(
       padding: const EdgeInsets.only(bottom: 8),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // Tonal Expressive Favorite Apps Strip
+          // Favorite TV Apps Strip
           SizedBox(
             height: 44,
             child: ListView.separated(
@@ -573,34 +638,60 @@ class _RemoteScreenState extends State<RemoteScreen> {
               itemBuilder: (_, i) {
                 if (i == _shortcuts.length) {
                   return ActionChip(
-                    avatar: const Icon(Icons.add_rounded, size: 18, color: Color(0xFFA63B1F)),
-                    label: const Text(
+                    avatar: Icon(Icons.add_rounded, size: 18, color: cs.primary),
+                    label: Text(
                       'Add',
-                      style: TextStyle(fontWeight: FontWeight.w800, color: Color(0xFF3A0B00)),
+                      style: TextStyle(
+                        fontWeight: FontWeight.w800,
+                        color: cs.onSurface,
+                      ),
                     ),
-                    backgroundColor: Colors.white,
-                    side: BorderSide.none,
+                    backgroundColor: cs.elevatedControl,
+                    side: BorderSide(color: cs.cardBorder),
                     shape: const StadiumBorder(),
                     onPressed: _addCustomShortcut,
                   );
                 }
                 final app = _shortcuts[i];
+                final dotColor = app.bgValue == 0xFFFFFFFF
+                    ? cs.primary
+                    : (cs.brightness == Brightness.dark &&
+                            Color(app.fgValue).computeLuminance() < 0.18
+                        ? Color(app.bgValue)
+                        : Color(app.fgValue));
                 return GestureDetector(
                   onLongPress: () => _removeShortcut(i),
                   child: FilledButton(
                     style: FilledButton.styleFrom(
-                      backgroundColor: Color(app.bgValue),
-                      foregroundColor: Color(app.fgValue),
+                      backgroundColor: cs.brightness == Brightness.dark
+                          ? cs.elevatedControl
+                          : cs.cardSurface,
+                      foregroundColor: cs.onSurface,
                       elevation: 0,
-                      padding: const EdgeInsets.symmetric(horizontal: 18),
+                      side: BorderSide(color: cs.cardBorder),
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
                       shape: const StadiumBorder(),
                       textStyle: const TextStyle(
                         fontWeight: FontWeight.w800,
-                        fontSize: 14,
+                        fontSize: 13,
                       ),
                     ),
                     onPressed: () => _launchApp(app),
-                    child: Text(app.name),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: 8,
+                          height: 8,
+                          decoration: BoxDecoration(
+                            color: dotColor,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 7),
+                        Text(app.name),
+                      ],
+                    ),
                   ),
                 );
               },
@@ -610,43 +701,33 @@ class _RemoteScreenState extends State<RemoteScreen> {
           const SizedBox(height: 12),
 
           if (_voicePanelOpen) ...[
-            _buildVoiceSearchPanel(),
+            _buildVoiceSearchPanel(cs),
             const SizedBox(height: 12),
           ],
 
-          if (widget.tvMedia != null &&
-              ((widget.tvMedia!['status'] as String?) ?? 'stopped') !=
-                  'stopped' &&
-              (((widget.tvMedia!['title'] as String?) ?? '').isNotEmpty)) ...[
-            _buildTvMediaCard(widget.tvMedia!),
-            const SizedBox(height: 10),
-          ] else if (!_voicePanelOpen)
-            const SizedBox(height: 4),
-
-          _buildSmartVolumeBar(),
+          // Merged Unified Media Player Card (single consolidated player + transport bar)
+          _buildUnifiedMediaPlayerCard(cs),
           const SizedBox(height: 14),
 
-          // Expressive Top Pills: Power, Voice, Menu, Input
+          // 4 Quick Action Buttons: Power, Voice, Menu, Input
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceEvenly,
             children: [
               _circlePill(
+                cs: cs,
                 icon: Icons.power_settings_new_rounded,
                 label: 'Power',
-                bg: const Color(0xFFA63B1F),
-                fg: Colors.white,
+                bg: cs.primary,
+                fg: cs.onPrimary,
                 onTap: () => _sendKey('Power'),
                 onLongPress: () => _sendKey('Power', longPress: true),
               ),
               _circlePill(
+                cs: cs,
                 icon: Icons.mic_rounded,
                 label: 'Voice',
-                bg: _voicePanelOpen
-                    ? const Color(0xFF2B1710)
-                    : const Color(0xFFFFDBD0),
-                fg: _voicePanelOpen
-                    ? const Color(0xFFFFDBD0)
-                    : const Color(0xFF3A0B00),
+                bg: _voicePanelOpen ? cs.primary : cs.primaryContainer,
+                fg: _voicePanelOpen ? cs.onPrimary : cs.onPrimaryContainer,
                 onTap: () {
                   if (_voicePanelOpen) {
                     _stopVoiceCapture();
@@ -658,45 +739,47 @@ class _RemoteScreenState extends State<RemoteScreen> {
                 onLongPress: () => _sendKey('Voice', longPress: true),
               ),
               _circlePill(
+                cs: cs,
                 icon: Icons.menu_rounded,
                 label: 'Menu',
-                bg: Colors.white,
-                fg: const Color(0xFF3A0B00),
+                bg: cs.elevatedControl,
+                fg: cs.onSurface,
+                border: cs.cardBorder,
                 onTap: () => _sendKey('Menu'),
                 onLongPress: () => _sendKey('Menu', longPress: true),
               ),
               _circlePill(
+                cs: cs,
                 icon: Icons.input_rounded,
                 label: 'Input',
-                bg: Colors.white,
-                fg: const Color(0xFF3A0B00),
+                bg: cs.elevatedControl,
+                fg: cs.onSurface,
+                border: cs.cardBorder,
                 onTap: () => _sendKey('TvInput'),
               ),
             ],
           ),
 
-          const SizedBox(height: 18),
+          const SizedBox(height: 16),
 
-          // Sculpted Main Deck: Expressive Circular D-Pad (+ TV Channel Rocker when targeting TV)
-          if (_target == 'tv')
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                _buildExpressiveDpad(),
-                _rocker(
-                  label: 'CH',
-                  topIcon: Icons.keyboard_arrow_up_rounded,
-                  bottomIcon: Icons.keyboard_arrow_down_rounded,
-                  onTop: () => _sendKey('ChannelUp'),
-                  onBottom: () => _sendKey('ChannelDown'),
-                  topTooltip: 'Channel Up',
-                  bottomTooltip: 'Channel Down',
-                ),
-              ],
-            )
-          else
-            Center(child: _buildExpressiveDpad()),
+          // Symmetrical Dual Pill Deck: Left VOL Pill | Center D-Pad | Right CH Pill (TV only)
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final dpadSize = constraints.maxWidth < 330 ? 172.0 : 188.0;
+              return Row(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  _buildVolumePill(cs),
+                  _buildExpressiveDpad(cs, size: dpadSize),
+                  if (_target == 'tv')
+                    _buildChannelPill(cs)
+                  else
+                    const SizedBox(width: 58),
+                ],
+              );
+            },
+          ),
 
           const SizedBox(height: 8),
           Center(
@@ -708,41 +791,43 @@ class _RemoteScreenState extends State<RemoteScreen> {
                       padding: const EdgeInsets.symmetric(
                           horizontal: 12, vertical: 4),
                       decoration: BoxDecoration(
-                        color: const Color(0xFF2B1710),
+                        color: cs.inverseSurface,
                         borderRadius: BorderRadius.circular(999),
                       ),
                       child: Text(
                         _longPressBadge!,
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 11,
                           fontWeight: FontWeight.w800,
-                          color: Color(0xFFFFDBD0),
+                          color: cs.onInverseSurface,
                         ),
                       ),
                     )
-                  : const Text(
-                      'Hold arrows / Volume to repeat · Long-press OK / Home / Power',
-                      key: ValueKey('hint'),
+                  : Text(
+                      'Tap VOL badge to switch TV/PC/Phone · Hold buttons to repeat',
+                      key: const ValueKey('hint'),
+                      textAlign: TextAlign.center,
                       style: TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.w600,
-                        color: Color(0xFF7B574B),
+                        color: cs.onSurfaceVariant,
                       ),
                     ),
             ),
           ),
 
-          const SizedBox(height: 14),
+          const SizedBox(height: 12),
 
-          // Asymmetric Expressive Navigation Pills
+          // Asymmetric Navigation Row: Back | Home | 123
           Row(
             children: [
               Expanded(
                 child: FilledButton.icon(
                   style: FilledButton.styleFrom(
-                    backgroundColor: Colors.white,
-                    foregroundColor: const Color(0xFF3A0B00),
-                    padding: const EdgeInsets.symmetric(vertical: 15),
+                    backgroundColor: cs.elevatedControl,
+                    foregroundColor: cs.onSurface,
+                    side: BorderSide(color: cs.cardBorder),
+                    padding: const EdgeInsets.symmetric(vertical: 14),
                     shape: const RoundedRectangleBorder(
                       borderRadius: BorderRadius.horizontal(
                         left: Radius.circular(28),
@@ -760,9 +845,9 @@ class _RemoteScreenState extends State<RemoteScreen> {
               Expanded(
                 child: FilledButton.icon(
                   style: FilledButton.styleFrom(
-                    backgroundColor: const Color(0xFFFFDBD0),
-                    foregroundColor: const Color(0xFF3A0B00),
-                    padding: const EdgeInsets.symmetric(vertical: 15),
+                    backgroundColor: cs.primaryContainer,
+                    foregroundColor: cs.onPrimaryContainer,
+                    padding: const EdgeInsets.symmetric(vertical: 14),
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(12),
                     ),
@@ -777,13 +862,14 @@ class _RemoteScreenState extends State<RemoteScreen> {
               Expanded(
                 child: FilledButton(
                   style: FilledButton.styleFrom(
-                    backgroundColor: _showNumpad
-                        ? const Color(0xFFA63B1F)
-                        : Colors.white,
-                    foregroundColor: _showNumpad
-                        ? Colors.white
-                        : const Color(0xFF3A0B00),
-                    padding: const EdgeInsets.symmetric(vertical: 15),
+                    backgroundColor:
+                        _showNumpad ? cs.primary : cs.elevatedControl,
+                    foregroundColor:
+                        _showNumpad ? cs.onPrimary : cs.onSurface,
+                    side: BorderSide(
+                      color: _showNumpad ? cs.primary : cs.cardBorder,
+                    ),
+                    padding: const EdgeInsets.symmetric(vertical: 14),
                     shape: const RoundedRectangleBorder(
                       borderRadius: BorderRadius.horizontal(
                         left: Radius.circular(12),
@@ -801,64 +887,6 @@ class _RemoteScreenState extends State<RemoteScreen> {
             ],
           ),
 
-          const SizedBox(height: 12),
-
-          // Sculpted Media Transport Bar
-          Container(
-            padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 10),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(32),
-            ),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-              children: [
-                IconButton(
-                  color: const Color(0xFF3A0B00),
-                  onPressed: () => _sendKey('MediaPrev'),
-                  icon: const Icon(Icons.skip_previous_rounded),
-                ),
-                _HoldRepeatControl(
-                  semanticLabel: 'Rewind',
-                  onTrigger: () => _sendKey('MediaRewind'),
-                  borderRadius: BorderRadius.circular(24),
-                  child: const Padding(
-                    padding: EdgeInsets.all(10),
-                    child: Icon(Icons.fast_rewind_rounded,
-                        color: Color(0xFF3A0B00)),
-                  ),
-                ),
-                FilledButton(
-                  onPressed: () => _sendKey('MediaPlayPause'),
-                  onLongPress: () =>
-                      _sendKey('MediaPlayPause', longPress: true),
-                  style: FilledButton.styleFrom(
-                    backgroundColor: const Color(0xFFA63B1F),
-                    foregroundColor: Colors.white,
-                    shape: const CircleBorder(),
-                    padding: const EdgeInsets.all(15),
-                  ),
-                  child: const Icon(Icons.play_arrow_rounded, size: 28),
-                ),
-                _HoldRepeatControl(
-                  semanticLabel: 'Fast Forward',
-                  onTrigger: () => _sendKey('MediaFastForward'),
-                  borderRadius: BorderRadius.circular(24),
-                  child: const Padding(
-                    padding: EdgeInsets.all(10),
-                    child: Icon(Icons.fast_forward_rounded,
-                        color: Color(0xFF3A0B00)),
-                  ),
-                ),
-                IconButton(
-                  color: const Color(0xFF3A0B00),
-                  onPressed: () => _sendKey('MediaStop'),
-                  icon: const Icon(Icons.stop_rounded),
-                ),
-              ],
-            ),
-          ),
-
           AnimatedCrossFade(
             duration: const Duration(milliseconds: 200),
             crossFadeState: _showNumpad
@@ -867,7 +895,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
             firstChild: const SizedBox.shrink(),
             secondChild: Padding(
               padding: const EdgeInsets.only(top: 12),
-              child: _buildNumpad(),
+              child: _buildNumpad(cs),
             ),
           ),
         ],
@@ -875,11 +903,232 @@ class _RemoteScreenState extends State<RemoteScreen> {
     );
   }
 
+  Widget _buildUnifiedMediaPlayerCard(ColorScheme cs) {
+    final media = _activePlayerMedia;
+    final status = (media?['status'] as String?) ?? 'stopped';
+    final player = (media?['player'] as String?) ??
+        (_target == 'pc' ? 'PC Media' : 'Android TV');
+    final title = (media?['title'] as String?) ?? '';
+    final artist = (media?['artist'] as String?) ?? '';
+    final album = (media?['album'] as String?) ?? '';
+    final posMs = (media?['position_ms'] as num?)?.toInt();
+    final durMs = (media?['duration_ms'] as num?)?.toInt();
+    final posStr = _formatPosMs(posMs);
+    final durStr = _formatPosMs(durMs);
+    final timeStr = (posStr.isNotEmpty && durStr.isNotEmpty)
+        ? '$posStr / $durStr'
+        : posStr;
+
+    final playing = status == 'playing';
+    final paused = status == 'paused';
+    final active = status != 'stopped' && title.isNotEmpty;
+
+    final subtitleParts = <String>[
+      if (artist.isNotEmpty) artist,
+      if (album.isNotEmpty) album,
+    ];
+
+    final double progressFraction = (durMs != null && durMs > 0 && posMs != null)
+        ? (posMs / durMs).clamp(0.0, 1.0)
+        : (active ? (playing ? 0.45 : 0.25) : 0.0);
+
+    final statusLabel = playing ? 'PLAYING' : (paused ? 'PAUSED' : 'READY');
+
+    return Container(
+      key: const Key('unified_media_player_card'),
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
+      decoration: BoxDecoration(
+        color: cs.mediaCardSurface,
+        borderRadius: BorderRadius.circular(28),
+        border: Border.all(color: cs.cardBorder),
+        boxShadow: [
+          BoxShadow(
+            color: cs.shadow.withValues(alpha: 0.10),
+            blurRadius: 16,
+            offset: const Offset(0, 6),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: playing ? cs.primary : cs.secondaryContainer,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      _target == 'pc'
+                          ? Icons.computer_rounded
+                          : Icons.tv_rounded,
+                      size: 11,
+                      color: playing
+                          ? cs.onPrimary
+                          : cs.onSecondaryContainer,
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      statusLabel,
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w900,
+                        letterSpacing: 0.5,
+                        color: playing
+                            ? cs.onPrimary
+                            : cs.onSecondaryContainer,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  timeStr.isNotEmpty ? '$player · $timeStr' : player,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            active ? title : 'No active media on ${_target.toUpperCase()}',
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            textDirection:
+                _looksRtl(title) ? TextDirection.rtl : TextDirection.ltr,
+            style: TextStyle(
+              fontSize: 15,
+              fontWeight: FontWeight.w800,
+              height: 1.25,
+              color: cs.onSurface,
+            ),
+          ),
+          if (subtitleParts.isNotEmpty) ...[
+            const SizedBox(height: 2),
+            Text(
+              subtitleParts.join(' · '),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textDirection: _looksRtl(subtitleParts.first)
+                  ? TextDirection.rtl
+                  : TextDirection.ltr,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+          ],
+          const SizedBox(height: 10),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(999),
+            child: LinearProgressIndicator(
+              key: const Key('unified_media_progress'),
+              value: progressFraction,
+              minHeight: 4,
+              backgroundColor: cs.surfaceContainerHighest,
+              valueColor: AlwaysStoppedAnimation<Color>(cs.primary),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              IconButton(
+                key: const Key('media_btn_prev'),
+                tooltip: 'Previous',
+                visualDensity: VisualDensity.compact,
+                color: cs.onSurface,
+                onPressed: () => _sendMedia('previous'),
+                icon: const Icon(Icons.skip_previous_rounded),
+              ),
+              _HoldRepeatControl(
+                key: const Key('media_btn_rewind'),
+                semanticLabel: 'Rewind 10s',
+                onTrigger: () => _sendMedia('rewind'),
+                highlightColor: cs.primary.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(20),
+                child: Padding(
+                  padding: const EdgeInsets.all(8),
+                  child: Icon(
+                    Icons.fast_rewind_rounded,
+                    color: cs.onSurface,
+                  ),
+                ),
+              ),
+              FilledButton(
+                key: const Key('media_btn_play_pause'),
+                onPressed: () => _sendMedia('play_pause'),
+                onLongPress: () => _sendKey('MediaPlayPause', longPress: true),
+                style: FilledButton.styleFrom(
+                  backgroundColor: cs.primary,
+                  foregroundColor: cs.onPrimary,
+                  shape: const CircleBorder(),
+                  padding: const EdgeInsets.all(13),
+                ),
+                child: Icon(
+                  playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                  size: 25,
+                ),
+              ),
+              _HoldRepeatControl(
+                key: const Key('media_btn_ffwd'),
+                semanticLabel: 'Fast Forward 10s',
+                onTrigger: () => _sendMedia('fast_forward'),
+                highlightColor: cs.primary.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(20),
+                child: Padding(
+                  padding: const EdgeInsets.all(8),
+                  child: Icon(
+                    Icons.fast_forward_rounded,
+                    color: cs.onSurface,
+                  ),
+                ),
+              ),
+              IconButton(
+                key: const Key('media_btn_next'),
+                tooltip: 'Next',
+                visualDensity: VisualDensity.compact,
+                color: cs.onSurface,
+                onPressed: () => _sendMedia('next'),
+                icon: const Icon(Icons.skip_next_rounded),
+              ),
+              IconButton(
+                key: const Key('media_btn_stop'),
+                tooltip: 'Stop',
+                visualDensity: VisualDensity.compact,
+                color: cs.onSurfaceVariant,
+                onPressed: () => _sendMedia('stop'),
+                icon: const Icon(Icons.stop_rounded),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _circlePill({
+    required ColorScheme cs,
     required IconData icon,
     required String label,
     required Color bg,
     required Color fg,
+    Color? border,
     required VoidCallback onTap,
     VoidCallback? onLongPress,
   }) {
@@ -888,7 +1137,9 @@ class _RemoteScreenState extends State<RemoteScreen> {
       children: [
         Material(
           color: bg,
-          shape: const CircleBorder(),
+          shape: border != null
+              ? CircleBorder(side: BorderSide(color: border))
+              : const CircleBorder(),
           child: InkWell(
             customBorder: const CircleBorder(),
             onTap: onTap,
@@ -902,62 +1153,134 @@ class _RemoteScreenState extends State<RemoteScreen> {
         const SizedBox(height: 5),
         Text(
           label,
-          style: const TextStyle(
+          style: TextStyle(
             fontSize: 11,
             fontWeight: FontWeight.w700,
-            color: Color(0xFF6B4A3F),
+            color: cs.onSurfaceVariant,
           ),
         ),
       ],
     );
   }
 
-  Widget _rocker({
-    required String label,
-    required IconData topIcon,
-    required IconData bottomIcon,
-    required VoidCallback onTop,
-    required VoidCallback onBottom,
-    String? topTooltip,
-    String? bottomTooltip,
-  }) {
+  Widget _buildVolumePill(ColorScheme cs) {
+    final volScalar = _activeVolumeScalar();
+    final volPctText = volScalar != null
+        ? '${(volScalar.clamp(0.0, 1.0) * 100).round()}%'
+        : null;
+    final muted = _activeVolumeMuted();
+
     return Container(
-      width: 60,
+      key: const Key('vol_pill'),
+      width: 58,
       padding: const EdgeInsets.symmetric(vertical: 8),
       decoration: BoxDecoration(
-        color: Colors.white,
+        color: cs.elevatedControl,
         borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: cs.cardBorder),
+        boxShadow: [
+          BoxShadow(
+            color: cs.shadow.withValues(alpha: 0.06),
+            blurRadius: 10,
+            offset: const Offset(0, 4),
+          ),
+        ],
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
           _HoldRepeatControl(
-            semanticLabel: topTooltip ?? '$label Up',
-            onTrigger: onTop,
+            key: const Key('vol_pill_up'),
+            semanticLabel: 'Volume Up',
+            repeatInterval: const Duration(milliseconds: 120),
+            highlightColor: cs.primary.withValues(alpha: 0.14),
+            onTrigger: () => _stepVolume(1),
             borderRadius: BorderRadius.circular(24),
             child: Padding(
               padding: const EdgeInsets.all(10),
-              child: Icon(topIcon, size: 28, color: const Color(0xFF3A0B00)),
+              child: Icon(
+                Icons.keyboard_arrow_up_rounded,
+                size: 28,
+                color: cs.onSurface,
+              ),
             ),
           ),
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 6),
-            child: Text(
-              label,
-              style: const TextStyle(
-                fontSize: 11,
-                fontWeight: FontWeight.w800,
-                color: Color(0xFFA63B1F),
+          Material(
+            color: Colors.transparent,
+            borderRadius: BorderRadius.circular(14),
+            child: InkWell(
+              key: const Key('vol_pill_target'),
+              borderRadius: BorderRadius.circular(14),
+              onTap: _cycleVolumeTarget,
+              onLongPress: () => _stepVolume(0),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      muted
+                          ? Icons.volume_off_rounded
+                          : Icons.volume_up_rounded,
+                      size: 14,
+                      color: cs.primary,
+                    ),
+                    const SizedBox(height: 1),
+                    Text(
+                      'VOL',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w900,
+                        color: cs.primary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 6, vertical: 1),
+                      decoration: BoxDecoration(
+                        color: cs.primaryContainer,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        _volumeTargetCode(),
+                        style: TextStyle(
+                          fontSize: 9,
+                          fontWeight: FontWeight.w900,
+                          color: cs.onPrimaryContainer,
+                        ),
+                      ),
+                    ),
+                    if (volPctText != null) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        volPctText,
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
               ),
             ),
           ),
           _HoldRepeatControl(
-            semanticLabel: bottomTooltip ?? '$label Down',
-            onTrigger: onBottom,
+            key: const Key('vol_pill_down'),
+            semanticLabel: 'Volume Down',
+            repeatInterval: const Duration(milliseconds: 120),
+            highlightColor: cs.primary.withValues(alpha: 0.14),
+            onTrigger: () => _stepVolume(-1),
             borderRadius: BorderRadius.circular(24),
             child: Padding(
               padding: const EdgeInsets.all(10),
-              child: Icon(bottomIcon, size: 28, color: const Color(0xFF3A0B00)),
+              child: Icon(
+                Icons.keyboard_arrow_down_rounded,
+                size: 28,
+                color: cs.onSurface,
+              ),
             ),
           ),
         ],
@@ -965,16 +1288,86 @@ class _RemoteScreenState extends State<RemoteScreen> {
     );
   }
 
-  Widget _buildExpressiveDpad() {
+  Widget _buildChannelPill(ColorScheme cs) {
     return Container(
-      width: 196,
-      height: 196,
+      key: const Key('ch_pill'),
+      width: 58,
+      padding: const EdgeInsets.symmetric(vertical: 8),
       decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        color: Colors.white,
+        color: cs.elevatedControl,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: cs.cardBorder),
         boxShadow: [
           BoxShadow(
-            color: const Color(0xFFA63B1F).withValues(alpha: 0.08),
+            color: cs.shadow.withValues(alpha: 0.06),
+            blurRadius: 10,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _HoldRepeatControl(
+            key: const Key('ch_pill_up'),
+            semanticLabel: 'Channel Up',
+            repeatInterval: const Duration(milliseconds: 120),
+            highlightColor: cs.primary.withValues(alpha: 0.14),
+            onTrigger: () => _sendKey('ChannelUp'),
+            borderRadius: BorderRadius.circular(24),
+            child: Padding(
+              padding: const EdgeInsets.all(10),
+              child: Icon(
+                Icons.keyboard_arrow_up_rounded,
+                size: 28,
+                color: cs.onSurface,
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 14),
+            child: Text(
+              'CH',
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w900,
+                color: cs.primary,
+              ),
+            ),
+          ),
+          _HoldRepeatControl(
+            key: const Key('ch_pill_down'),
+            semanticLabel: 'Channel Down',
+            repeatInterval: const Duration(milliseconds: 120),
+            highlightColor: cs.primary.withValues(alpha: 0.14),
+            onTrigger: () => _sendKey('ChannelDown'),
+            borderRadius: BorderRadius.circular(24),
+            child: Padding(
+              padding: const EdgeInsets.all(10),
+              child: Icon(
+                Icons.keyboard_arrow_down_rounded,
+                size: 28,
+                color: cs.onSurface,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildExpressiveDpad(ColorScheme cs, {double size = 188}) {
+    final okSize = size * 0.39;
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: cs.elevatedControl,
+        border: Border.all(color: cs.cardBorder),
+        boxShadow: [
+          BoxShadow(
+            color: cs.primary.withValues(alpha: 0.10),
             blurRadius: 18,
             offset: const Offset(0, 6),
           ),
@@ -987,14 +1380,15 @@ class _RemoteScreenState extends State<RemoteScreen> {
             top: 4,
             child: _HoldRepeatControl(
               semanticLabel: 'D-pad Up',
+              highlightColor: cs.primary.withValues(alpha: 0.14),
               onTrigger: () => _sendKey('DpadUp'),
               borderRadius: BorderRadius.circular(28),
-              child: const Padding(
-                padding: EdgeInsets.all(8),
+              child: Padding(
+                padding: const EdgeInsets.all(8),
                 child: Icon(
                   Icons.keyboard_arrow_up_rounded,
-                  size: 34,
-                  color: Color(0xFF3A0B00),
+                  size: 32,
+                  color: cs.onSurface,
                 ),
               ),
             ),
@@ -1003,14 +1397,15 @@ class _RemoteScreenState extends State<RemoteScreen> {
             bottom: 4,
             child: _HoldRepeatControl(
               semanticLabel: 'D-pad Down',
+              highlightColor: cs.primary.withValues(alpha: 0.14),
               onTrigger: () => _sendKey('DpadDown'),
               borderRadius: BorderRadius.circular(28),
-              child: const Padding(
-                padding: EdgeInsets.all(8),
+              child: Padding(
+                padding: const EdgeInsets.all(8),
                 child: Icon(
                   Icons.keyboard_arrow_down_rounded,
-                  size: 34,
-                  color: Color(0xFF3A0B00),
+                  size: 32,
+                  color: cs.onSurface,
                 ),
               ),
             ),
@@ -1019,14 +1414,15 @@ class _RemoteScreenState extends State<RemoteScreen> {
             left: 4,
             child: _HoldRepeatControl(
               semanticLabel: 'D-pad Left',
+              highlightColor: cs.primary.withValues(alpha: 0.14),
               onTrigger: () => _sendKey('DpadLeft'),
               borderRadius: BorderRadius.circular(28),
-              child: const Padding(
-                padding: EdgeInsets.all(8),
+              child: Padding(
+                padding: const EdgeInsets.all(8),
                 child: Icon(
                   Icons.keyboard_arrow_left_rounded,
-                  size: 34,
-                  color: Color(0xFF3A0B00),
+                  size: 32,
+                  color: cs.onSurface,
                 ),
               ),
             ),
@@ -1035,26 +1431,28 @@ class _RemoteScreenState extends State<RemoteScreen> {
             right: 4,
             child: _HoldRepeatControl(
               semanticLabel: 'D-pad Right',
+              highlightColor: cs.primary.withValues(alpha: 0.14),
               onTrigger: () => _sendKey('DpadRight'),
               borderRadius: BorderRadius.circular(28),
-              child: const Padding(
-                padding: EdgeInsets.all(8),
+              child: Padding(
+                padding: const EdgeInsets.all(8),
                 child: Icon(
                   Icons.keyboard_arrow_right_rounded,
-                  size: 34,
-                  color: Color(0xFF3A0B00),
+                  size: 32,
+                  color: cs.onSurface,
                 ),
               ),
             ),
           ),
           SizedBox(
-            width: 76,
-            height: 76,
+            width: okSize,
+            height: okSize,
             child: FilledButton(
               style: FilledButton.styleFrom(
-                backgroundColor: const Color(0xFFA63B1F),
-                foregroundColor: Colors.white,
+                backgroundColor: cs.primary,
+                foregroundColor: cs.onPrimary,
                 shape: const CircleBorder(),
+                padding: EdgeInsets.zero,
               ),
               onPressed: () => _sendKey('DpadCenter'),
               onLongPress: () => _sendKey('DpadCenter', longPress: true),
@@ -1069,18 +1467,16 @@ class _RemoteScreenState extends State<RemoteScreen> {
     );
   }
 
-  Widget _buildVoiceSearchPanel() {
+  Widget _buildVoiceSearchPanel(ColorScheme cs) {
     final qText = _voiceQueryCtrl.text;
     final normLevel = ((_voiceRmsDb + 58.0) / 48.0).clamp(0.0, 1.0);
     return Container(
       padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
       decoration: BoxDecoration(
-        color: const Color(0xFF2B1710),
+        color: cs.cardSurface,
         borderRadius: BorderRadius.circular(26),
         border: Border.all(
-          color: _voiceListening
-              ? const Color(0xFFA63B1F)
-              : const Color(0xFF4B2E24),
+          color: _voiceListening ? cs.primary : cs.cardBorder,
           width: 1.5,
         ),
       ),
@@ -1096,13 +1492,13 @@ class _RemoteScreenState extends State<RemoteScreen> {
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
                   color: _voiceListening
-                      ? Color.lerp(const Color(0xFFA63B1F),
-                          const Color(0xFFFFDBD0), normLevel * 0.45)
-                      : const Color(0xFF4B2E24),
+                      ? Color.lerp(
+                          cs.primary, cs.primaryContainer, normLevel * 0.45)
+                      : cs.primaryContainer,
                 ),
                 child: Icon(
                   _voiceListening ? Icons.graphic_eq_rounded : Icons.mic_rounded,
-                  color: Colors.white,
+                  color: _voiceListening ? cs.onPrimary : cs.onPrimaryContainer,
                   size: 18,
                 ),
               ),
@@ -1117,20 +1513,20 @@ class _RemoteScreenState extends State<RemoteScreen> {
                               ? 'Listening via PC Mic...'
                               : 'Speak into Phone Mic...')
                           : 'TV Voice Search',
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 14,
                         fontWeight: FontWeight.w800,
-                        color: Color(0xFFFFF8F5),
+                        color: cs.onSurface,
                       ),
                     ),
                     Text(
                       _voiceMicMode == 'auto'
                           ? 'Closest mic active · searches current TV app'
                           : 'Mic: ${_voiceMicMode.toUpperCase()}',
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.w600,
-                        color: Color(0xFFE6BFB3),
+                        color: cs.onSurfaceVariant,
                       ),
                     ),
                   ],
@@ -1139,7 +1535,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
               IconButton(
                 tooltip: 'Close Voice Search',
                 visualDensity: VisualDensity.compact,
-                color: const Color(0xFFFFDBD0),
+                color: cs.onSurface,
                 onPressed: () {
                   _stopVoiceCapture();
                   setState(() => _voicePanelOpen = false);
@@ -1165,13 +1561,13 @@ class _RemoteScreenState extends State<RemoteScreen> {
                       fontSize: 11,
                       fontWeight: FontWeight.w800,
                       color: _voiceMicMode == m.$1
-                          ? const Color(0xFF3A0B00)
-                          : const Color(0xFFFFDBD0),
+                          ? cs.onPrimaryContainer
+                          : cs.onSurface,
                     ),
                   ),
                   selected: _voiceMicMode == m.$1,
-                  selectedColor: const Color(0xFFFFDBD0),
-                  backgroundColor: const Color(0xFF3F231A),
+                  selectedColor: cs.primaryContainer,
+                  backgroundColor: cs.surfaceContainerHighest,
                   side: BorderSide.none,
                   visualDensity: VisualDensity.compact,
                   onSelected: (_) {
@@ -1201,13 +1597,13 @@ class _RemoteScreenState extends State<RemoteScreen> {
                         fontSize: 11,
                         fontWeight: FontWeight.w800,
                         color: _voiceLang == l.$1
-                            ? Colors.white
-                            : const Color(0xFFE6BFB3),
+                            ? cs.onPrimary
+                            : cs.onSurfaceVariant,
                       ),
                     ),
                     selected: _voiceLang == l.$1,
-                    selectedColor: const Color(0xFFA63B1F),
-                    backgroundColor: const Color(0xFF3F231A),
+                    selectedColor: cs.primary,
+                    backgroundColor: cs.surfaceContainerHighest,
                     side: BorderSide.none,
                     visualDensity: VisualDensity.compact,
                     onSelected: (_) => setState(() => _voiceLang = l.$1),
@@ -1219,10 +1615,10 @@ class _RemoteScreenState extends State<RemoteScreen> {
             const SizedBox(height: 8),
             Text(
               _voiceError!,
-              style: const TextStyle(
+              style: TextStyle(
                 fontSize: 12,
                 fontWeight: FontWeight.w700,
-                color: Color(0xFFFFB4A2),
+                color: cs.error,
               ),
             ),
           ],
@@ -1235,19 +1631,19 @@ class _RemoteScreenState extends State<RemoteScreen> {
                   textDirection: _looksRtl(qText)
                       ? TextDirection.rtl
                       : TextDirection.ltr,
-                  style: const TextStyle(
-                    color: Color(0xFFFFF8F5),
+                  style: TextStyle(
+                    color: cs.onSurface,
                     fontSize: 14,
                     fontWeight: FontWeight.w700,
                   ),
                   decoration: InputDecoration(
                     hintText: 'Say or type what to search on TV...',
-                    hintStyle: const TextStyle(
-                      color: Color(0xFFB58E82),
+                    hintStyle: TextStyle(
+                      color: cs.onSurfaceVariant,
                       fontSize: 13,
                     ),
                     filled: true,
-                    fillColor: const Color(0xFF3F231A),
+                    fillColor: cs.surfaceContainerHighest,
                     isDense: true,
                     contentPadding: const EdgeInsets.symmetric(
                       horizontal: 14,
@@ -1256,6 +1652,14 @@ class _RemoteScreenState extends State<RemoteScreen> {
                     border: OutlineInputBorder(
                       borderRadius: BorderRadius.circular(18),
                       borderSide: BorderSide.none,
+                    ),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(18),
+                      borderSide: BorderSide.none,
+                    ),
+                    focusedBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(18),
+                      borderSide: BorderSide(color: cs.primary, width: 1.5),
                     ),
                   ),
                   onChanged: (_) => setState(() {}),
@@ -1269,12 +1673,10 @@ class _RemoteScreenState extends State<RemoteScreen> {
                     ? _stopVoiceCapture
                     : _startVoiceCapture,
                 style: FilledButton.styleFrom(
-                  backgroundColor: _voiceListening
-                      ? const Color(0xFFA63B1F)
-                      : const Color(0xFFFFDBD0),
-                  foregroundColor: _voiceListening
-                      ? Colors.white
-                      : const Color(0xFF3A0B00),
+                  backgroundColor:
+                      _voiceListening ? cs.primary : cs.primaryContainer,
+                  foregroundColor:
+                      _voiceListening ? cs.onPrimary : cs.onPrimaryContainer,
                   padding:
                       const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
                   shape: RoundedRectangleBorder(
@@ -1292,10 +1694,10 @@ class _RemoteScreenState extends State<RemoteScreen> {
                     ? null
                     : () => _submitVoiceSearchQuery(qText),
                 style: FilledButton.styleFrom(
-                  backgroundColor: const Color(0xFFFFDBD0),
-                  foregroundColor: const Color(0xFF3A0B00),
-                  disabledBackgroundColor: const Color(0xFF4B2E24),
-                  disabledForegroundColor: const Color(0xFF9C7B70),
+                  backgroundColor: cs.primaryContainer,
+                  foregroundColor: cs.onPrimaryContainer,
+                  disabledBackgroundColor: cs.surfaceContainerHighest,
+                  disabledForegroundColor: cs.onSurfaceVariant,
                   padding:
                       const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
                   shape: RoundedRectangleBorder(
@@ -1311,276 +1713,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
     );
   }
 
-  Widget _buildSmartVolumeBar() {
-    final media = widget.tvMedia;
-    final serverMuted = media?['muted'] == true;
-    final effectiveMuted = _localMuted ?? serverMuted;
-    final rawVol = (media?['volume'] as num?)?.toDouble();
-    final displayVol = _draggingVolume ?? rawVol;
-    final sliderVal = (displayVol ?? 0.0).clamp(0.0, 1.0);
-    final pctLabel =
-        displayVol != null ? '${(displayVol.clamp(0.0, 1.0) * 100).round()}%' : '--%';
-
-    return Container(
-      key: const Key('smart_volume_bar'),
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(24),
-        boxShadow: [
-          BoxShadow(
-            color: const Color(0xFF3A0B00).withValues(alpha: 0.06),
-            blurRadius: 12,
-            offset: const Offset(0, 4),
-          ),
-        ],
-      ),
-      child: Row(
-        children: [
-          Material(
-            color: effectiveMuted
-                ? const Color(0xFFA63B1F)
-                : const Color(0xFFFFF1EC),
-            shape: const CircleBorder(),
-            child: InkWell(
-              key: const Key('smart_vol_mute'),
-              customBorder: const CircleBorder(),
-              onTap: () {
-                setState(() => _localMuted = !effectiveMuted);
-                _sendMedia('volume_mute');
-              },
-              child: Padding(
-                padding: const EdgeInsets.all(10),
-                child: Icon(
-                  effectiveMuted
-                      ? Icons.volume_off_rounded
-                      : Icons.volume_up_rounded,
-                  size: 20,
-                  color: effectiveMuted
-                      ? Colors.white
-                      : const Color(0xFF3A0B00),
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(width: 6),
-          _SmartVolumeStepButton(
-            buttonKey: const Key('smart_vol_down'),
-            semanticLabel: 'Volume Step Down',
-            icon: Icons.remove_rounded,
-            onStep: () => _sendMedia('volume_down'),
-          ),
-          Expanded(
-            child: SliderTheme(
-              data: SliderTheme.of(context).copyWith(
-                activeTrackColor: const Color(0xFFA63B1F),
-                inactiveTrackColor: const Color(0xFFFFDBD0),
-                thumbColor: const Color(0xFF3A0B00),
-                overlayColor: const Color(0x22A63B1F),
-                trackHeight: 4,
-                thumbShape:
-                    const RoundSliderThumbShape(enabledThumbRadius: 8),
-              ),
-              child: Slider(
-                key: const Key('smart_vol_slider'),
-                value: sliderVal,
-                onChanged: _onSmartVolumeChanged,
-                onChangeEnd: _onSmartVolumeChangeEnd,
-              ),
-            ),
-          ),
-          _SmartVolumeStepButton(
-            buttonKey: const Key('smart_vol_up'),
-            semanticLabel: 'Volume Step Up',
-            icon: Icons.add_rounded,
-            onStep: () => _sendMedia('volume_up'),
-          ),
-          const SizedBox(width: 6),
-          SizedBox(
-            width: 38,
-            child: Text(
-              pctLabel,
-              key: const Key('smart_vol_label'),
-              textAlign: TextAlign.end,
-              style: const TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w800,
-                color: Color(0xFF3A0B00),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildTvMediaCard(Map<String, dynamic> media) {
-    final status = (media['status'] as String?) ?? 'stopped';
-    final player = (media['player'] as String?) ?? 'Android TV';
-    final title = (media['title'] as String?) ?? '';
-    final artist = (media['artist'] as String?) ?? '';
-    final album = (media['album'] as String?) ?? '';
-    final posStr = _formatPosMs((media['position_ms'] as num?)?.toInt());
-    final active = status != 'stopped' && title.isNotEmpty;
-    final playing = status == 'playing';
-
-    final subtitleParts = <String>[
-      if (artist.isNotEmpty) artist,
-      if (album.isNotEmpty) album,
-    ];
-
-    return Container(
-      padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
-      decoration: BoxDecoration(
-        color: const Color(0xFF2B1710),
-        borderRadius: BorderRadius.circular(26),
-        boxShadow: [
-          BoxShadow(
-            color: const Color(0xFF2B1710).withValues(alpha: 0.14),
-            blurRadius: 16,
-            offset: const Offset(0, 6),
-          ),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (active) ...[
-            Row(
-              children: [
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: playing
-                        ? const Color(0xFFA63B1F)
-                        : const Color(0xFF4B2E24),
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                  child: Text(
-                    playing ? 'PLAYING' : 'PAUSED',
-                    style: const TextStyle(
-                      fontSize: 10,
-                      fontWeight: FontWeight.w900,
-                      letterSpacing: 0.5,
-                      color: Colors.white,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    posStr.isNotEmpty ? '$player · $posStr' : player,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
-                      color: Color(0xFFFFDBD0),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Text(
-              title,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              textDirection:
-                  _looksRtl(title) ? TextDirection.rtl : TextDirection.ltr,
-              style: const TextStyle(
-                fontSize: 15,
-                fontWeight: FontWeight.w800,
-                height: 1.25,
-                color: Color(0xFFFFF8F5),
-              ),
-            ),
-            if (subtitleParts.isNotEmpty) ...[
-              const SizedBox(height: 3),
-              Text(
-                subtitleParts.join(' · '),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                textDirection: _looksRtl(subtitleParts.first)
-                    ? TextDirection.rtl
-                    : TextDirection.ltr,
-                style: const TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                  color: Color(0xFFE6BFB3),
-                ),
-              ),
-            ],
-            const SizedBox(height: 10),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                IconButton(
-                  tooltip: 'Previous',
-                  visualDensity: VisualDensity.compact,
-                  color: const Color(0xFFFFDBD0),
-                  onPressed: () => _sendMedia('previous'),
-                  icon: const Icon(Icons.skip_previous_rounded),
-                ),
-                _HoldRepeatControl(
-                  semanticLabel: 'TV Rewind',
-                  onTrigger: () => _sendMedia('rewind'),
-                  highlightColor: const Color(0x33FFCDBD),
-                  borderRadius: BorderRadius.circular(20),
-                  child: const Padding(
-                    padding: EdgeInsets.all(8),
-                    child: Icon(Icons.fast_rewind_rounded,
-                        color: Color(0xFFFFDBD0)),
-                  ),
-                ),
-                FilledButton(
-                  onPressed: () => _sendMedia('play_pause'),
-                  style: FilledButton.styleFrom(
-                    backgroundColor: const Color(0xFFFFDBD0),
-                    foregroundColor: const Color(0xFF3A0B00),
-                    shape: const CircleBorder(),
-                    padding: const EdgeInsets.all(12),
-                  ),
-                  child: Icon(
-                    playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                    size: 24,
-                  ),
-                ),
-                _HoldRepeatControl(
-                  semanticLabel: 'TV Fast Forward',
-                  onTrigger: () => _sendMedia('fast_forward'),
-                  highlightColor: const Color(0x33FFCDBD),
-                  borderRadius: BorderRadius.circular(20),
-                  child: const Padding(
-                    padding: EdgeInsets.all(8),
-                    child: Icon(Icons.fast_forward_rounded,
-                        color: Color(0xFFFFDBD0)),
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Next',
-                  visualDensity: VisualDensity.compact,
-                  color: const Color(0xFFFFDBD0),
-                  onPressed: () => _sendMedia('next'),
-                  icon: const Icon(Icons.skip_next_rounded),
-                ),
-                IconButton(
-                  tooltip: 'Stop',
-                  visualDensity: VisualDensity.compact,
-                  color: const Color(0xFFE6BFB3),
-                  onPressed: () => _sendMedia('stop'),
-                  icon: const Icon(Icons.stop_rounded),
-                ),
-              ],
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-
-  Widget _buildNumpad() {
+  Widget _buildNumpad(ColorScheme cs) {
     final rows = [
       [('1', 'Num1'), ('2', 'Num2'), ('3', 'Num3')],
       [('4', 'Num4'), ('5', 'Num5'), ('6', 'Num6')],
@@ -1591,8 +1724,9 @@ class _RemoteScreenState extends State<RemoteScreen> {
     return Container(
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
-        color: Colors.white,
+        color: cs.cardSurface,
         borderRadius: BorderRadius.circular(30),
+        border: Border.all(color: cs.cardBorder),
       ),
       child: Column(
         children: rows
@@ -1607,9 +1741,10 @@ class _RemoteScreenState extends State<RemoteScreen> {
                             padding: const EdgeInsets.symmetric(horizontal: 4),
                             child: FilledButton(
                               style: FilledButton.styleFrom(
-                                backgroundColor: const Color(0xFFFFF1EC),
-                                foregroundColor: const Color(0xFF3A0B00),
-                                padding: const EdgeInsets.symmetric(vertical: 14),
+                                backgroundColor: cs.elevatedControl,
+                                foregroundColor: cs.onSurface,
+                                padding:
+                                    const EdgeInsets.symmetric(vertical: 14),
                                 shape: RoundedRectangleBorder(
                                   borderRadius: BorderRadius.circular(18),
                                 ),
@@ -1643,13 +1778,16 @@ class _HoldRepeatControl extends StatefulWidget {
   final String? semanticLabel;
   final BorderRadius borderRadius;
   final Color highlightColor;
+  final Duration repeatInterval;
 
   const _HoldRepeatControl({
+    super.key,
     required this.child,
     required this.onTrigger,
     this.semanticLabel,
     this.borderRadius = const BorderRadius.all(Radius.circular(24)),
     this.highlightColor = const Color(0x1FA63B1F),
+    this.repeatInterval = const Duration(milliseconds: 105),
   });
 
   @override
@@ -1667,7 +1805,7 @@ class _HoldRepeatControlState extends State<_HoldRepeatControl> {
     widget.onTrigger();
     _delayTimer = Timer(const Duration(milliseconds: 300), () {
       if (!mounted || !_held) return;
-      _repeatTimer = Timer.periodic(const Duration(milliseconds: 105), (_) {
+      _repeatTimer = Timer.periodic(widget.repeatInterval, (_) {
         if (!mounted || !_held) return;
         HapticFeedback.selectionClick();
         widget.onTrigger();
@@ -1712,77 +1850,6 @@ class _HoldRepeatControlState extends State<_HoldRepeatControl> {
             borderRadius: widget.borderRadius,
           ),
           child: widget.child,
-        ),
-      ),
-    );
-  }
-}
-
-class _SmartVolumeStepButton extends StatefulWidget {
-  final Key buttonKey;
-  final String semanticLabel;
-  final IconData icon;
-  final VoidCallback onStep;
-
-  const _SmartVolumeStepButton({
-    required this.buttonKey,
-    required this.semanticLabel,
-    required this.icon,
-    required this.onStep,
-  });
-
-  @override
-  State<_SmartVolumeStepButton> createState() => _SmartVolumeStepButtonState();
-}
-
-class _SmartVolumeStepButtonState extends State<_SmartVolumeStepButton> {
-  Timer? _longPressTimer;
-
-  void _stopRepeat() {
-    _longPressTimer?.cancel();
-    _longPressTimer = null;
-  }
-
-  @override
-  void dispose() {
-    _stopRepeat();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Semantics(
-      button: true,
-      label: widget.semanticLabel,
-      child: Material(
-        color: const Color(0xFFFFF1EC),
-        shape: const CircleBorder(),
-        child: GestureDetector(
-          key: widget.buttonKey,
-          behavior: HitTestBehavior.opaque,
-          onTap: widget.onStep,
-          onLongPressStart: (_) {
-            _stopRepeat();
-            widget.onStep();
-            _longPressTimer = Timer.periodic(
-              const Duration(milliseconds: 120),
-              (_) {
-                if (!mounted) return;
-                HapticFeedback.selectionClick();
-                widget.onStep();
-              },
-            );
-          },
-          onLongPressEnd: (_) => _stopRepeat(),
-          onLongPressCancel: _stopRepeat,
-          child: Padding(
-            padding: const EdgeInsets.all(8),
-            child: Icon(
-              widget.icon,
-              size: 18,
-              color: const Color(0xFF3A0B00),
-            ),
-          ),
         ),
       ),
     );

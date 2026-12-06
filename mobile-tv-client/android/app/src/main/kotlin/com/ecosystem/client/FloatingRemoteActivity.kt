@@ -9,6 +9,7 @@ import android.widget.Button
 import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.SeekBar
+import android.widget.Toast
 
 /**
  * Dialog-themed quick mini-remote overlay opened from `QuickRemoteTileService`.
@@ -17,12 +18,47 @@ import android.widget.SeekBar
 class FloatingRemoteActivity : Activity() {
     private var activeTarget: String = "tv"
     private var lastVolumeSendMs: Long = 0L
+    private var lastOfflineToastMs: Long = 0L
+
+    private fun dispatchMedia(action: String, volume: Float? = null) {
+        val ok = EcosystemClipboardService.sendMediaControl(
+            this,
+            action,
+            volume = volume,
+            target = activeTarget
+        )
+        if (!ok) handleOfflineCommand()
+    }
+
+    private fun dispatchKey(key: String) {
+        val ok = EcosystemClipboardService.sendKeyAction(
+            this,
+            key,
+            target = activeTarget
+        )
+        if (!ok) handleOfflineCommand()
+    }
+
+    private fun handleOfflineCommand() {
+        EcosystemClipboardService.ensureConnected(this)
+        val now = System.currentTimeMillis()
+        if (now - lastOfflineToastMs >= 2000L) {
+            lastOfflineToastMs = now
+            Toast.makeText(
+                this,
+                "Reconnecting to Ecosystem — tap again",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestWindowFeature(Window.FEATURE_NO_TITLE)
+        window?.setBackgroundDrawableResource(android.R.color.transparent)
         setFinishOnTouchOutside(true)
         setContentView(R.layout.activity_floating_remote)
+        EcosystemClipboardService.ensureConnected(this)
 
         val savedTarget = EcosystemClipboardService.getActiveRemoteTarget(this)
         activeTarget = if (savedTarget == "pc" && !EcosystemClipboardService.hasAuthenticatedPeer("tv")) {
@@ -49,23 +85,23 @@ class FloatingRemoteActivity : Activity() {
         }
 
         findViewById<ImageButton>(R.id.floating_btn_prev).setOnClickListener {
-            EcosystemClipboardService.sendMediaControl(this, "previous", target = activeTarget)
+            dispatchMedia("previous")
         }
         findViewById<ImageButton>(R.id.floating_btn_play_pause).setOnClickListener {
-            EcosystemClipboardService.sendMediaControl(this, "play_pause", target = activeTarget)
+            dispatchMedia("play_pause")
         }
         findViewById<ImageButton>(R.id.floating_btn_next).setOnClickListener {
-            EcosystemClipboardService.sendMediaControl(this, "next", target = activeTarget)
+            dispatchMedia("next")
         }
 
         findViewById<Button>(R.id.floating_btn_mute).setOnClickListener {
-            EcosystemClipboardService.sendMediaControl(this, "volume_mute", target = activeTarget)
+            dispatchMedia("volume_mute")
         }
         findViewById<Button>(R.id.floating_btn_vol_down).setOnClickListener {
-            EcosystemClipboardService.sendMediaControl(this, "volume_down", target = activeTarget)
+            dispatchMedia("volume_down")
         }
         findViewById<Button>(R.id.floating_btn_vol_up).setOnClickListener {
-            EcosystemClipboardService.sendMediaControl(this, "volume_up", target = activeTarget)
+            dispatchMedia("volume_up")
         }
 
         findViewById<SeekBar>(R.id.floating_seek_volume).setOnSeekBarChangeListener(
@@ -75,12 +111,7 @@ class FloatingRemoteActivity : Activity() {
                     val now = System.currentTimeMillis()
                     if (now - lastVolumeSendMs >= 100L) {
                         lastVolumeSendMs = now
-                        EcosystemClipboardService.sendMediaControl(
-                            this@FloatingRemoteActivity,
-                            "set_volume",
-                            volume = progress / 100f,
-                            target = activeTarget
-                        )
+                        dispatchMedia("set_volume", volume = progress / 100f)
                     }
                 }
 
@@ -89,41 +120,38 @@ class FloatingRemoteActivity : Activity() {
                 override fun onStopTrackingTouch(seekBar: SeekBar?) {
                     val p = seekBar?.progress ?: return
                     lastVolumeSendMs = System.currentTimeMillis()
-                    EcosystemClipboardService.sendMediaControl(
-                        this@FloatingRemoteActivity,
-                        "set_volume",
-                        volume = p / 100f,
-                        target = activeTarget
-                    )
+                    dispatchMedia("set_volume", volume = p / 100f)
                 }
             }
         )
 
         findViewById<Button>(R.id.floating_btn_up).setOnClickListener {
-            EcosystemClipboardService.sendKeyAction(this, "DpadUp", target = activeTarget)
+            dispatchKey("DpadUp")
         }
         findViewById<Button>(R.id.floating_btn_down).setOnClickListener {
-            EcosystemClipboardService.sendKeyAction(this, "DpadDown", target = activeTarget)
+            dispatchKey("DpadDown")
         }
         findViewById<Button>(R.id.floating_btn_left).setOnClickListener {
-            EcosystemClipboardService.sendKeyAction(this, "DpadLeft", target = activeTarget)
+            dispatchKey("DpadLeft")
         }
         findViewById<Button>(R.id.floating_btn_right).setOnClickListener {
-            EcosystemClipboardService.sendKeyAction(this, "DpadRight", target = activeTarget)
+            dispatchKey("DpadRight")
         }
         findViewById<Button>(R.id.floating_btn_ok).setOnClickListener {
-            EcosystemClipboardService.sendKeyAction(this, "DpadCenter", target = activeTarget)
+            dispatchKey("DpadCenter")
         }
         findViewById<Button>(R.id.floating_btn_back).setOnClickListener {
-            EcosystemClipboardService.sendKeyAction(this, "Back", target = activeTarget)
+            dispatchKey("Back")
         }
         findViewById<Button>(R.id.floating_btn_home).setOnClickListener {
-            EcosystemClipboardService.sendKeyAction(this, "Home", target = activeTarget)
+            dispatchKey("Home")
         }
 
         findViewById<Button>(R.id.floating_btn_open_app).setOnClickListener {
             val openMain = Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP
                 putExtra(
                     MainActivity.EXTRA_LAUNCH_ACTION,
                     if (activeTarget == "tv") "remote" else "touchpad"

@@ -213,11 +213,12 @@ class _SidecarScreenState extends State<SidecarScreen> {
   }
 
   Future<void> _openKeyboardSheet() async {
+    final cs = Theme.of(context).colorScheme;
     final ctrl = TextEditingController();
     await showModalBottomSheet(
       context: context,
       isScrollControlled: true,
-      backgroundColor: const Color(0xFF1F191C),
+      backgroundColor: cs.surfaceContainerLow,
       builder: (ctx) => Padding(
         padding: EdgeInsets.only(
           left: 16,
@@ -231,11 +232,11 @@ class _SidecarScreenState extends State<SidecarScreen> {
               child: TextField(
                 controller: ctrl,
                 autofocus: true,
-                style: const TextStyle(color: Colors.white),
-                decoration: const InputDecoration(
+                style: TextStyle(color: cs.onSurface),
+                decoration: InputDecoration(
                   hintText: 'Type text directly to PC...',
-                  hintStyle: TextStyle(color: Colors.white54),
-                  border: OutlineInputBorder(),
+                  hintStyle: TextStyle(color: cs.onSurfaceVariant),
+                  border: const OutlineInputBorder(),
                 ),
                 onSubmitted: (val) {
                   if (val.isNotEmpty) {
@@ -284,11 +285,12 @@ class _SidecarScreenState extends State<SidecarScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
     return Scaffold(
-      backgroundColor: const Color(0xFF141115),
+      backgroundColor: Colors.black,
       appBar: AppBar(
-        backgroundColor: const Color(0xFF1F191C),
-        foregroundColor: Colors.white,
+        backgroundColor: cs.surfaceContainerHigh,
+        foregroundColor: cs.onSurface,
         title: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -298,7 +300,7 @@ class _SidecarScreenState extends State<SidecarScreen> {
             ),
             Text(
               '$_status · 2-finger scroll · Hold = Right-click',
-              style: const TextStyle(fontSize: 11, color: Color(0xFFFFCDBD)),
+              style: TextStyle(fontSize: 11, color: cs.primary),
             ),
           ],
         ),
@@ -308,7 +310,7 @@ class _SidecarScreenState extends State<SidecarScreen> {
               tooltip: _audioSynced ? 'Mute Sidecar Audio' : 'Sync PC Audio',
               icon: Icon(
                 _audioSynced ? Icons.volume_up_rounded : Icons.volume_off_rounded,
-                color: _audioSynced ? const Color(0xFF9BE7C4) : Colors.white70,
+                color: _audioSynced ? cs.primary : cs.onSurfaceVariant,
               ),
               onPressed: _toggleAudioSync,
             ),
@@ -368,7 +370,7 @@ class _SidecarScreenState extends State<SidecarScreen> {
               : Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const CircularProgressIndicator(color: Color(0xFFA63B1F)),
+                    CircularProgressIndicator(color: cs.primary),
                     const SizedBox(height: 16),
                     Text(
                       _status,

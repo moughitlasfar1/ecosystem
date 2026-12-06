@@ -1,27 +1,58 @@
 :root {
   color-scheme: light;
-  /* Material 3 Expressive — Periwinkle Indigo, Warm Coral & Deep Teal */
-  --m3-canvas: #e9e8ff;
-  --m3-ink: #1b1b24;
-  --m3-ink-muted: #4a4870;
-  --m3-outline: #6e6c85;
-  --m3-surface: #ffffff;
-  --m3-surface-soft: #f5f4ff;
+  /* Material 3 Expressive Dynamic Tokens (overridden dynamically by src/lib/theme.ts) */
+  --md-sys-color-primary: #3f43b0;
+  --md-sys-color-on-primary: #ffffff;
+  --md-sys-color-primary-container: #d6d6fa;
+  --md-sys-color-on-primary-container: #0a0c6b;
+  --md-sys-color-secondary: #00696b;
+  --md-sys-color-on-secondary: #ffffff;
+  --md-sys-color-secondary-container: #bdf0f1;
+  --md-sys-color-on-secondary-container: #002021;
+  --md-sys-color-tertiary: #a63b1f;
+  --md-sys-color-on-tertiary: #ffffff;
+  --md-sys-color-tertiary-container: #ffdbd0;
+  --md-sys-color-on-tertiary-container: #3a0b00;
+  --md-sys-color-surface: #e9e8ff;
+  --md-sys-color-surface-container-lowest: #ffffff;
+  --md-sys-color-surface-container-low: #f5f4ff;
+  --md-sys-color-surface-container: #efedff;
+  --md-sys-color-surface-container-high: #e0e0ff;
+  --md-sys-color-surface-container-highest: #d6d6fa;
+  --md-sys-color-on-surface: #1b1b24;
+  --md-sys-color-on-surface-variant: #4a4870;
+  --md-sys-color-outline: #6e6c85;
+  --md-sys-color-outline-variant: #c7c4dc;
+  --md-sys-color-inverse-surface: #2f2f3c;
+  --md-sys-color-inverse-on-surface: #f4f2ff;
+  --md-sys-color-error: #ba1a1a;
+  --md-sys-color-on-error: #ffffff;
+  --md-sys-color-error-container: #ffdad6;
+  --md-sys-color-on-error-container: #410002;
 
-  --m3-primary: #3f43b0;
-  --m3-primary-container: #d6d6fa;
-  --m3-on-primary-container: #0a0c6b;
-  --m3-primary-soft: #e0e0ff;
+  /* Semantic Expressive Aliases */
+  --m3-canvas: var(--md-sys-color-surface);
+  --m3-ink: var(--md-sys-color-on-surface);
+  --m3-ink-muted: var(--md-sys-color-on-surface-variant);
+  --m3-outline: var(--md-sys-color-outline);
+  --m3-surface: var(--md-sys-color-surface-container-lowest);
+  --m3-surface-soft: var(--md-sys-color-surface-container-low);
+  --m3-card-border: color-mix(in srgb, var(--md-sys-color-outline-variant) 40%, transparent);
 
-  --m3-coral: #a63b1f;
-  --m3-coral-container: #ffdbd0;
-  --m3-on-coral-container: #3a0b00;
-  --m3-coral-muted: #6b2a14;
+  --m3-primary: var(--md-sys-color-primary);
+  --m3-primary-container: var(--md-sys-color-primary-container);
+  --m3-on-primary-container: var(--md-sys-color-on-primary-container);
+  --m3-primary-soft: var(--md-sys-color-surface-container-high);
 
-  --m3-teal: #00696b;
-  --m3-teal-container: #bdf0f1;
-  --m3-on-teal-container: #002021;
-  --m3-teal-muted: #00383a;
+  --m3-coral: var(--md-sys-color-tertiary);
+  --m3-coral-container: var(--md-sys-color-tertiary-container);
+  --m3-on-coral-container: var(--md-sys-color-on-tertiary-container);
+  --m3-coral-muted: var(--md-sys-color-on-tertiary-container);
+
+  --m3-teal: var(--md-sys-color-secondary);
+  --m3-teal-container: var(--md-sys-color-secondary-container);
+  --m3-on-teal-container: var(--md-sys-color-on-secondary-container);
+  --m3-teal-muted: var(--md-sys-color-on-secondary-container);
 
   --m3-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
   --m3-ease: cubic-bezier(0.2, 0, 0, 1);
@@ -39,6 +70,7 @@ body {
   color: var(--m3-ink);
   font-family: 'Figtree', 'Plus Jakarta Sans', 'Google Sans', 'Inter', system-ui, -apple-system, sans-serif;
   -webkit-font-smoothing: antialiased;
+  transition: background-color 220ms var(--m3-ease), color 220ms var(--m3-ease);
 }
 
 button,

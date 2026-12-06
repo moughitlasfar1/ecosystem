@@ -1,6 +1,5 @@
 package com.ecosystem.client
 
-import android.app.PendingIntent
 import android.content.Intent
 import android.os.Build
 import android.service.quicksettings.Tile
@@ -12,11 +11,13 @@ class SendClipboardTileService : TileService() {
 
     override fun onStartListening() {
         super.onStartListening()
+        val online = EcosystemClipboardService.hasAuthenticatedPeer() ||
+            MainActivity.platformChannel != null
         qsTile?.apply {
-            state = Tile.STATE_ACTIVE
+            state = if (online) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
             label = "Send Clipboard"
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                subtitle = "Ecosystem PC"
+                subtitle = if (online) "Tap to push" else "Open Hub"
             }
             updateTile()
         }
@@ -24,17 +25,16 @@ class SendClipboardTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
+        EcosystemClipboardService.ensureConnected(this)
         val intent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            action = "com.ecosystem.client.TILE_SEND_CLIPBOARD"
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra(MainActivity.EXTRA_LAUNCH_ACTION, "send_clipboard")
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val pi = PendingIntent.getActivity(
-                this,
-                8941,
-                intent,
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-            )
+            val pi = MainActivity.createBalSafeActivityPendingIntent(this, 8941, intent)
             startActivityAndCollapse(pi)
         } else {
             @Suppress("DEPRECATION")

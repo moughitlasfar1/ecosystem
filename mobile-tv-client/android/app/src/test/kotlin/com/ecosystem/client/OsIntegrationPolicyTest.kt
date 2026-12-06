@@ -96,4 +96,15 @@ class OsIntegrationPolicyTest {
         assertTrue(tvVol.contains("\"volume\":0.4200"))
         assertTrue(tvVol.contains("\"muted\":false"))
     }
+
+    @Test
+    fun widgetPolicyFormatsPlaybackVolumeAndTogglesTargets() {
+        assertEquals("tv", WidgetPolicy.toggleTarget("pc"))
+        assertEquals("pc", WidgetPolicy.toggleTarget("tv"))
+        assertEquals("Playing · Midnight City", WidgetPolicy.formatPlaybackLabel("playing", "Midnight City", "pc"))
+        assertEquals("Paused · YouTube", WidgetPolicy.formatPlaybackLabel("paused", "YouTube", "tv"))
+        assertEquals("Idle · TV", WidgetPolicy.formatPlaybackLabel("stopped", "", "tv"))
+        assertEquals("TV · 42%", WidgetPolicy.formatVolumeLabel("tv", 42))
+        assertEquals("VOL · PC", WidgetPolicy.formatVolumeLabel("pc", null))
+    }
 }

@@ -279,6 +279,15 @@ export interface SharedFileEntry {
   path: string;
 }
 
+export interface ThemeSyncState {
+  seed: number;
+  mode: 'light' | 'dark' | 'system' | string;
+  use_dynamic_color?: boolean | null;
+  preset_id?: string | null;
+  updated_at: number;
+  source_device_id: string;
+}
+
 export interface HubStatus {
   device_id: string;
   device_name: string;
@@ -317,4 +326,5 @@ export interface HubStatus {
   connected_peer_ids?: string[];
   active_transfers?: TransferSummary[];
   pending_transfers?: PendingTransferPrompt[];
+  theme_state?: ThemeSyncState | null;
 }

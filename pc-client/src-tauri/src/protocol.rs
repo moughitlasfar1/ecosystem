@@ -39,6 +39,7 @@ pub const DEFAULT_PC_CAPS: &[&str] = &[
     "quick_actions",
     "storage_browser",
     "telemetry",
+    "theme_sync",
     "trust_circle",
     "tv_adb",
     "tv_voice_search",
@@ -569,6 +570,16 @@ pub enum EcosystemEvent {
         message: Option<String>,
     },
 
+    #[serde(rename = "theme_sync")]
+    ThemeSync {
+        seed: u32,
+        mode: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        use_dynamic_color: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        preset_id: Option<String>,
+    },
+
     #[serde(rename = "error")]
     Error {
         code: String,
@@ -810,6 +821,32 @@ mod tests {
                 assert_eq!(supported_range.as_deref(), Some(SUPPORTED_PROTOCOL_RANGE));
             }
             other => panic!("expected Error event, got {:?}", other),
+        }
+
+        let theme_env = WireEnvelope::new(
+            "phone-1",
+            EcosystemEvent::ThemeSync {
+                seed: 4287737380,
+                mode: "dark".to_string(),
+                use_dynamic_color: Some(false),
+                preset_id: Some("cyber_lime".to_string()),
+            },
+        );
+        let theme_json = serde_json::to_string(&theme_env).unwrap();
+        let theme_dec: WireEnvelope = serde_json::from_str(&theme_json).unwrap();
+        match theme_dec.event {
+            EcosystemEvent::ThemeSync {
+                seed,
+                mode,
+                use_dynamic_color,
+                preset_id,
+            } => {
+                assert_eq!(seed, 4287737380);
+                assert_eq!(mode, "dark");
+                assert_eq!(use_dynamic_color, Some(false));
+                assert_eq!(preset_id.as_deref(), Some("cyber_lime"));
+            }
+            other => panic!("expected ThemeSync event, got {:?}", other),
         }
     }
 }

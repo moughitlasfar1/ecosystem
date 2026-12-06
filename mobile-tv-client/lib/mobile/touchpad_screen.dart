@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../core/protocol.dart';
+import '../core/theme_manager.dart';
 import '../core/ws_client.dart';
 
 /// Material 3 Expressive Phone Trackpad matching Phone.dc.html:
@@ -207,20 +208,23 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+
     return Column(
       children: [
-        // Main 44px White Dotted Touchpad Surface + Interactive Peach Scroll Rail
+        // Main 44px White Dotted Touchpad Surface + Interactive Scroll Rail
         Expanded(
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 220),
             curve: Curves.easeOutCubic,
             width: double.infinity,
             decoration: BoxDecoration(
-              color: Colors.white,
+              color: cs.cardSurface,
               borderRadius: BorderRadius.circular(44),
+              border: Border.all(color: cs.cardBorder),
               boxShadow: [
                 BoxShadow(
-                  color: const Color(0xFFA63B1F).withValues(alpha: _isTouching ? 0.12 : 0.06),
+                  color: cs.primary.withValues(alpha: _isTouching ? 0.14 : 0.06),
                   blurRadius: _isTouching ? 24 : 18,
                   offset: const Offset(0, 8),
                 ),
@@ -242,10 +246,10 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                           _onPointerUpOrCancel(e.pointer, cancelled: true),
                       child: Stack(
                         children: [
-                          const Positioned.fill(
+                          Positioned.fill(
                             child: CustomPaint(
                               painter: _DotGridPainter(
-                                color: Color(0xFFE8C9BD),
+                                color: cs.outlineVariant,
                               ),
                             ),
                           ),
@@ -255,7 +259,7 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                               child: AnimatedOpacity(
                                 duration: const Duration(milliseconds: 200),
                                 opacity: (_isTouching || _isDraggingRail) ? 0.22 : 1.0,
-                                child: const Column(
+                                child: Column(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
                                     Text(
@@ -264,16 +268,16 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                                         fontSize: 26,
                                         fontWeight: FontWeight.w900,
                                         letterSpacing: -0.6,
-                                        color: Color(0xFF3A0B00),
+                                        color: cs.onSurface,
                                       ),
                                     ),
-                                    SizedBox(height: 4),
+                                    const SizedBox(height: 4),
                                     Text(
                                       'Two fingers to scroll',
                                       style: TextStyle(
                                         fontSize: 14,
                                         fontWeight: FontWeight.w600,
-                                        color: Color(0xFF6B4A3F),
+                                        color: cs.onSurfaceVariant,
                                       ),
                                     ),
                                   ],
@@ -292,8 +296,8 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                     left: 16,
                     child: Material(
                       color: _showControls
-                          ? const Color(0xFFA63B1F)
-                          : const Color(0xFFFFF1EC),
+                          ? cs.primary
+                          : cs.surfaceContainerLow,
                       borderRadius: BorderRadius.circular(18),
                       child: InkWell(
                         borderRadius: BorderRadius.circular(18),
@@ -308,15 +312,15 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                             _showControls ? Icons.close_rounded : Icons.tune_rounded,
                             size: 19,
                             color: _showControls
-                                ? Colors.white
-                                : const Color(0xFFA63B1F),
+                                ? cs.onPrimary
+                                : cs.primary,
                           ),
                         ),
                       ),
                     ),
                   ),
 
-                  // Expressive Right-Edge Scroll Rail (#FFDBD0 track + #A63B1F draggable thumb)
+                  // Expressive Right-Edge Scroll Rail
                   Positioned(
                     right: 14,
                     top: 28,
@@ -354,7 +358,7 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                           },
                           child: Container(
                             decoration: BoxDecoration(
-                              color: const Color(0xFFFFDBD0),
+                              color: cs.primaryContainer,
                               borderRadius: BorderRadius.circular(13),
                             ),
                             child: Stack(
@@ -370,7 +374,7 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                                   height: thumbH,
                                   child: Container(
                                     decoration: BoxDecoration(
-                                      color: const Color(0xFFA63B1F),
+                                      color: cs.primary,
                                       borderRadius: BorderRadius.circular(5),
                                     ),
                                   ),
@@ -398,17 +402,18 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                   child: Container(
                     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
                     decoration: BoxDecoration(
-                      color: Colors.white,
+                      color: cs.cardSurface,
                       borderRadius: BorderRadius.circular(24),
+                      border: Border.all(color: cs.cardBorder),
                     ),
                     child: Row(
                       children: [
-                        const Text(
+                        Text(
                           'Speed',
                           style: TextStyle(
                             fontSize: 13,
                             fontWeight: FontWeight.w800,
-                            color: Color(0xFF6B4A3F),
+                            color: cs.onSurfaceVariant,
                           ),
                         ),
                         Expanded(
@@ -416,8 +421,8 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                             value: _sensitivity,
                             min: 0.6,
                             max: 4.0,
-                            activeColor: const Color(0xFFA63B1F),
-                            inactiveColor: const Color(0xFFFFDBD0),
+                            activeColor: cs.primary,
+                            inactiveColor: cs.primaryContainer,
                             onChanged: (v) => setState(() => _sensitivity = v),
                           ),
                         ),
@@ -427,8 +432,8 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                             style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12),
                           ),
                           selected: _naturalScroll,
-                          selectedColor: const Color(0xFFFFDBD0),
-                          checkmarkColor: const Color(0xFFA63B1F),
+                          selectedColor: cs.primaryContainer,
+                          checkmarkColor: cs.primary,
                           onSelected: (v) => setState(() => _naturalScroll = v),
                         ),
                       ],
@@ -438,7 +443,7 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
               : const SizedBox.shrink(),
         ),
 
-        // Collapsible Keyboard Input Bar (toggled via Espresso Floating Dock)
+        // Collapsible Keyboard Input Bar
         AnimatedSize(
           duration: const Duration(milliseconds: 240),
           curve: Curves.easeOutBack,
@@ -448,11 +453,12 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                   child: Container(
                     padding: const EdgeInsets.fromLTRB(12, 6, 8, 6),
                     decoration: BoxDecoration(
-                      color: Colors.white,
+                      color: cs.cardSurface,
                       borderRadius: BorderRadius.circular(28),
+                      border: Border.all(color: cs.cardBorder),
                       boxShadow: [
                         BoxShadow(
-                          color: const Color(0xFFA63B1F).withValues(alpha: 0.08),
+                          color: cs.primary.withValues(alpha: 0.08),
                           blurRadius: 14,
                           offset: const Offset(0, 4),
                         ),
@@ -465,28 +471,30 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                             controller: _textController,
                             focusNode: _keyboardFocus,
                             onSubmitted: (_) => _submitText(),
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontWeight: FontWeight.w700,
-                              color: Color(0xFF3A0B00),
+                              color: cs.onSurface,
                             ),
-                            decoration: const InputDecoration(
+                            decoration: InputDecoration(
                               hintText: 'Type on PC...',
-                              hintStyle: TextStyle(color: Color(0xFF9C7B70)),
+                              hintStyle: TextStyle(color: cs.onSurfaceVariant),
                               border: InputBorder.none,
                               enabledBorder: InputBorder.none,
                               focusedBorder: InputBorder.none,
                               filled: false,
                               isDense: true,
-                              contentPadding:
-                                  EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+                              contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 10,
+                              ),
                             ),
                           ),
                         ),
                         IconButton(
                           onPressed: _submitText,
                           style: IconButton.styleFrom(
-                            backgroundColor: const Color(0xFFA63B1F),
-                            foregroundColor: Colors.white,
+                            backgroundColor: cs.primary,
+                            foregroundColor: cs.onPrimary,
                           ),
                           icon: const Icon(Icons.send_rounded, size: 19),
                         ),
@@ -494,8 +502,8 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                         IconButton(
                           onPressed: () => _sendKey('Backspace'),
                           style: IconButton.styleFrom(
-                            backgroundColor: const Color(0xFFFFDBD0),
-                            foregroundColor: const Color(0xFF3A0B00),
+                            backgroundColor: cs.primaryContainer,
+                            foregroundColor: cs.onPrimaryContainer,
                           ),
                           icon: const Icon(Icons.backspace_outlined, size: 19),
                         ),
@@ -503,8 +511,8 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                         IconButton(
                           onPressed: () => _sendKey('Return'),
                           style: IconButton.styleFrom(
-                            backgroundColor: const Color(0xFFFFDBD0),
-                            foregroundColor: const Color(0xFF3A0B00),
+                            backgroundColor: cs.primaryContainer,
+                            foregroundColor: cs.onPrimaryContainer,
                           ),
                           icon: const Icon(Icons.keyboard_return_rounded, size: 19),
                         ),
@@ -523,8 +531,8 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
             Expanded(
               child: _ExpressiveClickButton(
                 label: 'Left',
-                background: const Color(0xFFA63B1F),
-                foreground: Colors.white,
+                background: cs.primary,
+                foreground: cs.onPrimary,
                 borderRadius: const BorderRadius.only(
                   topLeft: Radius.circular(36),
                   bottomLeft: Radius.circular(36),
@@ -539,8 +547,8 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
             Expanded(
               child: _ExpressiveClickButton(
                 label: 'Right',
-                background: const Color(0xFFFFDBD0),
-                foreground: const Color(0xFF3A0B00),
+                background: cs.primaryContainer,
+                foreground: cs.onPrimaryContainer,
                 borderRadius: const BorderRadius.only(
                   topLeft: Radius.circular(12),
                   bottomLeft: Radius.circular(12),

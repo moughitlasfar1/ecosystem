@@ -28,6 +28,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.StatFs
 import android.util.Base64
+import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import okhttp3.OkHttpClient
@@ -120,6 +121,7 @@ class EcosystemClipboardService : Service() {
                 .edit()
                 .putString(KEY_ACTIVE_REMOTE_TARGET, clean)
                 .apply()
+            EcosystemWidgetProvider.refreshAllWidgets(context)
         }
 
         fun hasAuthenticatedPeer(target: String? = null): Boolean {
@@ -145,11 +147,13 @@ class EcosystemClipboardService : Service() {
             volume: Float? = null,
             target: String? = null
         ): Boolean {
-            val svc = instance ?: return false
             val resolvedTarget = (target ?: getActiveRemoteTarget(context)).let {
                 if (it == "tv") "tv" else "pc"
             }
-            val peer = if (resolvedTarget == "tv") {
+            val svc = instance
+            val peer = if (svc == null) {
+                null
+            } else if (resolvedTarget == "tv") {
                 val directTv = svc.peers["tv"]
                 if (directTv != null && directTv.connected && directTv.authenticated &&
                     directTv.socket != null && directTv.channel != null
@@ -161,17 +165,28 @@ class EcosystemClipboardService : Service() {
             } else {
                 svc.peers["pc"]
             }
-            if (peer == null || !peer.connected || !peer.authenticated) return false
-            val ws = peer.socket ?: return false
-            val ch = peer.channel ?: return false
-            val payload = QuickActionHelpers.buildMediaControlPayload(
-                deviceId = currentDeviceId(context),
-                timestampMs = System.currentTimeMillis(),
-                action = action,
-                volume = volume,
-                target = resolvedTarget
+            val ws = peer?.socket
+            val ch = peer?.channel
+            if (svc != null && peer != null && peer.connected && peer.authenticated &&
+                ws != null && ch != null
+            ) {
+                val payload = QuickActionHelpers.buildMediaControlPayload(
+                    deviceId = currentDeviceId(context),
+                    timestampMs = System.currentTimeMillis(),
+                    action = action,
+                    volume = volume,
+                    target = resolvedTarget
+                )
+                if (svc.sendEncrypted(ws, ch, payload)) return true
+            }
+            return MainActivity.dispatchNativeControlAction(
+                mapOf(
+                    "kind" to "media_control",
+                    "action" to action,
+                    "volume" to volume?.toDouble(),
+                    "target" to resolvedTarget
+                )
             )
-            return svc.sendEncrypted(ws, ch, payload)
         }
 
         fun sendKeyAction(
@@ -180,11 +195,13 @@ class EcosystemClipboardService : Service() {
             longPress: Boolean = false,
             target: String? = null
         ): Boolean {
-            val svc = instance ?: return false
             val resolvedTarget = (target ?: getActiveRemoteTarget(context)).let {
                 if (it == "tv") "tv" else "pc"
             }
-            val peer = if (resolvedTarget == "tv") {
+            val svc = instance
+            val peer = if (svc == null) {
+                null
+            } else if (resolvedTarget == "tv") {
                 val directTv = svc.peers["tv"]
                 if (directTv != null && directTv.connected && directTv.authenticated &&
                     directTv.socket != null && directTv.channel != null
@@ -196,16 +213,40 @@ class EcosystemClipboardService : Service() {
             } else {
                 svc.peers["pc"]
             }
-            if (peer == null || !peer.connected || !peer.authenticated) return false
-            val ws = peer.socket ?: return false
-            val ch = peer.channel ?: return false
-            val payload = QuickActionHelpers.buildKeyActionPayload(
-                deviceId = currentDeviceId(context),
-                timestampMs = System.currentTimeMillis(),
-                key = key,
-                longPress = longPress
+            val ws = peer?.socket
+            val ch = peer?.channel
+            if (svc != null && peer != null && peer.connected && peer.authenticated &&
+                ws != null && ch != null
+            ) {
+                val payload = QuickActionHelpers.buildKeyActionPayload(
+                    deviceId = currentDeviceId(context),
+                    timestampMs = System.currentTimeMillis(),
+                    key = key,
+                    longPress = longPress
+                )
+                if (svc.sendEncrypted(ws, ch, payload)) return true
+            }
+            return MainActivity.dispatchNativeControlAction(
+                mapOf(
+                    "kind" to "key_action",
+                    "key" to key,
+                    "longPress" to longPress,
+                    "target" to resolvedTarget
+                )
             )
-            return svc.sendEncrypted(ws, ch, payload)
+        }
+
+        fun ensureConnected(context: Context) {
+            try {
+                val intent = Intent(context, EcosystemClipboardService::class.java)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (_: Exception) {
+            }
+            instance?.reconnectIfDisconnected()
         }
 
         fun sendRawJson(json: String): Boolean {
@@ -388,32 +429,50 @@ class EcosystemClipboardService : Service() {
         }
 
         fun ringPcFromTile(context: Context): Boolean {
-            val svc = instance ?: return false
-            val payload = QuickActionHelpers.buildFindPcPayload(
-                deviceId = currentDeviceId(context),
-                timestampMs = System.currentTimeMillis(),
-                message = "Find My PC from Quick Settings"
-            )
-            val pcPeer = svc.peers["pc"]
-            if (pcPeer != null && pcPeer.connected && pcPeer.authenticated &&
-                pcPeer.socket != null && pcPeer.channel != null
-            ) {
-                return svc.sendEncrypted(pcPeer.socket!!, pcPeer.channel!!, payload)
+            val svc = instance
+            if (svc != null) {
+                val payload = QuickActionHelpers.buildFindPcPayload(
+                    deviceId = currentDeviceId(context),
+                    timestampMs = System.currentTimeMillis(),
+                    message = "Find My PC from Quick Settings"
+                )
+                val pcPeer = svc.peers["pc"]
+                val sentNative = if (pcPeer != null && pcPeer.connected && pcPeer.authenticated &&
+                    pcPeer.socket != null && pcPeer.channel != null
+                ) {
+                    svc.sendEncrypted(pcPeer.socket!!, pcPeer.channel!!, payload)
+                } else {
+                    svc.broadcastToAllPeers(payload)
+                }
+                if (sentNative) return true
             }
-            return svc.broadcastToAllPeers(payload)
+            return MainActivity.dispatchNativeControlAction(
+                mapOf(
+                    "kind" to "find_pc",
+                    "message" to "Find My PC from Quick Settings"
+                )
+            )
         }
 
         fun pushClipboardTextNow(context: Context, text: String): Boolean {
             if (text.isEmpty()) return false
-            val svc = instance ?: return false
-            val hash = sha256Hex(text.toByteArray(Charsets.UTF_8))
-            val payload = QuickActionHelpers.buildClipboardPayload(
-                deviceId = currentDeviceId(context),
-                timestampMs = System.currentTimeMillis(),
-                text = text,
-                sha256Hex = hash
+            val svc = instance
+            if (svc != null) {
+                val hash = sha256Hex(text.toByteArray(Charsets.UTF_8))
+                val payload = QuickActionHelpers.buildClipboardPayload(
+                    deviceId = currentDeviceId(context),
+                    timestampMs = System.currentTimeMillis(),
+                    text = text,
+                    sha256Hex = hash
+                )
+                if (svc.broadcastToAllPeers(payload)) return true
+            }
+            return MainActivity.dispatchNativeControlAction(
+                mapOf(
+                    "kind" to "send_clipboard",
+                    "text" to text
+                )
             )
-            return svc.broadcastToAllPeers(payload)
         }
 
         fun getCurrentWifiSsid(context: Context): String? {
@@ -430,6 +489,9 @@ class EcosystemClipboardService : Service() {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val enabled = prefs.getBoolean(KEY_TRUSTED_WIFI_ONLY, false)
             val csv = prefs.getString(KEY_TRUSTED_WIFI_SSIDS, "") ?: ""
+            if (enabled && TrustedWifiPolicy.parseTrustedSsids(csv).isEmpty()) {
+                return true
+            }
             return TrustedWifiPolicy.isSsidAllowed(enabled, getCurrentWifiSsid(context), csv)
         }
 
@@ -492,6 +554,7 @@ class EcosystemClipboardService : Service() {
     private data class PeerSocketState(
         @Volatile var socket: WebSocket? = null,
         @Volatile var connected: Boolean = false,
+        @Volatile var connecting: Boolean = false,
         @Volatile var authenticated: Boolean = false,
         @Volatile var channel: SecureChannelKt? = null,
         @Volatile var currentUrl: String? = null,
@@ -771,12 +834,26 @@ class EcosystemClipboardService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    fun reconnectIfDisconnected() {
+        val pcState = peers["pc"]
+        if (pcState == null || !pcState.connected) {
+            connectRole("pc")
+        }
+        if (!isRunningOnTv()) {
+            val tvState = peers["tv"]
+            if (tvState == null || !tvState.connected) {
+                connectRole("tv")
+            }
+        }
+    }
+
     fun reconnectRole(role: String) {
         val state = peers.computeIfAbsent(role) { PeerSocketState() }
         state.retryRunnable?.let { mainHandler.removeCallbacks(it) }
         state.socket?.cancel()
         state.socket = null
         state.connected = false
+        state.connecting = false
         state.authenticated = false
         state.channel = null
         state.retryDelayMs = 2000L
@@ -785,6 +862,7 @@ class EcosystemClipboardService : Service() {
 
     private fun connectRole(role: String) {
         if (!isCurrentNetworkTrusted(this)) {
+            Log.w("EcosystemBg", "connectRole($role) skipped: untrusted Wi-Fi ssid=${getCurrentWifiSsid(this)}")
             refreshStatusNotification()
             return
         }
@@ -794,24 +872,32 @@ class EcosystemClipboardService : Service() {
         val peerName = prefs.getString("${role}_name", null)
             ?: if (role == "tv") "Android TV" else "PC Hub"
 
-        if (wsUrl.isNullOrBlank()) return
+        if (wsUrl.isNullOrBlank()) {
+            Log.d("EcosystemBg", "connectRole($role) skipped: blank wsUrl")
+            return
+        }
 
         val state = peers.computeIfAbsent(role) { PeerSocketState() }
-        if (state.connected && state.currentUrl == wsUrl) return
+        if ((state.connected || state.connecting) && state.currentUrl == wsUrl) return
 
         state.currentUrl = wsUrl
         state.peerName = peerName
+        state.connected = false
+        state.connecting = true
         state.authenticated = false
         state.channel = null
         state.socket?.cancel()
 
+        Log.i("EcosystemBg", "connectRole($role) dialing $wsUrl")
         val request = Request.Builder().url(wsUrl).build()
         state.socket = httpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 state.connected = true
+                state.connecting = false
                 state.authenticated = false
                 state.channel = null
                 state.retryDelayMs = 2000L
+                Log.i("EcosystemBg", "WS open role=$role url=$wsUrl")
                 refreshStatusNotification()
             }
 
@@ -821,8 +907,10 @@ class EcosystemClipboardService : Service() {
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 state.connected = false
+                state.connecting = false
                 state.authenticated = false
                 state.channel = null
+                Log.w("EcosystemBg", "WS failure role=$role: ${t.message}")
                 EcosystemAccessibilityService.instance?.hideCursor()
                 EcosystemMediaSessionService.onTargetDisconnected(this@EcosystemClipboardService, role)
                 refreshStatusNotification()
@@ -831,8 +919,10 @@ class EcosystemClipboardService : Service() {
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 state.connected = false
+                state.connecting = false
                 state.authenticated = false
                 state.channel = null
+                Log.i("EcosystemBg", "WS closed role=$role code=$code reason=$reason")
                 EcosystemAccessibilityService.instance?.hideCursor()
                 EcosystemMediaSessionService.onTargetDisconnected(this@EcosystemClipboardService, role)
                 refreshStatusNotification()
@@ -856,6 +946,7 @@ class EcosystemClipboardService : Service() {
                 state.socket?.close(1000, "Untrusted Wi-Fi")
                 state.socket = null
                 state.connected = false
+                state.connecting = false
                 state.authenticated = false
                 state.channel = null
             }
@@ -936,6 +1027,7 @@ class EcosystemClipboardService : Service() {
                     outer.optJSONObject("device_cert")
                 )
                 if (!trustedByPin && !trustedByCircle) {
+                    Log.w("EcosystemBg", "Closing unpinned server identity id=$serverId")
                     ws.close(4003, "Unpinned server identity")
                     return
                 }
@@ -980,6 +1072,7 @@ class EcosystemClipboardService : Service() {
                     "quick_actions",
                     "storage_browser",
                     "telemetry",
+                    "theme_sync",
                     "trust_circle",
                     "tv_voice_search",
                     "universal_control"
@@ -1000,7 +1093,7 @@ class EcosystemClipboardService : Service() {
                     .put("client_nonce", CryptoPrimitives.encodeBase64(cliNonce))
                     .put("proto", JSONObject().put("major", 1).put("minor", 1))
                     .put("caps", JSONArray(myCaps))
-                    .put("app_version", "1.7.0")
+                    .put("app_version", "1.7.1")
                     .toString()
                 ws.send(kex)
 
@@ -1039,7 +1132,9 @@ class EcosystemClipboardService : Service() {
             when (obj.optString("type")) {
                 "auth_result" -> {
                     state.authenticated = obj.optBoolean("authenticated", false)
+                    Log.i("EcosystemBg", "auth_result peer=${state.peerName} ok=${state.authenticated}")
                     refreshStatusNotification()
+                    EcosystemWidgetProvider.refreshAllWidgets(this)
                     if (state.authenticated) {
                         sendTelemetrySnapshot()
                     }

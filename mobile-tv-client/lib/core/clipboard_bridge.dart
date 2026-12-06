@@ -18,12 +18,16 @@ class PlatformBridge {
       StreamController<String>.broadcast();
   final StreamController<Map<String, dynamic>> _voiceEventController =
       StreamController<Map<String, dynamic>>.broadcast();
+  final StreamController<Map<String, dynamic>> _nativeControlActionController =
+      StreamController<Map<String, dynamic>>.broadcast();
 
   Stream<EcosystemMessage> get localPeerMessages => _localPeerMsgController.stream;
   Stream<List<String>> get sharedFilesStream => _sharedFilesController.stream;
   Stream<Map<String, String>> get sharedTextStream => _sharedTextController.stream;
   Stream<String> get launchActionStream => _launchActionController.stream;
   Stream<Map<String, dynamic>> get voiceEventStream => _voiceEventController.stream;
+  Stream<Map<String, dynamic>> get nativeControlActionStream =>
+      _nativeControlActionController.stream;
 
   PlatformBridge() {
     _channel.setMethodCallHandler((call) async {
@@ -58,6 +62,12 @@ class PlatformBridge {
         if (raw != null && !_voiceEventController.isClosed) {
           final map = raw.map((k, v) => MapEntry(k.toString(), v));
           _voiceEventController.add(map);
+        }
+      } else if (call.method == 'onNativeControlAction') {
+        final raw = call.arguments as Map?;
+        if (raw != null && !_nativeControlActionController.isClosed) {
+          final map = raw.map((k, v) => MapEntry(k.toString(), v));
+          _nativeControlActionController.add(map);
         }
       }
     });
@@ -365,6 +375,27 @@ class PlatformBridge {
     } catch (_) {}
   }
 
+  Future<Map<String, dynamic>?> adjustLocalVolume(int direction) async {
+    try {
+      final raw = await _channel.invokeMethod<Map>(
+        'adjustLocalVolume',
+        {'direction': direction},
+      );
+      return raw == null ? null : Map<String, dynamic>.from(raw);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<Map<String, dynamic>?> getLocalVolume() async {
+    try {
+      final raw = await _channel.invokeMethod<Map>('getLocalVolume');
+      return raw == null ? null : Map<String, dynamic>.from(raw);
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<void> updateRemoteMediaSession(
     Map<String, dynamic> media, {
     required String target,
@@ -586,5 +617,6 @@ class PlatformBridge {
     await _sharedTextController.close();
     await _launchActionController.close();
     await _voiceEventController.close();
+    await _nativeControlActionController.close();
   }
 }

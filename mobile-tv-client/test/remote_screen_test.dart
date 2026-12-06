@@ -15,10 +15,10 @@ class _FakeWsClient extends EcosystemWsClient {
 
 void main() {
   testWidgets(
-      'RemoteScreen renders Arabic TV Now Playing card and handles TV media actions',
+      'Unified Media Player Card renders Arabic metadata, slim progress, single transport row, and symmetrical VOL/CH deck',
       (tester) async {
     final ws = _FakeWsClient();
-    final controls = <(String, double?)>[];
+    final tvControls = <(String, double?)>[];
 
     await tester.pumpWidget(
       MaterialApp(
@@ -35,137 +35,161 @@ void main() {
               'volume': 0.26,
               'muted': false,
               'position_ms': 125000,
+              'duration_ms': 250000,
             },
             onControlTvMedia: (action, {volume}) =>
-                controls.add((action, volume)),
+                tvControls.add((action, volume)),
           ),
         ),
       ),
     );
     await tester.pump();
 
+    // Unified player card + no duplicate transport controls or legacy SmartVolumeBar
+    expect(find.byKey(const Key('unified_media_player_card')), findsOneWidget);
+    expect(find.byKey(const Key('unified_media_progress')), findsOneWidget);
+    expect(find.byKey(const Key('smart_volume_bar')), findsNothing);
     expect(find.text('PLAYING'), findsOneWidget);
-    expect(find.text('YouTube · 2:05'), findsOneWidget);
+    expect(find.text('YouTube · 2:05 / 4:10'), findsOneWidget);
     expect(find.text('من شاب نايم فالزنقة لاقوى مهووس بالشخصية'), findsOneWidget);
     expect(find.text('AniKaju'), findsOneWidget);
     expect(find.text('26%'), findsOneWidget);
 
-    await tester.tap(find.byIcon(Icons.pause_rounded));
-    await tester.pump();
-    expect(controls, [('play_pause', null)]);
+    expect(find.byKey(const Key('media_btn_prev')), findsOneWidget);
+    expect(find.byKey(const Key('media_btn_rewind')), findsOneWidget);
+    expect(find.byKey(const Key('media_btn_play_pause')), findsOneWidget);
+    expect(find.byKey(const Key('media_btn_ffwd')), findsOneWidget);
+    expect(find.byKey(const Key('media_btn_next')), findsOneWidget);
+    expect(find.byKey(const Key('media_btn_stop')), findsOneWidget);
+    // Single playback row only — no duplicate transport bar at bottom
+    expect(find.byIcon(Icons.fast_rewind_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.fast_forward_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.stop_rounded), findsOneWidget);
 
-    await tester.tap(find.byIcon(Icons.volume_up_rounded));
+    await tester.tap(find.byKey(const Key('media_btn_play_pause')));
     await tester.pump();
-    expect(controls.last, ('volume_mute', null));
-    expect(find.byKey(const Key('smart_volume_bar')), findsOneWidget);
-    expect(find.text('VOL'), findsNothing);
-    expect(find.text('Mute'), findsNothing);
+    expect(tvControls, [('play_pause', null)]);
+
+    await tester.tap(find.byKey(const Key('media_btn_next')));
+    await tester.pump();
+    expect(tvControls.last, ('next', null));
+
+    // Symmetrical Left VOL Pill | Center D-Pad OK | Right CH Pill
+    final volBox = tester.getRect(find.byKey(const Key('vol_pill')));
+    final okBox = tester.getRect(find.text('OK'));
+    final chBox = tester.getRect(find.byKey(const Key('ch_pill')));
+    expect(volBox.right, lessThan(okBox.left));
+    expect(okBox.right, lessThan(chBox.left));
+
+    expect(find.text('VOL'), findsOneWidget);
+    expect(find.text('TV'), findsOneWidget);
+    expect(find.text('CH'), findsOneWidget);
     expect(find.text('Power'), findsOneWidget);
     expect(find.text('Voice'), findsOneWidget);
     expect(find.text('Menu'), findsOneWidget);
     expect(find.text('Input'), findsOneWidget);
-    expect(find.text('CH'), findsOneWidget);
   });
 
-  testWidgets('RemoteScreen hides CH pill on PC target and supports SmartVolumeBar hold & throttle',
+  testWidgets(
+      'VOL pill cycles TV -> PC -> PH, routes volume steps, supports 120ms hold-repeat, and CH hides on PC target',
       (tester) async {
     final ws = _FakeWsClient();
-    final controls = <(String, double?)>[];
+    final tvControls = <(String, double?)>[];
+    final pcControls = <(String, double?)>[];
+    final phoneDirections = <int>[];
 
-    Widget buildWith({
-      String target = 'pc',
-      double vol = 0.25,
-    }) {
+    Widget buildWith({required String target}) {
       return MaterialApp(
         home: Scaffold(
           body: RemoteScreen(
             deviceId: 'phone-test',
             wsClient: ws,
             target: target,
-            tvMedia: {
-              'target': target,
-              'player': target == 'pc' ? 'Spotify' : 'YouTube',
+            tvMedia: const {
+              'target': 'tv',
+              'player': 'YouTube',
               'status': 'playing',
-              'title': 'Track A',
-              'volume': vol,
-              'muted': false,
+              'title': 'TV Track',
+              'volume': 0.25,
+            },
+            pcMedia: const {
+              'target': 'pc',
+              'player': 'Spotify',
+              'status': 'playing',
+              'title': 'PC Track',
+              'volume': 0.60,
             },
             onControlTvMedia: (action, {volume}) =>
-                controls.add((action, volume)),
+                tvControls.add((action, volume)),
+            onControlPcMedia: (action, {volume}) =>
+                pcControls.add((action, volume)),
+            onControlPhoneVolume: phoneDirections.add,
           ),
         ),
       );
     }
 
-    await tester.pumpWidget(buildWith(target: 'pc', vol: 0.25));
+    await tester.pumpWidget(buildWith(target: 'tv'));
     await tester.pump();
 
-    expect(find.text('CH'), findsNothing);
-    expect(find.text('VOL'), findsNothing);
-    expect(find.byKey(const Key('smart_volume_bar')), findsOneWidget);
+    expect(find.byKey(const Key('vol_pill')), findsOneWidget);
+    expect(find.byKey(const Key('ch_pill')), findsOneWidget);
+    expect(find.text('TV'), findsOneWidget);
     expect(find.text('25%'), findsOneWidget);
 
-    // Step tap down / up
-    await tester.tap(find.byKey(const Key('smart_vol_down')));
+    // 1. TV target volume up/down
+    await tester.tap(find.byKey(const Key('vol_pill_up')));
     await tester.pump();
-    expect(controls.last, ('volume_down', null));
+    expect(tvControls.last, ('volume_up', null));
 
-    await tester.tap(find.byKey(const Key('smart_vol_up')));
+    // Hold 120ms periodic auto-repeat on vol_pill_up
+    tvControls.clear();
+    final upFinder = find.byKey(const Key('vol_pill_up'));
+    final holdGesture = await tester.startGesture(tester.getCenter(upFinder));
     await tester.pump();
-    expect(controls.last, ('volume_up', null));
-
-    // Step long-press 120ms periodic repeat and release
-    controls.clear();
-    final upFinder = find.byKey(const Key('smart_vol_up'));
-    final stepGesture = await tester.startGesture(tester.getCenter(upFinder));
-    await tester.pump(const Duration(milliseconds: 550)); // enter long-press
-    await tester.pump(const Duration(milliseconds: 300)); // ~2 periodic ticks
-    final heldCount = controls.where((e) => e.$1 == 'volume_up').length;
-    expect(heldCount, greaterThanOrEqualTo(2));
-    await stepGesture.up();
+    await tester.pump(const Duration(milliseconds: 560)); // initial + 2 ticks
+    final heldCount = tvControls.where((e) => e.$1 == 'volume_up').length;
+    expect(heldCount, greaterThanOrEqualTo(3));
+    await holdGesture.up();
     await tester.pump(const Duration(milliseconds: 200));
-    expect(controls.where((e) => e.$1 == 'volume_up').length, heldCount);
+    expect(tvControls.where((e) => e.$1 == 'volume_up').length, heldCount);
 
-    // Slider throttle (100ms) + convergence release (< 0.02)
-    controls.clear();
-    final sliderFinder = find.byKey(const Key('smart_vol_slider'));
-    final box = tester.getRect(sliderFinder);
-    final drag = await tester.startGesture(Offset(box.left + box.width * 0.25, box.center.dy));
-    await drag.moveTo(Offset(box.left + box.width * 0.75, box.center.dy));
-    await tester.pump(const Duration(milliseconds: 30));
-    await drag.moveTo(Offset(box.left + box.width * 0.78, box.center.dy));
-    await tester.pump(const Duration(milliseconds: 30));
-    final midCount = controls.where((e) => e.$1 == 'set_volume').length;
-    expect(midCount, lessThanOrEqualTo(1));
-
-    await tester.pump(const Duration(milliseconds: 110));
-    await drag.up();
+    // 2. Tap VOL label -> switches to PC
+    await tester.tap(find.byKey(const Key('vol_pill_target')));
     await tester.pump();
+    expect(find.text('PC'), findsOneWidget);
+    expect(find.text('60%'), findsOneWidget);
 
-    final draggedPctText =
-        (tester.widget<Text>(find.byKey(const Key('smart_vol_label'))).data ?? '');
-    expect(draggedPctText, isNot('25%'));
-
-    // Non-convergent server echo keeps optimistic label
-    await tester.pumpWidget(buildWith(target: 'pc', vol: 0.40));
+    await tester.tap(find.byKey(const Key('vol_pill_down')));
     await tester.pump();
-    expect(
-      tester.widget<Text>(find.byKey(const Key('smart_vol_label'))).data,
-      draggedPctText,
-    );
+    expect(pcControls.last, ('volume_down', null));
 
-    // Convergent server echo within < 0.02 releases optimistic drag state
-    final sentVol = controls.lastWhere((e) => e.$1 == 'set_volume').$2!;
-    final converged = (sentVol - 0.01).clamp(0.0, 1.0);
-    await tester.pumpWidget(buildWith(target: 'pc', vol: converged));
+    // Long-press VOL label -> toggles mute on PC
+    await tester.longPress(find.byKey(const Key('vol_pill_target')));
     await tester.pump();
-    expect(
-      find.text('${(converged * 100).round()}%'),
-      findsOneWidget,
-    );
+    expect(pcControls.last, ('volume_mute', null));
+
+    // 3. Tap VOL label -> switches to PH (Local Phone Volume)
+    await tester.tap(find.byKey(const Key('vol_pill_target')));
+    await tester.pump();
+    expect(find.text('PH'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('vol_pill_up')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('vol_pill_down')));
+    await tester.pump();
+    expect(phoneDirections, [1, -1]);
+
+    // 4. Switching deck target to 'pc' hides CH pill cleanly while keeping VOL pill
+    await tester.pumpWidget(buildWith(target: 'pc'));
+    await tester.pump();
+    expect(find.byKey(const Key('ch_pill')), findsNothing);
+    expect(find.byKey(const Key('vol_pill')), findsOneWidget);
+    expect(find.text('PC Track'), findsOneWidget);
   });
 
-  testWidgets('RemoteScreen sends OK tap vs long_press and repeats DpadUp while held',
+  testWidgets(
+      'RemoteScreen sends OK tap vs long_press and repeats DpadUp while held',
       (tester) async {
     final ws = _FakeWsClient();
 
@@ -197,7 +221,6 @@ void main() {
     expect(ws.sent.last.fields['key'], 'DpadCenter');
     expect(ws.sent.last.fields['long_press'], isTrue);
 
-    // Clear inline long-press feedback timer cleanly
     await tester.pump(const Duration(seconds: 2));
 
     ws.sent.clear();
@@ -264,7 +287,6 @@ void main() {
     expect(pcMessages.first.type, 'tv_voice_search');
     expect(pcMessages.first.fields['action'], 'start_pc_mic');
 
-    // Advance past 2s feedback toast timer
     await tester.pump(const Duration(seconds: 3));
   });
 }

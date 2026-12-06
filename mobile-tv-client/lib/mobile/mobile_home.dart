@@ -9,6 +9,7 @@ import '../core/l10n.dart';
 import '../core/pairing_service.dart';
 import '../core/protocol.dart';
 import '../core/secure_channel.dart';
+import '../core/theme_manager.dart';
 import '../core/transfer_service.dart';
 import '../core/ws_client.dart';
 import 'files_screen.dart';
@@ -16,17 +17,13 @@ import 'remote_screen.dart';
 import 'sidecar_screen.dart';
 import 'touchpad_screen.dart';
 
-/// Material 3 Expressive Phone shell matching Phone.dc.html:
-/// - Warm terracotta/peach vertical gradient (#FFCDBD -> #FFE9E1 -> #FFF8F5)
-/// - Asymmetric connected segmented toggle (PC | TV) + Encrypted shield pill
-/// - 44px white dotted Touchpad / TV Remote / LAN Files views
-/// - Floating #2B1710 Espresso 4-icon pill dock (Keyboard, Clipboard, TV Remote, Files)
-/// - Full v2 encrypted multi-peer mesh (mutual Ed25519 + X25519 + ChaCha20-Poly1305 AEAD)
+/// Material 3 Expressive Phone shell powered by ThemeManager & Dynamic Color.
 class MobileHomeScreen extends StatefulWidget {
   final PlatformBridge platformBridge;
   final VoidCallback onSwitchToTv;
   final EcosystemL10n l10n;
   final ValueChanged<AppLocale>? onChangeLocale;
+  final ThemeManager? themeManager;
 
   const MobileHomeScreen({
     super.key,
@@ -34,6 +31,7 @@ class MobileHomeScreen extends StatefulWidget {
     required this.onSwitchToTv,
     this.l10n = const EcosystemL10n(AppLocale.en),
     this.onChangeLocale,
+    this.themeManager,
   });
 
   @override
@@ -100,6 +98,8 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   StreamSubscription? _sharedTextSub;
   StreamSubscription? _launchActionSub;
   StreamSubscription? _voiceEventSub;
+  StreamSubscription? _themeSyncSub;
+  StreamSubscription? _nativeControlSub;
 
   @override
   void initState() {
@@ -267,6 +267,23 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     _sharedTextSub = widget.platformBridge.sharedTextStream.listen(_onSharedTextReceived);
     _launchActionSub = widget.platformBridge.launchActionStream.listen(_handleLaunchAction);
     _voiceEventSub = widget.platformBridge.voiceEventStream.listen(_onPlatformVoiceEvent);
+    _nativeControlSub =
+        widget.platformBridge.nativeControlActionStream.listen(_handleNativeControlAction);
+    _themeSyncSub = widget.themeManager?.localChanges.listen((payload) {
+      final seed = (payload['seed'] as num?)?.toInt() ?? 0xFFD2693C;
+      final mode = (payload['mode'] as String?) ?? 'system';
+      final useDyn = payload['use_dynamic_color'] as bool?;
+      final presetId = payload['preset_id'] as String?;
+      final msg = EcosystemMessage.themeSync(
+        deviceId: _deviceId,
+        seed: seed,
+        mode: mode,
+        useDynamicColor: useDyn,
+        presetId: presetId,
+      );
+      if (_pcAuthenticated) _pcWs.send(msg);
+      if (_tvAuthenticated) _tvWs.send(msg);
+    });
     final pendingAction = await widget.platformBridge.consumePendingLaunchAction();
     if (pendingAction != null) {
       unawaited(_handleLaunchAction(pendingAction));
@@ -371,45 +388,48 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
       choice = await showModalBottomSheet<String>(
         context: context,
         showDragHandle: true,
-        builder: (ctx) => SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  label,
-                  style: const TextStyle(
-                    fontSize: 22,
-                    fontWeight: FontWeight.w900,
-                    color: Color(0xFF3A0B00),
+        builder: (ctx) {
+          final sheetCs = Theme.of(ctx).colorScheme;
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.w900,
+                      color: sheetCs.onSurface,
+                    ),
                   ),
-                ),
-                const SizedBox(height: 12),
-                _peerTile(
-                  icon: Icons.computer_rounded,
-                  title: _pcPeer!.name,
-                  subtitle: 'Encrypted transfer (${_pcPeer!.host})',
-                  active: true,
-                  accentBg: const Color(0xFFE9E8FF),
-                  accentFg: const Color(0xFF3F43B0),
-                  onTap: () => Navigator.pop(ctx, 'pc'),
-                ),
-                const SizedBox(height: 10),
-                _peerTile(
-                  icon: Icons.tv_rounded,
-                  title: _tvPeer!.name,
-                  subtitle: 'Direct encrypted P2P (${_tvPeer!.host})',
-                  active: true,
-                  accentBg: const Color(0xFFBDF0F1),
-                  accentFg: const Color(0xFF00696B),
-                  onTap: () => Navigator.pop(ctx, 'tv'),
-                ),
-              ],
+                  const SizedBox(height: 12),
+                  _peerTile(
+                    icon: Icons.computer_rounded,
+                    title: _pcPeer!.name,
+                    subtitle: 'Encrypted transfer (${_pcPeer!.host})',
+                    active: true,
+                    accentBg: sheetCs.primaryContainer,
+                    accentFg: sheetCs.onPrimaryContainer,
+                    onTap: () => Navigator.pop(ctx, 'pc'),
+                  ),
+                  const SizedBox(height: 10),
+                  _peerTile(
+                    icon: Icons.tv_rounded,
+                    title: _tvPeer!.name,
+                    subtitle: 'Direct encrypted P2P (${_tvPeer!.host})',
+                    active: true,
+                    accentBg: sheetCs.secondaryContainer,
+                    accentFg: sheetCs.onSecondaryContainer,
+                    onTap: () => Navigator.pop(ctx, 'tv'),
+                  ),
+                ],
+              ),
             ),
-          ),
-        ),
+          );
+        },
       );
       if (choice == null) {
         for (final path in paths) {
@@ -549,6 +569,68 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     }
   }
 
+  Future<void> _handleNativeControlAction(Map<String, dynamic> ev) async {
+    final kind = (ev['kind'] as String?) ?? '';
+    switch (kind) {
+      case 'media_control':
+        final action = (ev['action'] as String?) ?? '';
+        if (action.isEmpty) return;
+        final volume = (ev['volume'] as num?)?.toDouble();
+        final target = (ev['target'] as String?) ?? 'pc';
+        if (target == 'tv') {
+          _sendTvMediaControl(action, volume: volume);
+        } else {
+          _sendMediaControl(action, volume: volume);
+        }
+        break;
+      case 'key_action':
+        final key = (ev['key'] as String?) ?? '';
+        if (key.isEmpty) return;
+        final longPress = ev['longPress'] == true;
+        final target = (ev['target'] as String?) ?? 'pc';
+        final ws = (target == 'tv' && _tvAuthenticated)
+            ? _tvWs
+            : (_pcAuthenticated ? _pcWs : null);
+        if (ws != null) {
+          ws.send(
+            EcosystemMessage.keyAction(_deviceId, key, longPress: longPress),
+          );
+        }
+        break;
+      case 'find_pc':
+        if (_pcAuthenticated) {
+          _pcWs.send(
+            EcosystemMessage.findDevice(
+              deviceId: _deviceId,
+              action: 'ring',
+              target: 'pc',
+              message:
+                  (ev['message'] as String?) ?? 'Find My PC from Quick Settings',
+            ),
+          );
+        }
+        break;
+      case 'send_clipboard':
+        final text = ev['text'] as String?;
+        if (text != null && text.isNotEmpty) {
+          final targetWs = (_tabIndex == 1 && _tvAuthenticated)
+              ? _tvWs
+              : (_pcAuthenticated ? _pcWs : (_tvAuthenticated ? _tvWs : null));
+          if (targetWs != null) {
+            targetWs.send(EcosystemMessage.clipboardSync(_deviceId, text));
+            await HapticFeedback.lightImpact();
+            final targetName = targetWs == _tvWs
+                ? (_tvPeer?.name ?? 'Android TV')
+                : (_pcPeer?.name ?? 'Linux PC');
+            _showToast('Sent ✓ Clipboard pushed to $targetName');
+          }
+        } else {
+          await _sendPhoneClipboard();
+        }
+        break;
+    }
+  }
+
   void _onPlatformVoiceEvent(Map<String, dynamic> ev) {
     final activeSid = _voiceSessionId;
     final evSid = ev['sessionId'] as String?;
@@ -626,13 +708,14 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     }
   }
 
-  void _sendMediaControl(String action) {
+  void _sendMediaControl(String action, {double? volume}) {
     if (!_pcAuthenticated) return;
     HapticFeedback.selectionClick();
     _pcWs.send(
       EcosystemMessage.mediaControl(
         deviceId: _deviceId,
         action: action,
+        volume: volume,
       ),
     );
   }
@@ -667,7 +750,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           action: actionLabel != null && onAction != null
               ? SnackBarAction(
                   label: actionLabel,
-                  textColor: const Color(0xFFFFDBD0),
+                  textColor: Theme.of(context).colorScheme.primaryContainer,
                   onPressed: onAction,
                 )
               : null,
@@ -806,6 +889,9 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
         _showToast('Security alert: server identity key changed!');
         return;
       }
+      if (pinnedKey != null) {
+        await widget.platformBridge.savePinnedServerKey(msg.deviceId, srvPubB64);
+      }
       if (pinnedKey == null &&
           expectedPeer != null &&
           expectedPeer.fingerprint.length == 16 &&
@@ -879,6 +965,19 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
             if (caps != null) _pcCaps = caps;
           }
         });
+      }
+      final tm = widget.themeManager;
+      if (ok && tm != null && (caps?.contains('theme_sync') ?? false)) {
+        final payload = tm.toSyncPayload();
+        ws.send(
+          EcosystemMessage.themeSync(
+            deviceId: _deviceId,
+            seed: (payload['seed'] as num).toInt(),
+            mode: payload['mode'] as String,
+            useDynamicColor: payload['use_dynamic_color'] as bool?,
+            presetId: payload['preset_id'] as String?,
+          ),
+        );
       }
     } else if (msg.type == 'pair_response') {
       final accepted = msg.fields['accepted'] == true;
@@ -1101,6 +1200,19 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
       }
     } else if (msg.type == 'trust_circle_sync') {
       await _applyTrustCirclePayload(Map<String, dynamic>.from(msg.fields));
+    } else if (msg.type == 'theme_sync') {
+      if (msg.deviceId != _deviceId) {
+        final rawSeed = (msg.fields['seed'] as num?)?.toInt();
+        final rawMode = msg.fields['mode'] as String?;
+        if (rawSeed != null && rawMode != null) {
+          await widget.themeManager?.applyRemoteThemeSync(
+            seed: rawSeed,
+            mode: rawMode,
+            useDynamicColor: msg.fields['use_dynamic_color'] as bool?,
+            presetId: msg.fields['preset_id'] as String?,
+          );
+        }
+      }
     } else if (msg.type == 'error') {
       final code = (msg.fields['code'] as String?) ?? 'ERROR';
       final errMsg = (msg.fields['message'] as String?) ?? 'Protocol error';
@@ -1311,56 +1423,157 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
       showDragHandle: true,
       isScrollControlled: true,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setSheetState) => SafeArea(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
+        builder: (ctx, setSheetState) {
+          final cs = Theme.of(ctx).colorScheme;
+          final tm = widget.themeManager;
+          return SafeArea(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        widget.l10n.t('mesh.title'),
+                        style: TextStyle(
+                          fontSize: 24,
+                          fontWeight: FontWeight.w900,
+                          letterSpacing: -0.5,
+                          color: cs.onSurface,
+                        ),
+                      ),
+                      FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: cs.primary,
+                          foregroundColor: cs.onPrimary,
+                        ),
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          _showManualConnectDialog();
+                        },
+                        icon: const Icon(Icons.add_link_rounded, size: 18),
+                        label: const Text('Pair / IP'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    widget.l10n.t('mesh.subtitle'),
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                  if (tm != null) ...[
+                    const SizedBox(height: 14),
                     Text(
-                      widget.l10n.t('mesh.title'),
-                      style: const TextStyle(
-                        fontSize: 24,
-                        fontWeight: FontWeight.w900,
-                        letterSpacing: -0.5,
-                        color: Color(0xFF3A0B00),
+                      'M3 EXPRESSIVE THEME',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 1.0,
+                        color: cs.primary,
                       ),
                     ),
-                    FilledButton.icon(
-                      style: FilledButton.styleFrom(
-                        backgroundColor: const Color(0xFFA63B1F),
-                        foregroundColor: Colors.white,
-                      ),
-                      onPressed: () {
-                        Navigator.pop(ctx);
-                        _showManualConnectDialog();
+                    const SizedBox(height: 8),
+                    SegmentedButton<ThemeMode>(
+                      segments: const [
+                        ButtonSegment(
+                          value: ThemeMode.system,
+                          label: Text('System'),
+                          icon: Icon(Icons.brightness_auto_rounded, size: 16),
+                        ),
+                        ButtonSegment(
+                          value: ThemeMode.light,
+                          label: Text('Light'),
+                          icon: Icon(Icons.light_mode_rounded, size: 16),
+                        ),
+                        ButtonSegment(
+                          value: ThemeMode.dark,
+                          label: Text('Dark'),
+                          icon: Icon(Icons.dark_mode_rounded, size: 16),
+                        ),
+                      ],
+                      selected: {tm.themeMode},
+                      onSelectionChanged: (sel) async {
+                        await tm.setThemeMode(sel.first);
+                        setSheetState(() {});
                       },
-                      icon: const Icon(Icons.add_link_rounded, size: 18),
-                      label: const Text('Pair / IP'),
+                    ),
+                    const SizedBox(height: 6),
+                    SwitchListTile.adaptive(
+                      contentPadding: EdgeInsets.zero,
+                      secondary: tm.capturedDynamicSeed != null
+                          ? CircleAvatar(
+                              backgroundColor: Color(tm.capturedDynamicSeed!),
+                              radius: 12,
+                            )
+                          : null,
+                      title: Text(
+                        'Dynamic Wallpaper Color (Material You)',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w800,
+                          color: cs.onSurface,
+                        ),
+                      ),
+                      subtitle: Text(
+                        tm.useDynamicColor
+                            ? (tm.capturedDynamicSeed != null
+                                ? 'Captured system wallpaper seed active'
+                                : 'Android 12+ wallpaper seed active')
+                            : 'Using selected seed palette below',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                      value: tm.useDynamicColor,
+                      onChanged: (v) async {
+                        await tm.setUseDynamicColor(v);
+                        setSheetState(() {});
+                      },
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        for (final preset in kEcosystemColorPresets)
+                          ChoiceChip(
+                            avatar: CircleAvatar(
+                              backgroundColor: preset.seedColor,
+                              radius: 9,
+                            ),
+                            label: Text(
+                              preset.name,
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            selected: !tm.useDynamicColor &&
+                                (tm.presetId == preset.id ||
+                                    tm.seedValue == preset.seedArgb),
+                            onSelected: (_) async {
+                              await tm.selectPreset(preset);
+                              setSheetState(() {});
+                            },
+                          ),
+                      ],
                     ),
                   ],
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  widget.l10n.t('mesh.subtitle'),
-                  style: const TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: Color(0xFF6B4A3F),
-                  ),
-                ),
                 const SizedBox(height: 14),
                 Text(
                   widget.l10n.t('scenes.title'),
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 11,
                     fontWeight: FontWeight.w800,
                     letterSpacing: 1.0,
-                    color: Color(0xFFA63B1F),
+                    color: cs.primary,
                   ),
                 ),
                 const SizedBox(height: 8),
@@ -1369,12 +1582,12 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                   runSpacing: 8,
                   children: [
                     ActionChip(
-                      backgroundColor: const Color(0xFFE9E8FF),
+                      backgroundColor: cs.primaryContainer,
                       side: BorderSide.none,
-                      avatar: const Icon(Icons.home_rounded, size: 18, color: Color(0xFF3F43B0)),
+                      avatar: Icon(Icons.home_rounded, size: 18, color: cs.onPrimaryContainer),
                       label: Text(
                         widget.l10n.t('scene.home'),
-                        style: const TextStyle(fontWeight: FontWeight.w800, color: Color(0xFF0A0C6B)),
+                        style: TextStyle(fontWeight: FontWeight.w800, color: cs.onPrimaryContainer),
                       ),
                       onPressed: () {
                         Navigator.pop(ctx);
@@ -1382,12 +1595,12 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                       },
                     ),
                     ActionChip(
-                      backgroundColor: const Color(0xFFBDF0F1),
+                      backgroundColor: cs.secondaryContainer,
                       side: BorderSide.none,
-                      avatar: const Icon(Icons.movie_rounded, size: 18, color: Color(0xFF00696B)),
+                      avatar: Icon(Icons.movie_rounded, size: 18, color: cs.onSecondaryContainer),
                       label: Text(
                         widget.l10n.t('scene.movie'),
-                        style: const TextStyle(fontWeight: FontWeight.w800, color: Color(0xFF002021)),
+                        style: TextStyle(fontWeight: FontWeight.w800, color: cs.onSecondaryContainer),
                       ),
                       onPressed: () {
                         Navigator.pop(ctx);
@@ -1401,13 +1614,13 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                   contentPadding: EdgeInsets.zero,
                   title: Text(
                     widget.l10n.t('wifi.trusted_only'),
-                    style: const TextStyle(fontWeight: FontWeight.w800, color: Color(0xFF3A0B00)),
+                    style: TextStyle(fontWeight: FontWeight.w800, color: cs.onSurface),
                   ),
                   subtitle: Text(
                     _currentSsid.isEmpty
                         ? (_networkAllowed ? 'Any Wi-Fi active' : 'Paused — grant location/SSID or disable filter')
                         : 'Current Wi-Fi: $_currentSsid (${_networkAllowed ? "Trusted" : "Paused"})',
-                    style: const TextStyle(fontSize: 12, color: Color(0xFF6B4A3F)),
+                    style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
                   ),
                   value: _trustedWifiOnly,
                   onChanged: (val) async {
@@ -1429,9 +1642,12 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                   children: [
                     if (_currentSsid.isNotEmpty && !_trustedSsids.contains(_currentSsid))
                       ActionChip(
-                        backgroundColor: const Color(0xFFFFDBD0),
+                        backgroundColor: cs.tertiaryContainer,
                         side: BorderSide.none,
-                        label: Text('${widget.l10n.t('wifi.trust_current')} ($_currentSsid)'),
+                        label: Text(
+                          '${widget.l10n.t('wifi.trust_current')} ($_currentSsid)',
+                          style: TextStyle(color: cs.onTertiaryContainer, fontWeight: FontWeight.w700),
+                        ),
                         onPressed: () async {
                           final next = await widget.platformBridge.addTrustedWifiSsid(_currentSsid);
                           if (next != null && mounted) {
@@ -1463,7 +1679,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                   children: [
                     Text(
                       '${widget.l10n.t('lang.title')}: ',
-                      style: const TextStyle(fontWeight: FontWeight.w800, color: Color(0xFF3A0B00)),
+                      style: TextStyle(fontWeight: FontWeight.w800, color: cs.onSurface),
                     ),
                     const SizedBox(width: 8),
                     for (final loc in AppLocale.values) ...[
@@ -1482,17 +1698,18 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                 const SizedBox(height: 10),
                 Container(
                   decoration: BoxDecoration(
-                    color: Colors.white,
+                    color: cs.cardSurface,
                     borderRadius: BorderRadius.circular(22),
+                    border: Border.all(color: cs.cardBorder),
                   ),
                   child: SwitchListTile.adaptive(
                     contentPadding:
                         const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
-                    title: const Text(
+                    title: Text(
                       'Universal Control (Wi-Fi Cursor)',
                       style: TextStyle(
                         fontWeight: FontWeight.w800,
-                        color: Color(0xFF3A0B00),
+                        color: cs.onSurface,
                       ),
                     ),
                     subtitle: Text(
@@ -1501,9 +1718,9 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                               ? 'Active — turn off to invoke disableSelf() for banking app RASP safety.'
                               : 'Opt-in enabled — enable in Android Accessibility settings when needed.')
                           : 'Opt-in cursor injection. Turning off calls disableSelf() for banking app (RASP) safety.',
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 12,
-                        color: Color(0xFF6B4A3F),
+                        color: cs.onSurfaceVariant,
                       ),
                     ),
                     value: _universalControlOptIn,
@@ -1555,8 +1772,8 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                             ? 'Standby (${_pcPeer?.host})'
                             : 'Not linked yet')),
                 active: _pcAuthenticated,
-                accentBg: const Color(0xFFE9E8FF),
-                accentFg: const Color(0xFF3F43B0),
+                accentBg: cs.primaryContainer,
+                accentFg: cs.onPrimaryContainer,
                 onTap: _pcPeer != null
                     ? () {
                         Navigator.pop(ctx);
@@ -1576,8 +1793,8 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                             ? 'Standby (${_tvPeer?.host})'
                             : 'Waiting for TV on Wi-Fi')),
                 active: _tvAuthenticated,
-                accentBg: const Color(0xFFBDF0F1),
-                accentFg: const Color(0xFF00696B),
+                accentBg: cs.secondaryContainer,
+                accentFg: cs.onSecondaryContainer,
                 onTap: _tvPeer != null
                     ? () {
                         Navigator.pop(ctx);
@@ -1587,21 +1804,24 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
               ),
               if (_peers.isNotEmpty) ...[
                 const SizedBox(height: 16),
-                const Text(
+                Text(
                   'DISCOVERED ON WI-FI',
                   style: TextStyle(
                     fontSize: 11,
                     fontWeight: FontWeight.w800,
                     letterSpacing: 1.0,
-                    color: Color(0xFFA63B1F),
+                    color: cs.primary,
                   ),
                 ),
                 const SizedBox(height: 8),
                 ..._peers.map((peer) => Padding(
                       padding: const EdgeInsets.only(bottom: 6),
                       child: Material(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(22),
+                        color: cs.cardSurface,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(22),
+                          side: BorderSide(color: cs.cardBorder),
+                        ),
                         child: ListTile(
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(22),
@@ -1610,22 +1830,22 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                             peer.deviceType == 'tv'
                                 ? Icons.tv_rounded
                                 : Icons.computer_rounded,
-                            color: const Color(0xFFA63B1F),
+                            color: cs.primary,
                           ),
                           title: Text(
                             peer.name,
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontWeight: FontWeight.w800,
-                              color: Color(0xFF3A0B00),
+                              color: cs.onSurface,
                             ),
                           ),
                           subtitle: Text(
                             '${peer.host}:${peer.port}',
-                            style: const TextStyle(color: Color(0xFF6B4A3F)),
+                            style: TextStyle(color: cs.onSurfaceVariant),
                           ),
-                          trailing: const Icon(
+                          trailing: Icon(
                             Icons.chevron_right_rounded,
-                            color: Color(0xFFA63B1F),
+                            color: cs.primary,
                           ),
                           onTap: () async {
                             Navigator.pop(ctx);
@@ -1641,22 +1861,22 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                 runSpacing: 8,
                 children: [
                   ActionChip(
-                    backgroundColor: const Color(0xFFFFDBD0),
+                    backgroundColor: cs.primaryContainer,
                     side: BorderSide.none,
                     avatar: Icon(
                       _notifAccessEnabled
                           ? Icons.notifications_active_rounded
                           : Icons.notifications_none_rounded,
                       size: 18,
-                      color: const Color(0xFFA63B1F),
+                      color: cs.onPrimaryContainer,
                     ),
                     label: Text(
                       _notifAccessEnabled
                           ? 'Notifications On'
                           : 'Enable Notifications',
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontWeight: FontWeight.w700,
-                        color: Color(0xFF3A0B00),
+                        color: cs.onPrimaryContainer,
                       ),
                     ),
                     onPressed: () {
@@ -1665,18 +1885,18 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                     },
                   ),
                   ActionChip(
-                    backgroundColor: Colors.white,
-                    side: BorderSide.none,
-                    avatar: const Icon(
+                    backgroundColor: cs.elevatedControl,
+                    side: BorderSide(color: cs.cardBorder),
+                    avatar: Icon(
                       Icons.bolt_rounded,
                       size: 18,
-                      color: Color(0xFFA63B1F),
+                      color: cs.primary,
                     ),
-                    label: const Text(
+                    label: Text(
                       'Keep Alive',
                       style: TextStyle(
                         fontWeight: FontWeight.w700,
-                        color: Color(0xFF3A0B00),
+                        color: cs.onSurface,
                       ),
                     ),
                     onPressed: () {
@@ -1685,20 +1905,20 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                     },
                   ),
                   ActionChip(
-                    backgroundColor: const Color(0xFFE9E8FF),
+                    backgroundColor: cs.secondaryContainer,
                     side: BorderSide.none,
                     avatar: Icon(
                       _cameraStreaming
                           ? Icons.videocam_rounded
                           : Icons.videocam_outlined,
                       size: 18,
-                      color: const Color(0xFF3F43B0),
+                      color: cs.onSecondaryContainer,
                     ),
                     label: Text(
                       _cameraStreaming ? 'Stop Webcam' : 'Continuity Camera',
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontWeight: FontWeight.w700,
-                        color: Color(0xFF0A0C6B),
+                        color: cs.onSecondaryContainer,
                       ),
                     ),
                     onPressed: () async {
@@ -1721,18 +1941,18 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                   ),
                   if (_cameraStreaming)
                     ActionChip(
-                      backgroundColor: Colors.white,
-                      side: BorderSide.none,
-                      avatar: const Icon(
+                      backgroundColor: cs.elevatedControl,
+                      side: BorderSide(color: cs.cardBorder),
+                      avatar: Icon(
                         Icons.cameraswitch_rounded,
                         size: 18,
-                        color: Color(0xFF3F43B0),
+                        color: cs.primary,
                       ),
-                      label: const Text(
+                      label: Text(
                         'Flip Lens',
                         style: TextStyle(
                           fontWeight: FontWeight.w700,
-                          color: Color(0xFF0A0C6B),
+                          color: cs.onSurface,
                         ),
                       ),
                       onPressed: () {
@@ -1741,18 +1961,18 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                       },
                     ),
                   ActionChip(
-                    backgroundColor: const Color(0xFFFFD6DC),
+                    backgroundColor: cs.tertiaryContainer,
                     side: BorderSide.none,
                     avatar: Icon(
                       _micStreaming ? Icons.mic_rounded : Icons.mic_none_rounded,
                       size: 18,
-                      color: const Color(0xFF4E111B),
+                      color: cs.onTertiaryContainer,
                     ),
                     label: Text(
                       _micStreaming ? 'Stop Mic' : 'Continuity Mic',
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontWeight: FontWeight.w700,
-                        color: Color(0xFF4E111B),
+                        color: cs.onTertiaryContainer,
                       ),
                     ),
                     onPressed: () async {
@@ -1774,20 +1994,20 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                     },
                   ),
                   ActionChip(
-                    backgroundColor: const Color(0xFFD6F5E3),
+                    backgroundColor: cs.primaryContainer,
                     side: BorderSide.none,
                     avatar: Icon(
                       _audioReceiving
                           ? Icons.headphones_rounded
                           : Icons.headphones_outlined,
                       size: 18,
-                      color: const Color(0xFF0A3320),
+                      color: cs.onPrimaryContainer,
                     ),
                     label: Text(
                       _audioReceiving ? 'Stop PC Audio' : 'PC Audio Sink',
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontWeight: FontWeight.w700,
-                        color: Color(0xFF0A3320),
+                        color: cs.onPrimaryContainer,
                       ),
                     ),
                     onPressed: () async {
@@ -1810,18 +2030,18 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                   ),
                   if (_pcAuthenticated && _pcPeer != null)
                     ActionChip(
-                      backgroundColor: const Color(0xFFFFE8C8),
+                      backgroundColor: cs.secondaryContainer,
                       side: BorderSide.none,
-                      avatar: const Icon(
+                      avatar: Icon(
                         Icons.desktop_windows_rounded,
                         size: 18,
-                        color: Color(0xFF422600),
+                        color: cs.onSecondaryContainer,
                       ),
-                      label: const Text(
+                      label: Text(
                         'Sidecar Display',
                         style: TextStyle(
                           fontWeight: FontWeight.w700,
-                          color: Color(0xFF422600),
+                          color: cs.onSecondaryContainer,
                         ),
                       ),
                       onPressed: () {
@@ -1841,18 +2061,18 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                     ),
                   if (_pcAuthenticated)
                     ActionChip(
-                      backgroundColor: const Color(0xFFE0E0FF),
+                      backgroundColor: cs.primaryContainer,
                       side: BorderSide.none,
-                      avatar: const Icon(
+                      avatar: Icon(
                         Icons.photo_camera_rounded,
                         size: 18,
-                        color: Color(0xFF0A0C6B),
+                        color: cs.onPrimaryContainer,
                       ),
-                      label: const Text(
+                      label: Text(
                         'Snap Photo → PC',
                         style: TextStyle(
                           fontWeight: FontWeight.w700,
-                          color: Color(0xFF0A0C6B),
+                          color: cs.onPrimaryContainer,
                         ),
                       ),
                       onPressed: () async {
@@ -1870,18 +2090,18 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                     ),
                   if (_pcAuthenticated)
                     ActionChip(
-                      backgroundColor: const Color(0xFFD6F5E3),
+                      backgroundColor: cs.secondaryContainer,
                       side: BorderSide.none,
-                      avatar: const Icon(
+                      avatar: Icon(
                         Icons.document_scanner_rounded,
                         size: 18,
-                        color: Color(0xFF0A3320),
+                        color: cs.onSecondaryContainer,
                       ),
-                      label: const Text(
+                      label: Text(
                         'Scan Doc → PC',
                         style: TextStyle(
                           fontWeight: FontWeight.w700,
-                          color: Color(0xFF0A3320),
+                          color: cs.onSecondaryContainer,
                         ),
                       ),
                       onPressed: () async {
@@ -1898,22 +2118,22 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                       },
                     ),
                   ActionChip(
-                    backgroundColor: const Color(0xFFFFE8C8),
+                    backgroundColor: cs.tertiaryContainer,
                     side: BorderSide.none,
                     avatar: Icon(
                       _phoneStateGranted
                           ? Icons.phone_in_talk_rounded
                           : Icons.phone_disabled_rounded,
                       size: 18,
-                      color: const Color(0xFF422600),
+                      color: cs.onTertiaryContainer,
                     ),
                     label: Text(
                       _phoneStateGranted
                           ? 'Call Auto-Pause On'
                           : 'Call Auto-Pause',
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontWeight: FontWeight.w700,
-                        color: Color(0xFF422600),
+                        color: cs.onTertiaryContainer,
                       ),
                     ),
                     onPressed: () async {
@@ -1931,18 +2151,18 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                     },
                   ),
                   ActionChip(
-                    backgroundColor: const Color(0xFFBDF0F1),
-                    side: BorderSide.none,
-                    avatar: const Icon(
+                    backgroundColor: cs.elevatedControl,
+                    side: BorderSide(color: cs.cardBorder),
+                    avatar: Icon(
                       Icons.tv_rounded,
                       size: 18,
-                      color: Color(0xFF00696B),
+                      color: cs.primary,
                     ),
-                    label: const Text(
+                    label: Text(
                       'TV Receiver Mode',
                       style: TextStyle(
                         fontWeight: FontWeight.w700,
-                        color: Color(0xFF002021),
+                        color: cs.onSurface,
                       ),
                     ),
                     onPressed: () {
@@ -1955,7 +2175,8 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
             ],
           ),
         ),
-      ),
+      );
+        },
       ),
     );
   }
@@ -1969,9 +2190,13 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     required Color accentFg,
     VoidCallback? onTap,
   }) {
+    final cs = Theme.of(context).colorScheme;
     return Material(
-      color: Colors.white,
-      borderRadius: BorderRadius.circular(24),
+      color: cs.cardSurface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(24),
+        side: BorderSide(color: cs.cardBorder),
+      ),
       child: ListTile(
         contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
@@ -1979,34 +2204,34 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           width: 44,
           height: 44,
           decoration: BoxDecoration(
-            color: active ? accentBg : const Color(0xFFFFF1EC),
+            color: active ? accentBg : cs.surfaceContainerLow,
             borderRadius: BorderRadius.circular(16),
           ),
           child: Icon(
             icon,
-            color: active ? accentFg : const Color(0xFF6B4A3F),
+            color: active ? accentFg : cs.onSurfaceVariant,
           ),
         ),
         title: Text(
           title,
-          style: const TextStyle(
+          style: TextStyle(
             fontWeight: FontWeight.w800,
-            color: Color(0xFF3A0B00),
+            color: cs.onSurface,
           ),
         ),
         subtitle: Text(
           subtitle,
-          style: const TextStyle(
+          style: TextStyle(
             fontSize: 12,
             fontWeight: FontWeight.w600,
-            color: Color(0xFF6B4A3F),
+            color: cs.onSurfaceVariant,
           ),
         ),
         trailing: Icon(
           active
               ? Icons.verified_user_rounded
               : Icons.radio_button_unchecked_rounded,
-          color: active ? accentFg : const Color(0xFFCFA89A),
+          color: active ? accentFg : cs.outline,
         ),
         onTap: onTap,
       ),
@@ -2051,6 +2276,8 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _themeSyncSub?.cancel();
+    _nativeControlSub?.cancel();
     _peersSub?.cancel();
     _pcConnSub?.cancel();
     _tvConnSub?.cancel();
@@ -2069,305 +2296,321 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
 
   @override
   Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
     final tvRemoteSocket = _tvAuthenticated ? _tvWs : _pcWs;
     final shieldActive = _isShieldActive();
 
     final screenSize = MediaQuery.of(context).size;
 
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return Scaffold(
       body: Stack(
         children: [
           Container(
-            decoration: const BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: [
-              Color(0xFFFFCDBD),
-              Color(0xFFFFE9E1),
-              Color(0xFFFFF8F5),
-            ],
-            stops: [0.0, 0.40, 1.0],
-          ),
-        ),
-        child: SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(20, 14, 20, 14),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                // Header: CONNECTED TO + Giant 42px Display Title (tappable for Mesh)
-                GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: _openEcosystemSheet,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        _headerEyebrow(),
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: 1.2,
-                          color: Color(0xFFA63B1F),
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        _headerTitle(),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 42,
-                          height: 1.02,
-                          fontWeight: FontWeight.w900,
-                          letterSpacing: -1.3,
-                          color: Color(0xFF3A0B00),
-                        ),
-                      ),
-                    ],
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [
+                  Color.alphaBlend(
+                    cs.primary.withValues(alpha: isDark ? 0.08 : 0.10),
+                    cs.surface,
                   ),
-                ),
-
-                const SizedBox(height: 16),
-
-                // Controls Row: Asymmetric PC | TV Connected Group + White Shield Badge
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  cs.surface,
+                ],
+                stops: const [0.0, 0.35],
+              ),
+            ),
+            child: SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(20, 14, 20, 14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
+                    // Header: CONNECTED TO + Giant 42px Display Title (tappable for Mesh)
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: _openEcosystemSheet,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            _headerEyebrow(),
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: 1.2,
+                              color: cs.primary,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            _headerTitle(),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 42,
+                              height: 1.02,
+                              fontWeight: FontWeight.w900,
+                              letterSpacing: -1.3,
+                              color: cs.onSurface,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+
+                    const SizedBox(height: 16),
+
+                    // Controls Row: Asymmetric PC | TV Connected Group + Shield Badge
                     Row(
-                      mainAxisSize: MainAxisSize.min,
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        _segmentButton(
-                          label: widget.l10n.t('tab.pc'),
-                          selected: _tabIndex == 0,
-                          borderRadius: const BorderRadius.only(
-                            topLeft: Radius.circular(26),
-                            bottomLeft: Radius.circular(26),
-                            topRight: Radius.circular(10),
-                            bottomRight: Radius.circular(10),
-                          ),
-                          onTap: () {
-                            HapticFeedback.selectionClick();
-                            _selectTab(0);
-                          },
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            _segmentButton(
+                              label: widget.l10n.t('tab.pc'),
+                              selected: _tabIndex == 0,
+                              borderRadius: const BorderRadius.only(
+                                topLeft: Radius.circular(26),
+                                bottomLeft: Radius.circular(26),
+                                topRight: Radius.circular(10),
+                                bottomRight: Radius.circular(10),
+                              ),
+                              onTap: () {
+                                HapticFeedback.selectionClick();
+                                _selectTab(0);
+                              },
+                            ),
+                            const SizedBox(width: 4),
+                            _segmentButton(
+                              label: widget.l10n.t('tab.tv'),
+                              selected: _tabIndex == 1,
+                              borderRadius: const BorderRadius.only(
+                                topLeft: Radius.circular(10),
+                                bottomLeft: Radius.circular(10),
+                                topRight: Radius.circular(26),
+                                bottomRight: Radius.circular(26),
+                              ),
+                              onTap: () {
+                                HapticFeedback.selectionClick();
+                                _selectTab(1);
+                              },
+                            ),
+                          ],
                         ),
-                        const SizedBox(width: 4),
-                        _segmentButton(
-                          label: widget.l10n.t('tab.tv'),
-                          selected: _tabIndex == 1,
-                          borderRadius: const BorderRadius.only(
-                            topLeft: Radius.circular(10),
-                            bottomLeft: Radius.circular(10),
-                            topRight: Radius.circular(26),
-                            bottomRight: Radius.circular(26),
+                        Material(
+                          color: cs.cardSurface,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14),
+                            side: BorderSide(color: cs.cardBorder),
                           ),
-                          onTap: () {
-                            HapticFeedback.selectionClick();
-                            _selectTab(1);
-                          },
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(14),
+                            onTap: _openEcosystemSheet,
+                            child: Container(
+                              height: 40,
+                              padding: const EdgeInsets.symmetric(horizontal: 14),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    shieldActive
+                                        ? Icons.shield_outlined
+                                        : Icons.link_rounded,
+                                    size: 18,
+                                    color: cs.primary,
+                                  ),
+                                  const SizedBox(width: 7),
+                                  Text(
+                                    _shieldLabel(),
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w800,
+                                      color: cs.onSurface,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
                         ),
                       ],
                     ),
-                    Material(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(14),
-                      child: InkWell(
-                        borderRadius: BorderRadius.circular(14),
-                        onTap: _openEcosystemSheet,
-                        child: Container(
-                          height: 40,
-                          padding: const EdgeInsets.symmetric(horizontal: 14),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                shieldActive
-                                    ? Icons.shield_outlined
-                                    : Icons.link_rounded,
-                                size: 18,
-                                color: const Color(0xFFA63B1F),
-                              ),
-                              const SizedBox(width: 7),
-                              Text(
-                                _shieldLabel(),
-                                style: const TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w800,
-                                  color: Color(0xFF3A0B00),
+
+                    const SizedBox(height: 12),
+
+                    // Show compact PC mini-bar ONLY on Touchpad tab so Remote tab has a single Unified Player Card
+                    if (_tabIndex == 0 &&
+                        _pcAuthenticated &&
+                        _pcMedia != null &&
+                        (_pcMedia!['status'] as String?) != 'stopped') ...[
+                      _nowPlayingBar(cs, _pcMedia!),
+                      const SizedBox(height: 12),
+                    ],
+
+                    if (_voiceStatus == 'listening') ...[
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 14, vertical: 10),
+                        decoration: BoxDecoration(
+                          color: cs.inverseSurface,
+                          borderRadius: BorderRadius.circular(20),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(Icons.mic_rounded,
+                                color: cs.primaryContainer, size: 18),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                _voicePartial.isNotEmpty
+                                    ? _voicePartial
+                                    : 'Listening with Phone mic for TV Voice Search...',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
+                                  color: cs.onInverseSurface,
                                 ),
                               ),
-                            ],
+                            ),
+                            TextButton(
+                              onPressed: () {
+                                _voiceSessionId = null;
+                                setState(() => _voiceStatus = 'idle');
+                                unawaited(
+                                    widget.platformBridge.stopTvVoiceListening());
+                              },
+                              child: Text(
+                                'Stop',
+                                style: TextStyle(color: cs.primaryContainer),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                    ],
+
+                    // Main Content Viewport
+                    Expanded(
+                      child: IndexedStack(
+                        index: _tabIndex,
+                        children: [
+                          TouchpadScreen(
+                            deviceId: _deviceId,
+                            wsClient: _pcWs,
+                            showKeyboardBar: _keyboardBarOpen,
+                            onCloseKeyboard: () =>
+                                setState(() => _keyboardBarOpen = false),
                           ),
+                          RemoteScreen(
+                            deviceId: _deviceId,
+                            wsClient: tvRemoteSocket,
+                            tvMedia: _tvMedia,
+                            pcMedia: _pcMedia,
+                            onControlTvMedia: _sendTvMediaControl,
+                            onControlPcMedia: _sendMediaControl,
+                            platformBridge: widget.platformBridge,
+                            pcConnected: _pcAuthenticated,
+                            onSendPcVoiceMessage: (m) {
+                              if (_pcAuthenticated) _pcWs.send(m);
+                            },
+                            openVoiceSeq: _openVoiceSeq,
+                          ),
+                          FilesScreen(
+                            platformBridge: widget.platformBridge,
+                            transferService: _transferService,
+                            pcPeer: _pcAuthenticated ? _pcPeer : null,
+                            tvPeer: _tvAuthenticated ? _tvPeer : null,
+                            pcWs: _pcWs,
+                            tvWs: _tvWs,
+                            pcCaps: _pcCaps,
+                            tvCaps: _tvCaps,
+                            l10n: widget.l10n,
+                          ),
+                        ],
+                      ),
+                    ),
+
+                    const SizedBox(height: 14),
+
+                    // Floating Expressive Pill Dock
+                    Center(
+                      child: Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: cs.dockSurface,
+                          borderRadius: BorderRadius.circular(40),
+                          border: Border.all(color: cs.cardBorder),
+                          boxShadow: [
+                            BoxShadow(
+                              color: cs.shadow.withValues(alpha: 0.14),
+                              blurRadius: 20,
+                              offset: const Offset(0, 8),
+                            ),
+                          ],
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            _dockButton(
+                              cs: cs,
+                              tooltip: widget.l10n.t('dock.keyboard'),
+                              icon: Icons.keyboard_alt_outlined,
+                              active: _tabIndex == 0,
+                              onTap: () {
+                                HapticFeedback.selectionClick();
+                                if (_tabIndex == 0) {
+                                  setState(() => _keyboardBarOpen = !_keyboardBarOpen);
+                                } else {
+                                  _selectTab(0);
+                                  setState(() => _keyboardBarOpen = true);
+                                }
+                              },
+                            ),
+                            const SizedBox(width: 6),
+                            _dockButton(
+                              cs: cs,
+                              tooltip: widget.l10n.t('dock.clipboard'),
+                              icon: Icons.content_paste_go_rounded,
+                              active: false,
+                              onTap: _sendPhoneClipboard,
+                            ),
+                            const SizedBox(width: 6),
+                            _dockButton(
+                              cs: cs,
+                              tooltip: widget.l10n.t('dock.remote'),
+                              icon: Icons.tv_rounded,
+                              active: _tabIndex == 1,
+                              onTap: () {
+                                HapticFeedback.selectionClick();
+                                _selectTab(1);
+                              },
+                            ),
+                            const SizedBox(width: 6),
+                            _dockButton(
+                              cs: cs,
+                              tooltip: widget.l10n.t('dock.files'),
+                              icon: Icons.folder_outlined,
+                              active: _tabIndex == 2,
+                              onTap: () {
+                                HapticFeedback.selectionClick();
+                                _selectTab(2);
+                              },
+                            ),
+                          ],
                         ),
                       ),
                     ),
                   ],
                 ),
-
-                const SizedBox(height: 12),
-
-                if (_pcAuthenticated &&
-                    _pcMedia != null &&
-                    (_pcMedia!['status'] as String?) != 'stopped') ...[
-                  _nowPlayingBar(_pcMedia!),
-                  const SizedBox(height: 12),
-                ],
-
-                if (_voiceStatus == 'listening') ...[
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 14, vertical: 10),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF2B1710),
-                      borderRadius: BorderRadius.circular(20),
-                    ),
-                    child: Row(
-                      children: [
-                        const Icon(Icons.mic_rounded,
-                            color: Color(0xFFFFDBD0), size: 18),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            _voicePartial.isNotEmpty
-                                ? _voicePartial
-                                : 'Listening with Phone mic for TV Voice Search...',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w700,
-                              color: Color(0xFFFFF8F5),
-                            ),
-                          ),
-                        ),
-                        TextButton(
-                          onPressed: () {
-                            _voiceSessionId = null;
-                            setState(() => _voiceStatus = 'idle');
-                            unawaited(
-                                widget.platformBridge.stopTvVoiceListening());
-                          },
-                          child: const Text(
-                            'Stop',
-                            style: TextStyle(color: Color(0xFFFFDBD0)),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                ],
-
-                // Main Content Viewport
-                Expanded(
-                  child: IndexedStack(
-                    index: _tabIndex,
-                    children: [
-                      TouchpadScreen(
-                        deviceId: _deviceId,
-                        wsClient: _pcWs,
-                        showKeyboardBar: _keyboardBarOpen,
-                        onCloseKeyboard: () =>
-                            setState(() => _keyboardBarOpen = false),
-                      ),
-                      RemoteScreen(
-                        deviceId: _deviceId,
-                        wsClient: tvRemoteSocket,
-                        tvMedia: _tvMedia,
-                        onControlTvMedia: _sendTvMediaControl,
-                        platformBridge: widget.platformBridge,
-                        pcConnected: _pcAuthenticated,
-                        onSendPcVoiceMessage: (m) {
-                          if (_pcAuthenticated) _pcWs.send(m);
-                        },
-                        openVoiceSeq: _openVoiceSeq,
-                      ),
-                      FilesScreen(
-                        platformBridge: widget.platformBridge,
-                        transferService: _transferService,
-                        pcPeer: _pcAuthenticated ? _pcPeer : null,
-                        tvPeer: _tvAuthenticated ? _tvPeer : null,
-                        pcWs: _pcWs,
-                        tvWs: _tvWs,
-                        pcCaps: _pcCaps,
-                        tvCaps: _tvCaps,
-                        l10n: widget.l10n,
-                      ),
-                    ],
-                  ),
-                ),
-
-                const SizedBox(height: 14),
-
-                // Floating #2B1710 Espresso Expressive Pill Dock
-                Center(
-                  child: Container(
-                    padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF2B1710),
-                      borderRadius: BorderRadius.circular(40),
-                      boxShadow: [
-                        BoxShadow(
-                          color: const Color(0xFF2B1710).withValues(alpha: 0.24),
-                          blurRadius: 20,
-                          offset: const Offset(0, 8),
-                        ),
-                      ],
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        _dockButton(
-                          tooltip: widget.l10n.t('dock.keyboard'),
-                          icon: Icons.keyboard_alt_outlined,
-                          active: _tabIndex == 0,
-                          onTap: () {
-                            HapticFeedback.selectionClick();
-                            if (_tabIndex == 0) {
-                              setState(() => _keyboardBarOpen = !_keyboardBarOpen);
-                            } else {
-                              _selectTab(0);
-                              setState(() => _keyboardBarOpen = true);
-                            }
-                          },
-                        ),
-                        const SizedBox(width: 6),
-                        _dockButton(
-                          tooltip: widget.l10n.t('dock.clipboard'),
-                          icon: Icons.content_paste_go_rounded,
-                          active: false,
-                          onTap: _sendPhoneClipboard,
-                        ),
-                        const SizedBox(width: 6),
-                        _dockButton(
-                          tooltip: widget.l10n.t('dock.remote'),
-                          icon: Icons.tv_rounded,
-                          active: _tabIndex == 1,
-                          onTap: () {
-                            HapticFeedback.selectionClick();
-                            _selectTab(1);
-                          },
-                        ),
-                        const SizedBox(width: 6),
-                        _dockButton(
-                          tooltip: widget.l10n.t('dock.files'),
-                          icon: Icons.folder_outlined,
-                          active: _tabIndex == 2,
-                          onTap: () {
-                            HapticFeedback.selectionClick();
-                            _selectTab(2);
-                          },
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ],
+              ),
             ),
           ),
-        ),
-      ),
           if (_findRinging)
             Positioned(
               top: MediaQuery.of(context).padding.top + 12,
@@ -2376,37 +2619,41 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
               child: Material(
                 elevation: 10,
                 borderRadius: BorderRadius.circular(24),
-                color: const Color(0xFFA63B1F),
+                color: cs.primary,
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
                   child: Row(
                     children: [
-                      const Icon(Icons.notifications_active_rounded, color: Colors.white, size: 28),
+                      Icon(Icons.notifications_active_rounded,
+                          color: cs.onPrimary, size: 28),
                       const SizedBox(width: 12),
                       Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            const Text(
+                            Text(
                               'Find My Phone',
                               style: TextStyle(
-                                color: Colors.white,
+                                color: cs.onPrimary,
                                 fontWeight: FontWeight.w900,
                                 fontSize: 16,
                               ),
                             ),
                             Text(
                               _findMessage,
-                              style: const TextStyle(color: Color(0xFFFFDBD0), fontSize: 12),
+                              style: TextStyle(
+                                color: cs.onPrimary.withValues(alpha: 0.85),
+                                fontSize: 12,
+                              ),
                             ),
                           ],
                         ),
                       ),
                       FilledButton(
                         style: FilledButton.styleFrom(
-                          backgroundColor: Colors.white,
-                          foregroundColor: const Color(0xFF3A0B00),
+                          backgroundColor: cs.surfaceContainerLowest,
+                          foregroundColor: cs.onSurface,
                         ),
                         onPressed: () async {
                           await widget.platformBridge.stopFindDeviceAlarm();
@@ -2431,8 +2678,8 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                   height: 28,
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
-                    color: const Color(0xFFA63B1F).withValues(alpha: 0.85),
-                    border: Border.all(color: Colors.white, width: 3),
+                    color: cs.primary.withValues(alpha: 0.85),
+                    border: Border.all(color: cs.onPrimary, width: 3),
                     boxShadow: [
                       BoxShadow(
                         color: Colors.black.withValues(alpha: 0.3),
@@ -2448,7 +2695,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     );
   }
 
-  Widget _nowPlayingBar(Map<String, dynamic> media) {
+  Widget _nowPlayingBar(ColorScheme cs, Map<String, dynamic> media) {
     final title = (media['title'] as String?) ?? 'Playing on PC';
     final artist = (media['artist'] as String?) ?? '';
     final player = (media['player'] as String?) ?? 'PC';
@@ -2457,11 +2704,12 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
       decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.92),
+        color: cs.mediaCardSurface,
         borderRadius: BorderRadius.circular(24),
+        border: Border.all(color: cs.cardBorder),
         boxShadow: [
           BoxShadow(
-            color: const Color(0xFF3A0B00).withValues(alpha: 0.06),
+            color: cs.shadow.withValues(alpha: 0.06),
             blurRadius: 12,
             offset: const Offset(0, 4),
           ),
@@ -2473,13 +2721,13 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
             width: 38,
             height: 38,
             decoration: BoxDecoration(
-              color: const Color(0xFFFFDBD0),
+              color: cs.primaryContainer,
               borderRadius: BorderRadius.circular(14),
             ),
             child: Icon(
               playing ? Icons.graphic_eq_rounded : Icons.music_note_rounded,
               size: 20,
-              color: const Color(0xFFA63B1F),
+              color: cs.primary,
             ),
           ),
           const SizedBox(width: 10),
@@ -2492,20 +2740,20 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                   title,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w800,
-                    color: Color(0xFF3A0B00),
+                    color: cs.onSurface,
                   ),
                 ),
                 Text(
                   artist.isNotEmpty ? '$artist · $player' : player,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 11,
                     fontWeight: FontWeight.w600,
-                    color: Color(0xFF6B4A3F),
+                    color: cs.onSurfaceVariant,
                   ),
                 ),
               ],
@@ -2513,21 +2761,23 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           ),
           IconButton(
             visualDensity: VisualDensity.compact,
-            icon: const Icon(Icons.skip_previous_rounded, color: Color(0xFF3A0B00)),
+            icon: Icon(Icons.skip_previous_rounded, color: cs.onSurface),
             onPressed: () => _sendMediaControl('previous'),
           ),
           IconButton(
             visualDensity: VisualDensity.compact,
             icon: Icon(
-              playing ? Icons.pause_circle_filled_rounded : Icons.play_circle_filled_rounded,
+              playing
+                  ? Icons.pause_circle_filled_rounded
+                  : Icons.play_circle_filled_rounded,
               size: 30,
-              color: const Color(0xFFA63B1F),
+              color: cs.primary,
             ),
             onPressed: () => _sendMediaControl('play_pause'),
           ),
           IconButton(
             visualDensity: VisualDensity.compact,
-            icon: const Icon(Icons.skip_next_rounded, color: Color(0xFF3A0B00)),
+            icon: Icon(Icons.skip_next_rounded, color: cs.onSurface),
             onPressed: () => _sendMediaControl('next'),
           ),
         ],
@@ -2541,12 +2791,14 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     required BorderRadius borderRadius,
     required VoidCallback onTap,
   }) {
+    final cs = Theme.of(context).colorScheme;
     return AnimatedContainer(
       duration: const Duration(milliseconds: 220),
       curve: Curves.easeOutBack,
       decoration: BoxDecoration(
-        color: selected ? const Color(0xFFA63B1F) : Colors.white,
+        color: selected ? cs.primary : cs.elevatedControl,
         borderRadius: borderRadius,
+        border: selected ? null : Border.all(color: cs.cardBorder),
       ),
       child: Material(
         color: Colors.transparent,
@@ -2564,7 +2816,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                   style: TextStyle(
                     fontSize: 16,
                     fontWeight: FontWeight.w800,
-                    color: selected ? Colors.white : const Color(0xFF3A0B00),
+                    color: selected ? cs.onPrimary : cs.onSurface,
                   ),
                 ),
               ),
@@ -2576,6 +2828,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   }
 
   Widget _dockButton({
+    required ColorScheme cs,
     required String tooltip,
     required IconData icon,
     required bool active,
@@ -2589,7 +2842,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
         width: 60,
         height: 56,
         decoration: BoxDecoration(
-          color: active ? const Color(0xFFA63B1F) : Colors.transparent,
+          color: active ? cs.primary : Colors.transparent,
           borderRadius: BorderRadius.circular(28),
         ),
         child: Material(
@@ -2601,7 +2854,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
             child: Icon(
               icon,
               size: 26,
-              color: active ? Colors.white : const Color(0xFFFFE9E1),
+              color: active ? cs.onPrimary : cs.onSurfaceVariant,
             ),
           ),
         ),

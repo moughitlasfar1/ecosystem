@@ -2,6 +2,8 @@ package com.ecosystem.client
 
 import android.Manifest
 import android.app.Activity
+import android.app.ActivityOptions
+import android.app.PendingIntent
 import android.app.UiModeManager
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -9,6 +11,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -17,6 +20,7 @@ import android.os.PowerManager
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Base64
+import android.widget.Toast
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
@@ -33,6 +37,36 @@ class MainActivity : FlutterActivity() {
 
         @Volatile
         var platformChannel: MethodChannel? = null
+
+        private val uiHandler = Handler(Looper.getMainLooper())
+
+        fun dispatchNativeControlAction(payload: Map<String, Any?>): Boolean {
+            val ch = platformChannel ?: return false
+            uiHandler.post {
+                try {
+                    ch.invokeMethod("onNativeControlAction", payload)
+                } catch (_: Exception) {
+                }
+            }
+            return true
+        }
+
+        fun createBalSafeActivityPendingIntent(
+            context: Context,
+            requestCode: Int,
+            intent: Intent
+        ): PendingIntent {
+            val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val opts = ActivityOptions.makeBasic()
+                    .setPendingIntentCreatorBackgroundActivityStartMode(
+                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                    )
+                PendingIntent.getActivity(context, requestCode, intent, flags, opts.toBundle())
+            } else {
+                PendingIntent.getActivity(context, requestCode, intent, flags)
+            }
+        }
     }
 
     private var pendingPickResult: MethodChannel.Result? = null
@@ -46,6 +80,7 @@ class MainActivity : FlutterActivity() {
     private val pendingSharedPaths = mutableListOf<String>()
     private val pendingSharedTexts = mutableListOf<Map<String, String>>()
     private var pendingLaunchAction: String? = null
+    private var pendingClipboardSendOnFocus: Boolean = false
     private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -402,6 +437,42 @@ class MainActivity : FlutterActivity() {
                     result.success(true)
                 }
 
+                "adjustLocalVolume" -> {
+                    val direction = call.argument<Int>("direction") ?: 0
+                    val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                    val adjust = when {
+                        direction > 0 -> AudioManager.ADJUST_RAISE
+                        direction < 0 -> AudioManager.ADJUST_LOWER
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.M -> AudioManager.ADJUST_TOGGLE_MUTE
+                        else -> AudioManager.ADJUST_MUTE
+                    }
+                    am.adjustStreamVolume(
+                        AudioManager.STREAM_MUSIC,
+                        adjust,
+                        AudioManager.FLAG_SHOW_UI
+                    )
+                    val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                    val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                    val muted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        am.isStreamMute(AudioManager.STREAM_MUSIC)
+                    } else {
+                        cur == 0
+                    }
+                    result.success(mapOf("volume" to cur.toDouble() / max.toDouble(), "muted" to muted))
+                }
+
+                "getLocalVolume" -> {
+                    val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                    val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                    val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                    val muted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        am.isStreamMute(AudioManager.STREAM_MUSIC)
+                    } else {
+                        cur == 0
+                    }
+                    result.success(mapOf("volume" to cur.toDouble() / max.toDouble(), "muted" to muted))
+                }
+
                 "updateRemoteMediaSession" -> {
                     val target = call.argument<String>("target") ?: "pc"
                     val player = call.argument<String>("player") ?: ""
@@ -544,14 +615,62 @@ class MainActivity : FlutterActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handleShareIntent(intent)
         handleLaunchActionIntent(intent)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && pendingClipboardSendOnFocus) {
+            executePendingClipboardSend()
+        }
+    }
+
+    private fun executePendingClipboardSend() {
+        if (!pendingClipboardSendOnFocus) return
+        pendingClipboardSendOnFocus = false
+        try {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = clipboard.primaryClip
+            val text = if (clip != null && clip.itemCount > 0) {
+                clip.getItemAt(0).coerceToText(this)?.toString().orEmpty()
+            } else {
+                ""
+            }
+            if (text.isEmpty()) {
+                Toast.makeText(this, "Phone clipboard is empty", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val sent = EcosystemClipboardService.pushClipboardTextNow(this, text)
+            if (sent) {
+                Toast.makeText(this, "Sent clipboard to Ecosystem ✓", Toast.LENGTH_SHORT).show()
+            } else {
+                EcosystemClipboardService.ensureConnected(this)
+                Toast.makeText(this, "PC/TV offline — open Ecosystem to pair", Toast.LENGTH_SHORT).show()
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun handleLaunchActionIntent(intent: Intent?) {
         val raw = intent?.getStringExtra(EXTRA_LAUNCH_ACTION)
         val normalized = QuickActionHelpers.normalizeLaunchAction(raw) ?: return
         intent?.removeExtra(EXTRA_LAUNCH_ACTION)
+        if (normalized == "send_clipboard") {
+            pendingClipboardSendOnFocus = true
+            mainHandler.post {
+                if (hasWindowFocus()) {
+                    executePendingClipboardSend()
+                }
+            }
+            mainHandler.postDelayed({
+                if (pendingClipboardSendOnFocus && hasWindowFocus()) {
+                    executePendingClipboardSend()
+                }
+            }, 350L)
+            return
+        }
         mainHandler.post {
             pendingLaunchAction = normalized
             platformChannel?.invokeMethod("onLaunchAction", normalized)

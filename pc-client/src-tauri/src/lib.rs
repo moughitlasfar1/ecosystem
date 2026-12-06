@@ -41,7 +41,7 @@ use crate::mic_bridge::MicStatus;
 use crate::mpris_bridge::MediaStateInfo;
 use crate::network_listener::{
     DeviceTelemetryInfo, HandoffItem, MirroredNotification, PhoneStorageSnapshot, ServiceState,
-    SessionCapability, SessionGrantsSnapshot,
+    SessionCapability, SessionGrantsSnapshot, ThemeSyncState,
 };
 use crate::pairing::{
     FileConsentMode, PairedPeer, PairingManager, PeerPermissions, PendingPairInfo,
@@ -113,6 +113,7 @@ pub struct HubStatus {
     pub connected_peer_ids: Vec<String>,
     pub active_transfers: Vec<TransferSummary>,
     pub pending_transfers: Vec<PendingTransferPrompt>,
+    pub theme_state: Option<ThemeSyncState>,
 }
 
 fn build_pairing_uri(
@@ -191,6 +192,7 @@ fn get_hub_status(app: tauri::AppHandle, ctx: State<'_, AppContext>) -> HubStatu
         connected_peer_ids: ctx.service_state.connected_peer_ids(),
         active_transfers: ctx.transfers.list_transfers(),
         pending_transfers: ctx.transfers.list_pending_prompts(),
+        theme_state: ctx.service_state.theme_state(),
     }
 }
 
@@ -289,6 +291,41 @@ fn broadcast_trust_circle_sync(
     if let Ok(json) = serde_json::to_string(&env) {
         let _ = outbound_tx.send(json);
     }
+}
+
+#[tauri::command]
+fn sync_theme(
+    ctx: State<'_, AppContext>,
+    seed: u32,
+    mode: String,
+    use_dynamic_color: Option<bool>,
+    preset_id: Option<String>,
+) -> Result<ThemeSyncState, String> {
+    if !matches!(mode.as_str(), "light" | "dark" | "system") {
+        return Err("Theme mode must be 'light', 'dark', or 'system'".to_string());
+    }
+    let next = ThemeSyncState {
+        seed,
+        mode: mode.clone(),
+        use_dynamic_color,
+        preset_id: preset_id.clone(),
+        updated_at: crate::protocol::now_millis(),
+        source_device_id: ctx.device_id.clone(),
+    };
+    ctx.service_state.set_theme_state(next.clone());
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::ThemeSync {
+            seed,
+            mode,
+            use_dynamic_color,
+            preset_id,
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&env) {
+        let _ = ctx.outbound_tx.send(json);
+    }
+    Ok(next)
 }
 
 #[tauri::command]
@@ -1741,6 +1778,7 @@ pub fn run() {
             check_for_updates,
             install_kde_launcher,
             run_ecosystem_doctor,
+            sync_theme,
             sync_trust_circle,
             export_trust_circle_backup,
             import_trust_circle_backup,

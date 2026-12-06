@@ -11,11 +11,13 @@ class FindPcTileService : TileService() {
 
     override fun onStartListening() {
         super.onStartListening()
+        val online = EcosystemClipboardService.hasAuthenticatedPeer("pc") ||
+            MainActivity.platformChannel != null
         qsTile?.apply {
-            state = Tile.STATE_ACTIVE
+            state = if (online) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
             label = "Find My PC"
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                subtitle = "Ring Linux Hub"
+                subtitle = if (online) "Ring Linux Hub" else "PC offline"
             }
             updateTile()
         }
@@ -24,9 +26,13 @@ class FindPcTileService : TileService() {
     override fun onClick() {
         super.onClick()
         val sent = EcosystemClipboardService.ringPcFromTile(this)
+        if (!sent) {
+            EcosystemClipboardService.ensureConnected(this)
+        }
         qsTile?.apply {
+            state = if (sent) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                subtitle = if (sent) "Pinged PC ✓" else "PC offline"
+                subtitle = if (sent) "Pinged PC ✓" else "Reconnecting…"
             }
             updateTile()
         }

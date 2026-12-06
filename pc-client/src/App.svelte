@@ -4,6 +4,18 @@
   import { getCurrentWebview } from '@tauri-apps/api/webview';
   import QRCode from 'qrcode';
   import { isRtl, t as tr, type I18nKey, type Locale } from './lib/i18n';
+  import {
+    applyThemeToDocument,
+    findPresetById,
+    findPresetBySeed,
+    loadSavedTheme,
+    saveTheme,
+    subscribeSystemColorScheme,
+    THEME_PRESETS,
+    type ThemeConfig,
+    type ThemeMode,
+    type ThemePreset,
+  } from './lib/theme';
   import type {
     AdbDeviceInfo,
     ClipboardHistorySummary,
@@ -99,6 +111,8 @@
       ? (localStorage.getItem('ecosystem_locale') as Locale)
       : 'en'
   );
+  let themeConfig = $state<ThemeConfig>(loadSavedTheme());
+  let lastAppliedRemoteThemeTs = 0;
 
   function setLocale(next: Locale) {
     locale = next;
@@ -110,6 +124,38 @@
   function msg(key: I18nKey): string {
     return tr(locale, key);
   }
+
+  async function applyAndSyncTheme(next: ThemeConfig) {
+    themeConfig = next;
+    saveTheme(next);
+    applyThemeToDocument(next);
+    try {
+      await invoke('sync_theme', {
+        seed: next.seed,
+        mode: next.mode,
+        useDynamicColor: false,
+        presetId: next.presetId,
+      });
+    } catch {
+      // Ignore if invoked outside Tauri webview
+    }
+  }
+
+  function setThemeMode(mode: ThemeMode) {
+    applyAndSyncTheme({ ...themeConfig, mode });
+  }
+
+  function selectThemePreset(preset: ThemePreset) {
+    applyAndSyncTheme({
+      ...themeConfig,
+      presetId: preset.id,
+      seed: preset.seed,
+    });
+  }
+
+  $effect(() => {
+    applyThemeToDocument(themeConfig);
+  });
 
   $effect(() => {
     if (typeof document !== 'undefined') {
@@ -308,6 +354,31 @@
       adbTargets = targets;
       receivedFiles = files;
       await Promise.all([updateQr(next.pairing_uri), updateGuestQr(next.guest_remote?.url)]);
+
+      const remoteTheme = next.theme_state;
+      if (
+        remoteTheme &&
+        remoteTheme.updated_at > lastAppliedRemoteThemeTs &&
+        remoteTheme.source_device_id !== next.device_id
+      ) {
+        lastAppliedRemoteThemeTs = remoteTheme.updated_at;
+        const matched =
+          findPresetById(remoteTheme.preset_id) ?? findPresetBySeed(remoteTheme.seed);
+        const mode: ThemeMode =
+          remoteTheme.mode === 'light' ||
+          remoteTheme.mode === 'dark' ||
+          remoteTheme.mode === 'system'
+            ? remoteTheme.mode
+            : 'system';
+        const nextCfg: ThemeConfig = {
+          mode,
+          seed: (remoteTheme.seed | 0xff000000) >>> 0,
+          presetId: matched?.id ?? remoteTheme.preset_id ?? 'custom',
+        };
+        themeConfig = nextCfg;
+        saveTheme(nextCfg);
+        applyThemeToDocument(nextCfg);
+      }
 
       if (!wizardAutoChecked) {
         wizardAutoChecked = true;
@@ -1717,7 +1788,13 @@
         unlistenDrop = fn;
       })
       .catch(() => {});
+    const unsubSystemTheme = subscribeSystemColorScheme(() => {
+      if (themeConfig.mode === 'system') {
+        applyThemeToDocument(themeConfig);
+      }
+    });
     return () => {
+      unsubSystemTheme();
       clearAllHoldTimers();
       clearInterval(timer);
       clearInterval(voicePollTimer);
@@ -2007,6 +2084,16 @@
               >{loc.toUpperCase()}</button>
             {/each}
           </div>
+          <div class="mode-seg" role="group" aria-label="Theme mode">
+            {#each ['system', 'light', 'dark'] as tm}
+              <button
+                class="mode-btn"
+                class:active={themeConfig.mode === tm}
+                onclick={() => setThemeMode(tm as ThemeMode)}
+                title={`Theme: ${tm}`}
+              >{tm === 'system' ? 'Auto' : tm === 'light' ? '☀' : '☾'}</button>
+            {/each}
+          </div>
           <button
             class="btn-soft"
             style="height: 48px; border-radius: 24px;"
@@ -2175,7 +2262,7 @@
       <section class="device-grid">
         <div class="device-card card-indigo">
           <div class="blob blob-pc">
-            <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#0A0C6B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="var(--m3-on-primary-container)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <rect x="3" y="4" width="18" height="12" rx="2" />
               <path d="M8 20h8M12 16v4" />
             </svg>
@@ -2196,7 +2283,7 @@
           onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') selectedPeerType = 'phone'; }}
         >
           <div class="blob blob-phone">
-            <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="var(--md-sys-color-on-tertiary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <rect x="7" y="2" width="10" height="20" rx="2.5" />
               <path d="M11 18h2" />
             </svg>
@@ -2245,7 +2332,7 @@
           onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') selectedPeerType = 'tv'; }}
         >
           <div class="blob blob-tv">
-            <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="var(--md-sys-color-on-secondary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <rect x="2" y="6" width="20" height="13" rx="2" />
               <path d="M8 3l4 3 4-3" />
             </svg>
@@ -2534,7 +2621,7 @@
                 <strong class="media-title">Speak into Phone or PC mic — automatically searches Android TV</strong>
               {/if}
               {#if tvv.last_error}
-                <div class="file-meta" style="color: #b42318;">{tvv.last_error}</div>
+                <div class="file-meta" style="color: var(--md-sys-color-error);">{tvv.last_error}</div>
               {/if}
             </div>
             <button
@@ -2593,7 +2680,7 @@
           </div>
 
           {#if tvv.mic_mode !== 'phone' && !tvv.pc_mic_consent}
-            <div class="file-meta" style="margin-top: 8px; color: #9a5b13;">
+            <div class="file-meta" style="margin-top: 8px; color: var(--m3-coral);">
               Enable "Allow PC Mic" to use this PC's microphone (otherwise Phone Mic only).
             </div>
           {/if}
@@ -2878,9 +2965,8 @@
               {#each activeTarget === 'tv' ? tvApps : phoneApps as app}
                 <button
                   class="app-chip"
-                  style={`background:${app.bg};color:${app.fg}`}
                   onclick={() => launchApp(app.pkg, app.name)}
-                >{app.name}</button>
+                ><span class="app-chip-dot" style={`background:${app.fg}`}></span>{app.name}</button>
               {/each}
             </div>
           </div>
@@ -3308,6 +3394,39 @@
         {/if}
       </header>
 
+      <div class="surface-card" style="display: flex; flex-direction: column; gap: 14px;">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap;">
+          <div>
+            <h3 style="margin: 0 0 4px;">Material 3 Expressive Appearance</h3>
+            <div class="file-meta">
+              Choose Light, Dark, or System mode and any of 10 synchronized seed palettes across PC, Phone, and Android TV.
+            </div>
+          </div>
+          <div class="mode-seg" role="group" aria-label="Appearance mode">
+            {#each ['system', 'light', 'dark'] as tm}
+              <button
+                class="mode-btn"
+                class:active={themeConfig.mode === tm}
+                onclick={() => setThemeMode(tm as ThemeMode)}
+              >{tm.charAt(0).toUpperCase() + tm.slice(1)}</button>
+            {/each}
+          </div>
+        </div>
+        <div class="theme-preset-grid">
+          {#each THEME_PRESETS as preset}
+            <button
+              class="theme-swatch-btn"
+              class:selected={themeConfig.presetId === preset.id || themeConfig.seed === preset.seed}
+              onclick={() => selectThemePreset(preset)}
+              aria-label={`Select ${preset.name} palette`}
+            >
+              <span class="swatch-dot" style={`background: ${preset.hex}; border-color: ${preset.lightPreview};`}></span>
+              <span class="swatch-name">{preset.name}</span>
+            </button>
+          {/each}
+        </div>
+      </div>
+
       <div class="surface-card" style="display: flex; justify-content: space-between; align-items: center; gap: 16px;">
         <div>
           <h3 style="margin: 0 0 4px;">Start automatically on KDE login</h3>
@@ -3411,7 +3530,7 @@
           <div style="margin-top: 12px; display: flex; flex-direction: column; gap: 8px;">
             <textarea
               rows="4"
-              style="width: 100%; font-family: monospace; font-size: 12px; border-radius: 12px; padding: 10px; border: 1px solid #d0d5dd;"
+              style="width: 100%; font-family: monospace; font-size: 12px; border-radius: 12px; padding: 10px; border: 1px solid var(--md-sys-color-outline-variant); background: var(--m3-surface-soft); color: var(--m3-ink);"
               bind:value={circleRestoreJson}
               placeholder="Paste encrypted Trust Circle backup JSON..."
             ></textarea>
@@ -3836,7 +3955,7 @@
     padding: 0 5px;
     border-radius: 9px;
     background: var(--m3-coral);
-    color: #fff;
+    color: var(--md-sys-color-on-tertiary);
     font-size: 11px;
     font-weight: 800;
     display: grid;
@@ -3844,12 +3963,12 @@
   }
 
   .rail-item:hover .rail-pill {
-    background: rgba(63, 67, 176, 0.12);
+    background: color-mix(in srgb, var(--m3-primary) 12%, transparent);
   }
 
   .rail-item.active .rail-pill {
     background: var(--m3-primary);
-    color: #fff;
+    color: var(--md-sys-color-on-primary);
   }
 
   .workspace {
@@ -3908,7 +4027,7 @@
     border: 0;
     border-radius: 28px;
     background: var(--m3-primary);
-    color: #fff;
+    color: var(--md-sys-color-on-primary);
     font-size: 16px;
     font-weight: 800;
     cursor: pointer;
@@ -3949,12 +4068,12 @@
   }
 
   .device-card.selected-card {
-    box-shadow: 0 0 0 4px rgba(63, 67, 176, 0.35);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--m3-primary) 35%, transparent);
   }
 
   .card-indigo {
     background: var(--m3-primary);
-    color: #fff;
+    color: var(--md-sys-color-on-primary);
     cursor: default;
   }
 
@@ -4002,7 +4121,7 @@
   .device-sub {
     font-size: 14px;
     font-weight: 600;
-    color: var(--m3-primary-soft);
+    color: color-mix(in srgb, var(--md-sys-color-on-primary) 82%, transparent);
   }
 
   .coral-muted { color: var(--m3-coral-muted); }
@@ -4017,8 +4136,8 @@
   }
 
   .badge-indigo { background: var(--m3-primary-soft); color: var(--m3-on-primary-container); }
-  .badge-white-coral { background: #fff; color: var(--m3-on-coral-container); }
-  .badge-white-teal { background: #fff; color: var(--m3-on-teal-container); }
+  .badge-white-coral { background: color-mix(in srgb, var(--m3-surface) 90%, transparent); color: var(--m3-ink); }
+  .badge-white-teal { background: color-mix(in srgb, var(--m3-surface) 90%, transparent); color: var(--m3-ink); }
 
   .hub-bottom {
     display: grid;
@@ -4029,6 +4148,7 @@
 
   .surface-card {
     background: var(--m3-surface);
+    border: 1px solid var(--m3-card-border);
     border-radius: 40px;
     padding: 26px 30px;
     display: flex;
@@ -4054,7 +4174,7 @@
     height: 34px;
     border: 2px solid var(--m3-outline);
     border-radius: 17px;
-    background: #fff;
+    background: var(--m3-surface);
     padding: 0;
     position: relative;
     cursor: pointer;
@@ -4082,7 +4202,7 @@
     left: 30px;
     width: 24px;
     height: 24px;
-    background: #fff;
+    background: var(--md-sys-color-on-primary);
   }
 
   .coral-panel {
@@ -4157,7 +4277,7 @@
     border: 0;
     border-radius: 27px;
     background: var(--m3-coral);
-    color: #fff;
+    color: var(--md-sys-color-on-tertiary);
     font-size: 16px;
     font-weight: 800;
     cursor: pointer;
@@ -4168,8 +4288,8 @@
     height: 54px;
     border: 0;
     border-radius: 27px;
-    background: #fff;
-    color: var(--m3-on-coral-container);
+    background: color-mix(in srgb, var(--m3-surface) 90%, transparent);
+    color: var(--m3-ink);
     font-size: 16px;
     font-weight: 800;
     cursor: pointer;
@@ -4198,7 +4318,7 @@
     height: 48px;
     padding: 0 24px;
     border: 0;
-    background: #fff;
+    background: var(--m3-surface);
     color: var(--m3-ink);
     font-size: 15px;
     font-weight: 800;
@@ -4210,7 +4330,7 @@
 
   .seg-active {
     background: var(--m3-primary);
-    color: #fff;
+    color: var(--md-sys-color-on-primary);
   }
 
   .control-layout {
@@ -4256,7 +4376,7 @@
     border: 0;
     border-radius: 29px;
     background: var(--m3-primary);
-    color: #fff;
+    color: var(--md-sys-color-on-primary);
     font-size: 16px;
     font-weight: 900;
     cursor: pointer;
@@ -4272,7 +4392,7 @@
     text-align: center;
     font-size: 12px;
     font-weight: 600;
-    color: var(--m3-ink-muted, #6b6f86);
+    color: var(--m3-ink-muted);
     margin: -2px 0 12px;
   }
 
@@ -4300,7 +4420,7 @@
     border: 0;
     border-radius: 21px;
     background: var(--m3-primary);
-    color: #fff;
+    color: var(--md-sys-color-on-primary);
     font-size: 14px;
     font-weight: 800;
     cursor: pointer;
@@ -4312,7 +4432,7 @@
     border: 0;
     border-radius: 21px;
     background: var(--m3-coral);
-    color: #fff;
+    color: var(--md-sys-color-on-tertiary);
     font-size: 14px;
     font-weight: 800;
     cursor: pointer;
@@ -4324,7 +4444,7 @@
     border: 0;
     border-radius: 21px;
     background: var(--m3-teal);
-    color: #fff;
+    color: var(--md-sys-color-on-secondary);
     font-size: 14px;
     font-weight: 800;
     cursor: pointer;
@@ -4369,12 +4489,24 @@
 
   .app-chip {
     height: 40px;
-    padding: 0 16px;
-    border: 0;
+    padding: 0 14px;
+    border: 1px solid var(--m3-card-border);
     border-radius: 20px;
+    background: var(--m3-surface-soft);
+    color: var(--m3-ink);
     font-size: 14px;
     font-weight: 800;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
     cursor: pointer;
+  }
+
+  .app-chip-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    flex: none;
   }
 
   .preview-img {
@@ -4435,7 +4567,7 @@
     padding: 0 14px;
     border: 2px solid var(--m3-outline);
     border-radius: 17px;
-    background: #fff;
+    background: var(--m3-surface);
     color: var(--m3-ink-muted);
     font-size: 13px;
     font-weight: 800;
@@ -4445,7 +4577,7 @@
   .perm-pill.on {
     border-color: var(--m3-primary);
     background: var(--m3-primary);
-    color: #fff;
+    color: var(--md-sys-color-on-primary);
   }
 
   .btn-revoke-pill {
@@ -4482,7 +4614,7 @@
 
   .mode-btn.active {
     background: var(--m3-primary);
-    color: #fff;
+    color: var(--md-sys-color-on-primary);
   }
 
   .transfer-prompt-panel {
@@ -4495,7 +4627,7 @@
     align-items: center;
     gap: 12px;
     flex-wrap: wrap;
-    background: rgba(255, 255, 255, 0.72);
+    background: var(--m3-surface);
     border-radius: 22px;
     padding: 14px 18px;
   }
@@ -4521,7 +4653,7 @@
     width: 100%;
     height: 8px;
     border-radius: 4px;
-    background: rgba(63, 67, 176, 0.14);
+    background: color-mix(in srgb, var(--m3-primary) 18%, transparent);
     overflow: hidden;
   }
 
@@ -4573,7 +4705,7 @@
   }
 
   .tv-status-pill.playing {
-    background: rgba(63, 67, 176, 0.14);
+    background: color-mix(in srgb, var(--m3-primary) 18%, transparent);
     color: var(--m3-primary);
   }
 
@@ -4618,7 +4750,7 @@
   }
 
   .active-chip {
-    background: rgba(63, 67, 176, 0.14);
+    background: color-mix(in srgb, var(--m3-primary) 18%, transparent);
     color: var(--m3-primary);
   }
 
@@ -4663,9 +4795,9 @@
     flex-wrap: wrap;
     padding: 10px 16px;
     border-radius: 18px;
-    background: #fef3f2;
-    border: 1.5px solid #f04438;
-    color: #7a271a;
+    background: var(--md-sys-color-error-container);
+    border: 1.5px solid var(--md-sys-color-error);
+    color: var(--md-sys-color-on-error-container);
     margin-bottom: 14px;
   }
 
@@ -4681,8 +4813,8 @@
     width: 10px;
     height: 10px;
     border-radius: 999px;
-    background: #d92d20;
-    box-shadow: 0 0 0 4px rgba(217, 45, 32, 0.22);
+    background: var(--md-sys-color-error);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--md-sys-color-error) 22%, transparent);
     flex-shrink: 0;
   }
 
@@ -4706,7 +4838,7 @@
     padding: 0 10px;
     border: 0;
     border-radius: 13px;
-    background: rgba(63, 67, 176, 0.12);
+    background: color-mix(in srgb, var(--m3-primary) 12%, transparent);
     color: var(--m3-primary);
     font-size: 12px;
     font-weight: 800;
@@ -4740,8 +4872,8 @@
     margin-left: -9px;
     margin-top: -9px;
     border-radius: 999px;
-    background: #a63b1f;
-    border: 3px solid #fff;
+    background: var(--m3-coral);
+    border: 3px solid var(--m3-surface);
     box-shadow: 0 2px 10px rgba(0, 0, 0, 0.32);
     pointer-events: none;
   }
@@ -4779,7 +4911,7 @@
     padding: 6px 12px;
     font-size: 12px;
     font-weight: 800;
-    background: rgba(255, 255, 255, 0.85);
+    background: color-mix(in srgb, var(--m3-surface) 88%, transparent);
     color: var(--m3-ink);
     cursor: pointer;
   }
@@ -4797,13 +4929,13 @@
     padding: 4px 10px;
     font-size: 11px;
     font-weight: 800;
-    background: rgba(255, 255, 255, 0.58);
-    color: #3a0b00;
+    background: color-mix(in srgb, var(--m3-surface) 88%, transparent);
+    color: var(--m3-ink);
     cursor: pointer;
   }
 
   .qa-chip:hover {
-    background: rgba(255, 255, 255, 0.9);
+    background: var(--m3-surface);
   }
 
   .drop-overlay,
@@ -4819,7 +4951,8 @@
 
   .drop-box,
   .drop-modal {
-    background: #fff;
+    background: var(--m3-surface);
+    color: var(--m3-ink);
     border-radius: 36px;
     padding: 32px 36px;
     max-width: 520px;
@@ -4837,8 +4970,8 @@
     bottom: 24px;
     left: 50%;
     transform: translateX(-50%);
-    background: var(--m3-ink);
-    color: #fff;
+    background: var(--md-sys-color-inverse-surface);
+    color: var(--md-sys-color-inverse-on-surface);
     padding: 12px 24px;
     border-radius: 28px;
     font-weight: 800;
@@ -4875,12 +5008,12 @@
 
   .action-send {
     background: var(--m3-primary);
-    color: #fff;
+    color: var(--md-sys-color-on-primary);
   }
 
   .action-send .hero-action-eyebrow,
   .action-send .hero-action-sub {
-    color: var(--m3-primary-soft);
+    color: color-mix(in srgb, var(--md-sys-color-on-primary) 82%, transparent);
   }
 
   .action-control {
@@ -4904,7 +5037,7 @@
   }
 
   .action-find {
-    background: #ffffff;
+    background: var(--m3-surface);
     color: var(--m3-ink);
   }
 
@@ -4964,7 +5097,7 @@
 
   .preset-chip:hover {
     background: var(--m3-primary);
-    color: #fff;
+    color: var(--md-sys-color-on-primary);
   }
 
   .clip-row {
@@ -5104,5 +5237,46 @@
   :global([dir='rtl']) .m3-switch.on .m3-thumb {
     left: auto;
     right: 30px;
+  }
+
+  .theme-preset-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+    gap: 10px;
+  }
+
+  .theme-swatch-btn {
+    border: 2px solid var(--md-sys-color-outline-variant, transparent);
+    border-radius: 20px;
+    padding: 10px 12px;
+    background: var(--m3-surface-soft);
+    color: var(--m3-ink);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 700;
+    text-align: left;
+  }
+
+  .theme-swatch-btn.selected {
+    background: var(--m3-primary-container);
+    color: var(--m3-on-primary-container);
+    border-color: var(--m3-primary);
+  }
+
+  .swatch-dot {
+    width: 22px;
+    height: 22px;
+    border-radius: 999px;
+    border: 2px solid;
+    flex: none;
+  }
+
+  .swatch-name {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 </style>

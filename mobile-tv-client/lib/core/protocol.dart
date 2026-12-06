@@ -3,7 +3,7 @@ import 'package:uuid/uuid.dart';
 
 const int kProtocolMajor = 1;
 const int kProtocolMinor = 1;
-const String kAppVersion = '1.7.0';
+const String kAppVersion = '1.7.1';
 const String kSupportedProtocolRange = '1.0..1.1';
 
 const List<String> kBaselineV10Caps = ['cast', 'clipboard', 'input'];
@@ -28,6 +28,7 @@ const List<String> kDefaultClientCaps = [
   'quick_actions',
   'storage_browser',
   'telemetry',
+  'theme_sync',
   'trust_circle',
   'tv_voice_search',
   'universal_control',
@@ -585,6 +586,26 @@ class EcosystemMessage {
           if (sampleRate != null) 'sample_rate': sampleRate,
           if (appHint != null) 'app_hint': appHint,
           if (message != null) 'message': message,
+        },
+      );
+
+  factory EcosystemMessage.themeSync({
+    required String deviceId,
+    required int seed,
+    required String mode,
+    bool? useDynamicColor,
+    String? presetId,
+  }) =>
+      EcosystemMessage(
+        type: 'theme_sync',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'seed': seed,
+          'mode': mode,
+          if (useDynamicColor != null) 'use_dynamic_color': useDynamicColor,
+          if (presetId != null && presetId.isNotEmpty) 'preset_id': presetId,
         },
       );
 

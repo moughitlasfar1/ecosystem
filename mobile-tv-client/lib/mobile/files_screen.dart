@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import '../core/clipboard_bridge.dart';
 import '../core/l10n.dart';
 import '../core/protocol.dart';
+import '../core/theme_manager.dart';
 import '../core/transfer_service.dart';
 import '../core/ws_client.dart';
 
@@ -130,7 +131,7 @@ class _FilesScreenState extends State<FilesScreen> {
                 content: Text('Sent ✓ ${job.fileName}'),
                 action: SnackBarAction(
                   label: 'Open',
-                  textColor: const Color(0xFFFFDBD0),
+                  textColor: Theme.of(context).colorScheme.inversePrimary,
                   onPressed: () {
                     if (!mounted) return;
                     showDialog<void>(
@@ -169,6 +170,7 @@ class _FilesScreenState extends State<FilesScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
     final pcReady = widget.pcPeer != null && widget.pcCaps.contains('files.v2');
     final tvReady = widget.tvPeer != null && widget.tvCaps.contains('files.v2');
 
@@ -189,8 +191,9 @@ class _FilesScreenState extends State<FilesScreen> {
                 icon: Icons.computer_rounded,
                 title: 'Send to PC',
                 subtitle: pcSubtitle,
-                bg: pcReady ? const Color(0xFFA63B1F) : Colors.white,
-                fg: pcReady ? Colors.white : const Color(0xFF9C7B70),
+                bg: pcReady ? cs.primary : cs.cardSurface,
+                fg: pcReady ? cs.onPrimary : cs.onSurfaceVariant,
+                border: pcReady ? null : cs.cardBorder,
                 onTap: pcReady ? () => _pickAndSend('pc') : null,
               ),
             ),
@@ -200,8 +203,9 @@ class _FilesScreenState extends State<FilesScreen> {
                 icon: Icons.tv_rounded,
                 title: 'Send to TV',
                 subtitle: tvSubtitle,
-                bg: tvReady ? const Color(0xFFBDF0F1) : Colors.white,
-                fg: tvReady ? const Color(0xFF004F51) : const Color(0xFF9C7B70),
+                bg: tvReady ? cs.secondaryContainer : cs.cardSurface,
+                fg: tvReady ? cs.onSecondaryContainer : cs.onSurfaceVariant,
+                border: tvReady ? null : cs.cardBorder,
                 onTap: tvReady ? () => _pickAndSend('tv') : null,
               ),
             ),
@@ -212,20 +216,21 @@ class _FilesScreenState extends State<FilesScreen> {
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
             decoration: BoxDecoration(
-              color: Colors.white,
+              color: cs.cardSurface,
               borderRadius: BorderRadius.circular(24),
+              border: Border.all(color: cs.cardBorder),
             ),
             child: Row(
               children: [
-                const Icon(Icons.lock_rounded, color: Color(0xFF00696B), size: 18),
+                Icon(Icons.lock_rounded, color: cs.secondary, size: 18),
                 const SizedBox(width: 10),
                 Expanded(
                   child: Text(
                     _bannerMsg!,
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontSize: 13,
                       fontWeight: FontWeight.w700,
-                      color: Color(0xFF3A0B00),
+                      color: cs.onSurface,
                     ),
                   ),
                 ),
@@ -238,19 +243,20 @@ class _FilesScreenState extends State<FilesScreen> {
           child: Container(
             padding: const EdgeInsets.fromLTRB(18, 16, 18, 14),
             decoration: BoxDecoration(
-              color: Colors.white,
+              color: cs.cardSurface,
               borderRadius: BorderRadius.circular(36),
+              border: Border.all(color: cs.cardBorder),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
+                Text(
                   'Encrypted Transfers',
                   style: TextStyle(
                     fontSize: 17,
                     fontWeight: FontWeight.w900,
                     letterSpacing: -0.3,
-                    color: Color(0xFF3A0B00),
+                    color: cs.onSurface,
                   ),
                 ),
                 const SizedBox(height: 10),
@@ -260,8 +266,8 @@ class _FilesScreenState extends State<FilesScreen> {
                           child: Text(
                             widget.l10n.t('tip.files_empty'),
                             textAlign: TextAlign.center,
-                            style: const TextStyle(
-                              color: Color(0xFF6B4A3F),
+                            style: TextStyle(
+                              color: cs.onSurfaceVariant,
                               fontWeight: FontWeight.w600,
                             ),
                           ),
@@ -269,7 +275,7 @@ class _FilesScreenState extends State<FilesScreen> {
                       : ListView.separated(
                           itemCount: _jobs.length,
                           separatorBuilder: (_, __) => const SizedBox(height: 10),
-                          itemBuilder: (_, idx) => _buildJobTile(_jobs[idx]),
+                          itemBuilder: (_, idx) => _buildJobTile(cs, _jobs[idx]),
                         ),
                 ),
               ],
@@ -280,7 +286,7 @@ class _FilesScreenState extends State<FilesScreen> {
     );
   }
 
-  Widget _buildJobTile(TransferJob job) {
+  Widget _buildJobTile(ColorScheme cs, TransferJob job) {
     final svc = widget.transferService;
     final ws = _wsForJob(job);
     final pct = (job.progress * 100).round();
@@ -288,7 +294,7 @@ class _FilesScreenState extends State<FilesScreen> {
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: const Color(0xFFFFF8F5),
+        color: cs.surfaceContainerLow,
         borderRadius: BorderRadius.circular(24),
       ),
       child: Column(
@@ -304,17 +310,17 @@ class _FilesScreenState extends State<FilesScreen> {
                       job.fileName,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontWeight: FontWeight.w800,
-                        color: Color(0xFF3A0B00),
+                        color: cs.onSurface,
                       ),
                     ),
                     Text(
                       '${job.peer.name} · ${_formatBytes(job.bytesTransferred)} / ${_formatBytes(job.totalBytes)} · ${job.status.name}',
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 12,
                         fontWeight: FontWeight.w600,
-                        color: Color(0xFF6B4A3F),
+                        color: cs.onSurfaceVariant,
                       ),
                     ),
                   ],
@@ -324,7 +330,7 @@ class _FilesScreenState extends State<FilesScreen> {
                 IconButton(
                   tooltip: 'Pause',
                   onPressed: () => svc.pauseJob(job.transferId),
-                  icon: const Icon(Icons.pause_rounded, color: Color(0xFFA63B1F)),
+                  icon: Icon(Icons.pause_rounded, color: cs.primary),
                 ),
               if ((job.status == TransferJobStatus.paused ||
                       job.status == TransferJobStatus.failed) &&
@@ -332,7 +338,7 @@ class _FilesScreenState extends State<FilesScreen> {
                 IconButton(
                   tooltip: 'Resume / Retry',
                   onPressed: () => svc.resumeJob(ws, job.transferId),
-                  icon: const Icon(Icons.play_arrow_rounded, color: Color(0xFF00696B)),
+                  icon: Icon(Icons.play_arrow_rounded, color: cs.secondary),
                 ),
               if (job.status != TransferJobStatus.completed &&
                   job.status != TransferJobStatus.cancelled &&
@@ -340,7 +346,7 @@ class _FilesScreenState extends State<FilesScreen> {
                 IconButton(
                   tooltip: 'Cancel',
                   onPressed: () => svc.cancelJob(ws, job.transferId),
-                  icon: const Icon(Icons.close_rounded, color: Color(0xFF6B4A3F)),
+                  icon: Icon(Icons.close_rounded, color: cs.onSurfaceVariant),
                 ),
             ],
           ),
@@ -350,23 +356,23 @@ class _FilesScreenState extends State<FilesScreen> {
             child: LinearProgressIndicator(
               value: job.progress,
               minHeight: 6,
-              backgroundColor: const Color(0xFFFFDBD0),
+              backgroundColor: cs.primaryContainer,
               color: job.status == TransferJobStatus.completed
-                  ? const Color(0xFF00696B)
-                  : const Color(0xFFA63B1F),
+                  ? cs.secondary
+                  : cs.primary,
             ),
           ),
           if (job.errorMessage != null) ...[
             const SizedBox(height: 4),
             Text(
               job.errorMessage!,
-              style: const TextStyle(fontSize: 11, color: Color(0xFFBA1A1A)),
+              style: TextStyle(fontSize: 11, color: cs.error),
             ),
           ] else if (job.status == TransferJobStatus.active) ...[
             const SizedBox(height: 4),
             Text(
               '$pct% · ChaCha20-Poly1305 encrypted',
-              style: const TextStyle(fontSize: 11, color: Color(0xFF6B4A3F)),
+              style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
             ),
           ],
         ],
@@ -380,11 +386,15 @@ class _FilesScreenState extends State<FilesScreen> {
     required String subtitle,
     required Color bg,
     required Color fg,
+    Color? border,
     required VoidCallback? onTap,
   }) {
     return Material(
       color: bg,
-      borderRadius: BorderRadius.circular(32),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(32),
+        side: border != null ? BorderSide(color: border) : BorderSide.none,
+      ),
       child: InkWell(
         borderRadius: BorderRadius.circular(32),
         onTap: onTap,

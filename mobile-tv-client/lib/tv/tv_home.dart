@@ -9,6 +9,7 @@ import '../core/l10n.dart';
 import '../core/pairing_service.dart';
 import '../core/protocol.dart';
 import '../core/secure_channel.dart';
+import '../core/theme_manager.dart';
 import '../core/ws_client.dart';
 import 'media_receiver_screen.dart';
 
@@ -37,6 +38,7 @@ class TvHomeScreen extends StatefulWidget {
   final VoidCallback onSwitchToMobile;
   final EcosystemL10n l10n;
   final ValueChanged<AppLocale>? onChangeLocale;
+  final ThemeManager? themeManager;
 
   const TvHomeScreen({
     super.key,
@@ -44,6 +46,7 @@ class TvHomeScreen extends StatefulWidget {
     required this.onSwitchToMobile,
     this.l10n = const EcosystemL10n(AppLocale.en),
     this.onChangeLocale,
+    this.themeManager,
   });
 
   @override
@@ -284,6 +287,9 @@ class _TvHomeScreenState extends State<TvHomeScreen>
         _wsClient.disconnect();
         return;
       }
+      if (pinnedKey != null) {
+        await widget.platformBridge.savePinnedServerKey(msg.deviceId, srvPubB64);
+      }
 
       final cliHelloHash = await SecureChannelDart.helloCapsHash(
         ProtocolVersion.current,
@@ -356,6 +362,19 @@ class _TvHomeScreenState extends State<TvHomeScreen>
       }
     } else if (msg.type == 'trust_circle_sync') {
       await _applyTvTrustCirclePayload(Map<String, dynamic>.from(msg.fields));
+    } else if (msg.type == 'theme_sync') {
+      if (msg.deviceId != _deviceId) {
+        final rawSeed = (msg.fields['seed'] as num?)?.toInt();
+        final rawMode = msg.fields['mode'] as String?;
+        if (rawSeed != null && rawMode != null) {
+          await widget.themeManager?.applyRemoteThemeSync(
+            seed: rawSeed,
+            mode: rawMode,
+            useDynamicColor: msg.fields['use_dynamic_color'] as bool?,
+            presetId: msg.fields['preset_id'] as String?,
+          );
+        }
+      }
     } else if (msg.type == 'cast_intent') {
       final url = msg.fields['url'] as String?;
       final title = (msg.fields['title'] as String?) ?? 'LAN Media Stream';
@@ -595,6 +614,7 @@ class _TvHomeScreenState extends State<TvHomeScreen>
 
   @override
   Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
     final waveFraction = _localPairingOpen
         ? (_localPairingRemaining / 120.0).clamp(0.08, 1.0)
         : (_authenticated ? 0.62 : 0.42);
@@ -614,19 +634,19 @@ class _TvHomeScreenState extends State<TvHomeScreen>
             : 'Ready for\nyour phone');
 
     return Scaffold(
-      backgroundColor: const Color(0xFF061F21),
+      backgroundColor: cs.surface,
       body: Stack(
         children: [
-          // Dual Ambient Radial Glows matching TV.dc.html
+          // Dual Ambient Radial Glows driven by active M3 Expressive ColorScheme
           Positioned.fill(
             child: DecoratedBox(
               decoration: BoxDecoration(
-                color: const Color(0xFF061F21),
+                color: cs.surface,
                 gradient: RadialGradient(
                   center: const Alignment(-0.76, -0.70),
                   radius: 1.05,
                   colors: [
-                    const Color(0xFF009699).withValues(alpha: 0.55),
+                    cs.primary.withValues(alpha: 0.36),
                     Colors.transparent,
                   ],
                   stops: const [0.0, 0.65],
@@ -641,7 +661,7 @@ class _TvHomeScreenState extends State<TvHomeScreen>
                   center: const Alignment(1.0, 1.0),
                   radius: 0.95,
                   colors: [
-                    const Color(0xFFA63B1F).withValues(alpha: 0.38),
+                    cs.tertiary.withValues(alpha: 0.28),
                     Colors.transparent,
                   ],
                   stops: const [0.0, 0.65],
@@ -664,13 +684,13 @@ class _TvHomeScreenState extends State<TvHomeScreen>
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        const Text(
+                        Text(
                           'ECOSYSTEM',
                           style: TextStyle(
                             fontSize: 26,
                             fontWeight: FontWeight.w900,
                             letterSpacing: 3.1,
-                            color: Color(0xFF7FD6D8),
+                            color: cs.primary,
                           ),
                         ),
                         Row(
@@ -686,8 +706,8 @@ class _TvHomeScreenState extends State<TvHomeScreen>
                                   alignment: Alignment.center,
                                   decoration: BoxDecoration(
                                     color: widget.l10n.locale == loc
-                                        ? const Color(0xFF7FD6D8)
-                                        : Colors.white.withValues(alpha: 0.10),
+                                        ? cs.primary
+                                        : cs.onSurface.withValues(alpha: 0.10),
                                     borderRadius: BorderRadius.circular(18),
                                   ),
                                   child: Text(
@@ -696,8 +716,8 @@ class _TvHomeScreenState extends State<TvHomeScreen>
                                       fontSize: 15,
                                       fontWeight: FontWeight.w800,
                                       color: widget.l10n.locale == loc
-                                          ? const Color(0xFF002021)
-                                          : const Color(0xFFE6F6F6),
+                                          ? cs.onPrimary
+                                          : cs.onSurface,
                                     ),
                                   ),
                                 ),
@@ -706,19 +726,19 @@ class _TvHomeScreenState extends State<TvHomeScreen>
                             ],
                             const SizedBox(width: 6),
                             _statusPill(
+                              cs: cs,
                               label: widget.l10n.t('tab.pc'),
                               dotColor: _authenticated
-                                  ? const Color(0xFFB9B9FF)
-                                  : const Color(0xFFB9B9FF)
-                                      .withValues(alpha: 0.35),
+                                  ? cs.secondary
+                                  : cs.secondary.withValues(alpha: 0.35),
                             ),
                             const SizedBox(width: 14),
                             _statusPill(
+                              cs: cs,
                               label: 'Phone',
                               dotColor: _phoneActive || _localPairingOpen
-                                  ? const Color(0xFFFFB4A0)
-                                  : const Color(0xFFFFB4A0)
-                                      .withValues(alpha: 0.45),
+                                  ? cs.tertiary
+                                  : cs.tertiary.withValues(alpha: 0.45),
                             ),
                           ],
                         ),
@@ -732,14 +752,14 @@ class _TvHomeScreenState extends State<TvHomeScreen>
                       child: Row(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          // Left Hero Card (#0F4B4E, 52px radius)
+                          // Left Hero Card (52px radius)
                           Expanded(
                             flex: 15,
                             child: Container(
                               padding:
                                   const EdgeInsets.fromLTRB(42, 36, 42, 36),
                               decoration: BoxDecoration(
-                                color: const Color(0xFF0F4B4E),
+                                color: cs.primaryContainer,
                                 borderRadius: BorderRadius.circular(52),
                               ),
                               child: Column(
@@ -749,10 +769,10 @@ class _TvHomeScreenState extends State<TvHomeScreen>
                                     heroEyebrow,
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
+                                    style: TextStyle(
                                       fontSize: 20,
                                       fontWeight: FontWeight.w800,
-                                      color: Color(0xFF7FD6D8),
+                                      color: cs.primary,
                                     ),
                                   ),
                                   const SizedBox(height: 12),
@@ -760,12 +780,12 @@ class _TvHomeScreenState extends State<TvHomeScreen>
                                     heroHeadline,
                                     maxLines: 2,
                                     overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
+                                    style: TextStyle(
                                       fontSize: 52,
                                       height: 1.04,
                                       fontWeight: FontWeight.w900,
                                       letterSpacing: -1.5,
-                                      color: Color(0xFFE6F6F6),
+                                      color: cs.onPrimaryContainer,
                                     ),
                                   ),
                                   const SizedBox(height: 20),
@@ -782,6 +802,9 @@ class _TvHomeScreenState extends State<TvHomeScreen>
                                           phase: _waveController.value *
                                               2 *
                                               math.pi,
+                                          waveColor: cs.primary,
+                                          trackColor: cs.onPrimaryContainer
+                                              .withValues(alpha: 0.25),
                                         ),
                                       ),
                                     ),
@@ -793,22 +816,23 @@ class _TvHomeScreenState extends State<TvHomeScreen>
                                   Row(
                                     children: [
                                       _tvFocusButton(
+                                        cs: cs,
                                         index: 0,
                                         label: _localPairingOpen
                                             ? widget.l10n.t('tv.close_pairing')
                                             : widget.l10n.t('tv.pair_device'),
-                                        background: const Color(0xFF7FD6D8),
-                                        foreground: const Color(0xFF002021),
+                                        background: cs.primary,
+                                        foreground: cs.onPrimary,
                                       ),
                                       const SizedBox(width: 16),
                                       _tvFocusButton(
+                                        cs: cs,
                                         index: 1,
                                         label: _authenticated
                                             ? widget.l10n.t('tv.pc_linked')
                                             : widget.l10n.t('tv.pair_pc'),
-                                        background: Colors.white
-                                            .withValues(alpha: 0.12),
-                                        foreground: const Color(0xFFE6F6F6),
+                                        background: cs.surfaceContainerHigh,
+                                        foreground: cs.onSurface,
                                       ),
                                     ],
                                   ),
@@ -828,29 +852,29 @@ class _TvHomeScreenState extends State<TvHomeScreen>
                                 Expanded(
                                   child: _tvSideCard(
                                     index: 2,
-                                    background: const Color(0xFFFFDBD0),
+                                    background: cs.tertiaryContainer,
                                     eyebrow: widget.l10n.t('tv.from_phone'),
-                                    eyebrowColor: const Color(0xFF6B2A14),
+                                    eyebrowColor: cs.onTertiaryContainer
+                                        .withValues(alpha: 0.8),
                                     title: _notificationCount == 0
                                         ? widget.l10n.t('tv.no_notifs')
                                         : (_notificationCount == 1
                                             ? '1 notification'
                                             : '$_notificationCount notifications'),
-                                    titleColor: const Color(0xFF3A0B00),
-                                    ringColor: const Color(0xFFE6F6F6),
+                                    titleColor: cs.onTertiaryContainer,
+                                    ringColor: cs.onSurface,
                                   ),
                                 ),
                                 const SizedBox(height: 24),
                                 Expanded(
                                   child: _tvSideCard(
                                     index: 3,
-                                    background:
-                                        Colors.white.withValues(alpha: 0.10),
+                                    background: cs.surfaceContainerHigh,
                                     eyebrow: widget.l10n.t('tv.from_pc'),
-                                    eyebrowColor: const Color(0xFFA9C9CA),
+                                    eyebrowColor: cs.onSurfaceVariant,
                                     title: widget.l10n.t('tv.files_touch'),
-                                    titleColor: const Color(0xFFE6F6F6),
-                                    ringColor: const Color(0xFF7FD6D8),
+                                    titleColor: cs.onSurface,
+                                    ringColor: cs.primary,
                                   ),
                                 ),
                               ],
@@ -865,9 +889,9 @@ class _TvHomeScreenState extends State<TvHomeScreen>
                     // Bottom Remote Hint Pills
                     Row(
                       children: [
-                        _hintPill('OK · Select'),
+                        _hintPill(cs, 'OK · Select'),
                         const SizedBox(width: 14),
-                        _hintPill('Back · Home'),
+                        _hintPill(cs, 'Back · Home'),
                       ],
                     ),
                   ],
@@ -876,7 +900,7 @@ class _TvHomeScreenState extends State<TvHomeScreen>
             ),
           ),
 
-          // Expressive Floating Coral Notification Banner
+          // Expressive Floating Notification Banner
           if (_activeBanner != null)
             Positioned(
               top: 28,
@@ -885,7 +909,7 @@ class _TvHomeScreenState extends State<TvHomeScreen>
                 width: 440,
                 padding: const EdgeInsets.all(22),
                 decoration: BoxDecoration(
-                  color: const Color(0xFFFFDBD0),
+                  color: cs.tertiaryContainer,
                   borderRadius: BorderRadius.circular(32),
                   boxShadow: [
                     BoxShadow(
@@ -900,14 +924,14 @@ class _TvHomeScreenState extends State<TvHomeScreen>
                   children: [
                     CircleAvatar(
                       radius: 22,
-                      backgroundColor: const Color(0xFFA63B1F),
+                      backgroundColor: cs.tertiary,
                       child: Text(
                         _activeBanner!.appName.isNotEmpty
                             ? _activeBanner!.appName[0].toUpperCase()
                             : 'N',
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontWeight: FontWeight.w900,
-                          color: Colors.white,
+                          color: cs.onTertiary,
                         ),
                       ),
                     ),
@@ -919,19 +943,19 @@ class _TvHomeScreenState extends State<TvHomeScreen>
                         children: [
                           Text(
                             _activeBanner!.appName,
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 14,
                               fontWeight: FontWeight.w800,
-                              color: Color(0xFFA63B1F),
+                              color: cs.tertiary,
                             ),
                           ),
                           const SizedBox(height: 2),
                           Text(
                             _activeBanner!.title,
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 19,
                               fontWeight: FontWeight.w900,
-                              color: Color(0xFF3A0B00),
+                              color: cs.onTertiaryContainer,
                             ),
                           ),
                           if (_activeBanner!.body.isNotEmpty) ...[
@@ -940,10 +964,11 @@ class _TvHomeScreenState extends State<TvHomeScreen>
                               _activeBanner!.body,
                               maxLines: 2,
                               overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 15,
                                 fontWeight: FontWeight.w600,
-                                color: Color(0xFF6B2A14),
+                                color: cs.onTertiaryContainer
+                                    .withValues(alpha: 0.8),
                               ),
                             ),
                           ],
@@ -959,12 +984,16 @@ class _TvHomeScreenState extends State<TvHomeScreen>
     );
   }
 
-  Widget _statusPill({required String label, required Color dotColor}) {
+  Widget _statusPill({
+    required ColorScheme cs,
+    required String label,
+    required Color dotColor,
+  }) {
     return Container(
       height: 48,
       padding: const EdgeInsets.symmetric(horizontal: 22),
       decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.10),
+        color: cs.onSurface.withValues(alpha: 0.10),
         borderRadius: BorderRadius.circular(28),
       ),
       child: Row(
@@ -981,10 +1010,10 @@ class _TvHomeScreenState extends State<TvHomeScreen>
           const SizedBox(width: 10),
           Text(
             label,
-            style: const TextStyle(
+            style: TextStyle(
               fontSize: 21,
               fontWeight: FontWeight.w700,
-              color: Color(0xFFE6F6F6),
+              color: cs.onSurface,
             ),
           ),
         ],
@@ -992,25 +1021,26 @@ class _TvHomeScreenState extends State<TvHomeScreen>
     );
   }
 
-  Widget _hintPill(String text) {
+  Widget _hintPill(ColorScheme cs, String text) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
       decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.10),
+        color: cs.onSurface.withValues(alpha: 0.10),
         borderRadius: BorderRadius.circular(20),
       ),
       child: Text(
         text,
-        style: const TextStyle(
+        style: TextStyle(
           fontSize: 18,
           fontWeight: FontWeight.w700,
-          color: Color(0xFFA9C9CA),
+          color: cs.onSurfaceVariant,
         ),
       ),
     );
   }
 
   Widget _tvFocusButton({
+    required ColorScheme cs,
     required int index,
     required String label,
     required Color background,
@@ -1032,7 +1062,7 @@ class _TvHomeScreenState extends State<TvHomeScreen>
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(44),
             border: Border.all(
-              color: isFocused ? const Color(0xFFE6F6F6) : Colors.transparent,
+              color: isFocused ? cs.onSurface : Colors.transparent,
               width: 5,
             ),
           ),
@@ -1142,14 +1172,18 @@ class _TvHomeScreenState extends State<TvHomeScreen>
   }
 }
 
-/// Material 3 Expressive animated wavy squiggle bar (#7FD6D8 wave + #3E7E81 track).
+/// Material 3 Expressive animated wavy squiggle bar.
 class _WavySquigglePainter extends CustomPainter {
   final double progress;
   final double phase;
+  final Color waveColor;
+  final Color trackColor;
 
   const _WavySquigglePainter({
     required this.progress,
     required this.phase,
+    required this.waveColor,
+    required this.trackColor,
   });
 
   @override
@@ -1158,13 +1192,13 @@ class _WavySquigglePainter extends CustomPainter {
     final splitX = (size.width * progress).clamp(24.0, size.width - 12.0);
 
     final wavePaint = Paint()
-      ..color = const Color(0xFF7FD6D8)
+      ..color = waveColor
       ..strokeWidth = 5.5
       ..style = PaintingStyle.stroke
       ..strokeCap = StrokeCap.round;
 
     final trackPaint = Paint()
-      ..color = const Color(0xFF3E7E81)
+      ..color = trackColor
       ..strokeWidth = 5.5
       ..style = PaintingStyle.stroke
       ..strokeCap = StrokeCap.round;
@@ -1193,5 +1227,8 @@ class _WavySquigglePainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _WavySquigglePainter old) =>
-      old.progress != progress || old.phase != phase;
+      old.progress != progress ||
+      old.phase != phase ||
+      old.waveColor != waveColor ||
+      old.trackColor != trackColor;
 }

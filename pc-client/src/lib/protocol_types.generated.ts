@@ -46,6 +46,7 @@ export type EcosystemEventType =
   | "stream_open" |
   | "universal_control_state" |
   | "tv_voice_search" |
+  | "theme_sync" |
   | "error" |
   | "ack";
 
@@ -94,6 +95,7 @@ export const ECOSYSTEM_EVENT_TYPES: readonly EcosystemEventType[] = [
   "stream_open",
   "universal_control_state",
   "tv_voice_search",
+  "theme_sync",
   "error",
   "ack",
 ] as const;
@@ -160,6 +162,7 @@ export const ECOSYSTEM_REQUIRED_FIELDS: Record<EcosystemEventType, readonly stri
   "stream_open": ["stream_kind"],
   "universal_control_state": ["active"],
   "tv_voice_search": ["action"],
+  "theme_sync": ["seed", "mode"],
   "error": ["code", "message"],
   "ack": ["ack_seq", "status"],
 } as const;

@@ -2,6 +2,16 @@
 
 All notable changes to Ecosystem are documented in this file.
 
+## [1.7.1] - 2026-12-06
+
+### Home-Screen Widget & Quick Settings Tiles (Android 15/16)
+- **Dual-Path Native -> Flutter Control Relay (`EcosystemClipboardService.kt`, `MainActivity.kt`, `clipboard_bridge.dart`, `mobile_home.dart`):** Synced `savePinnedServerKey` to Kotlin on every authenticated reconnect and added `MainActivity.dispatchNativeControlAction` fallback + `ensureConnected()` so Home-Screen Widget (`Play/Pause`, `Vol +/-`, `Target Toggle`) and Quick Settings tiles (`Quick Remote`, `Find My PC`, `Send Clipboard`) work reliably even before native FGS reconnect completes.
+- **BAL-Safe Tiles & Window-Focus Clipboard Push (`SendClipboardTileService.kt`, `QuickRemoteTileService.kt`, `EcosystemWidgetProvider.kt`):** Added API 34+ `ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED` on tile/widget `PendingIntent`s, added window-focus clipboard read in `MainActivity.onWindowFocusChanged`, and refreshed widget layout spacing (`widget_ecosystem.xml`, `ecosystem_widget_info.xml`).
+
+### Dynamic Material You Capture & Dark/Light Contrast Polish
+- **True Wallpaper & System Palette Capture (`theme_manager.dart`, `main.dart`, `theme.ts`):** Preserved Android 12+ `DynamicColorBuilder` palettes via `.harmonized()`, switched seeded fallback and PC Hub engine from `SchemeExpressive` hue-rotation to `SchemeTonalSpot`, captured Android's real dynamic primary color into `theme_sync` (`effectiveSyncSeed`), and enabled dynamic Material You `values-v31` / `values-night-v31` colors on widgets and `FloatingRemoteActivity`.
+- **Dark & Light Mode Contrast Fixes (`remote_screen.dart`, `mobile_home.dart`, `touchpad_screen.dart`, `files_screen.dart`, `sidecar_screen.dart`, `App.svelte`):** Added adaptive `EcosystemSurfaceTokens` (`cardSurface`, `elevatedControl`, `dockSurface`, `mediaCardSurface`, `cardBorder`) and CSS `--m3-surface` / `--m3-card-border` tokens, eliminating inverted white dock/player slabs, sunken black cards, and hardcoded light-only text colors.
+
 ## [1.6.0] - 2026-12-06
 
 ### Phone-Mic & Closest-Mic TV Voice Search

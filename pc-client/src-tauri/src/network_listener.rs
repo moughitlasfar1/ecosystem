@@ -9,7 +9,7 @@ use arboard::Clipboard;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use futures_util::{SinkExt, StreamExt};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio_tungstenite::accept_hdr_async_with_config;
@@ -31,9 +31,9 @@ use crate::pairing::{
     SessionTokenStore,
 };
 use crate::protocol::{
-    baseline_v10_caps, default_pc_caps, hello_caps_hash, intersect_caps, EcosystemEvent,
-    ProtocolVersion, WireEnvelope, E_BAD_REQUEST, E_BUSY, E_FORBIDDEN, E_PROTOCOL_VERSION,
-    E_UNSUPPORTED_TYPE, SUPPORTED_PROTOCOL_RANGE,
+    baseline_v10_caps, default_pc_caps, hello_caps_hash, intersect_caps, now_millis,
+    EcosystemEvent, ProtocolVersion, WireEnvelope, E_BAD_REQUEST, E_BUSY, E_FORBIDDEN,
+    E_PROTOCOL_VERSION, E_UNSUPPORTED_TYPE, SUPPORTED_PROTOCOL_RANGE,
 };
 use crate::screen_bridge::ScreenStreamManager;
 use crate::secure_channel::{EphemeralKeypair, SecureChannel};
@@ -97,6 +97,16 @@ pub struct PhoneStorageSnapshot {
     pub entries: Vec<serde_json::Value>,
     pub error: Option<String>,
     pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThemeSyncState {
+    pub seed: u32,
+    pub mode: String,
+    pub use_dynamic_color: Option<bool>,
+    pub preset_id: Option<String>,
+    pub updated_at: u64,
+    pub source_device_id: String,
 }
 
 enum InputCommand {
@@ -231,6 +241,7 @@ pub struct ServiceState {
     pub universal_control: Arc<UniversalControlManager>,
     pub session_grants: Arc<SessionGrantStore>,
     pub connected_peers: Mutex<HashMap<String, usize>>,
+    pub theme_state: Mutex<Option<ThemeSyncState>>,
     pub native_notify: bool,
 }
 
@@ -498,6 +509,7 @@ impl ServiceState {
             universal_control: Arc::new(UniversalControlManager::new()),
             session_grants: Arc::new(SessionGrantStore::default()),
             connected_peers: Mutex::new(HashMap::new()),
+            theme_state: Mutex::new(None),
             native_notify: true,
         }
     }
@@ -559,6 +571,7 @@ impl ServiceState {
             universal_control: Arc::new(UniversalControlManager::new()),
             session_grants: Arc::new(SessionGrantStore::default()),
             connected_peers: Mutex::new(HashMap::new()),
+            theme_state: Mutex::new(None),
             native_notify: false,
         }
     }
@@ -622,6 +635,7 @@ impl ServiceState {
             universal_control: Arc::new(UniversalControlManager::new()),
             session_grants: Arc::new(SessionGrantStore::default()),
             connected_peers: Mutex::new(HashMap::new()),
+            theme_state: Mutex::new(None),
             native_notify: false,
         };
         (state, input_rx, adb_rx)
@@ -785,6 +799,16 @@ impl ServiceState {
     pub fn phone_storage(&self) -> Option<PhoneStorageSnapshot> {
         self.storage_snapshot.lock().ok().and_then(|g| g.clone())
     }
+
+    pub fn theme_state(&self) -> Option<ThemeSyncState> {
+        self.theme_state.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_theme_state(&self, next: ThemeSyncState) {
+        if let Ok(mut guard) = self.theme_state.lock() {
+            *guard = Some(next);
+        }
+    }
 }
 
 pub async fn start_ecosystem_listener(
@@ -845,6 +869,7 @@ struct ConnectionAuth {
     authenticated_device_id: Option<String>,
     counted_connected: bool,
     skip_circle_syncs: usize,
+    skip_theme_syncs: usize,
     session_token: Option<String>,
     pre_auth_permit: Option<OwnedSemaphorePermit>,
     bulk_upload: Option<ActiveBulkUpload>,
@@ -877,6 +902,7 @@ impl ConnectionAuth {
                 authenticated_device_id: None,
                 counted_connected: false,
                 skip_circle_syncs: 0,
+                skip_theme_syncs: 0,
                 session_token: None,
                 pre_auth_permit,
                 bulk_upload: None,
@@ -1845,6 +1871,13 @@ async fn handle_connection(
                                     false
                                 } else {
                                     auth.has_cap("trust_circle")
+                                }
+                            } else if serialized.contains("\"theme_sync\"") {
+                                if auth.skip_theme_syncs > 0 {
+                                    auth.skip_theme_syncs -= 1;
+                                    false
+                                } else {
+                                    true
                                 }
                             } else {
                                 true
@@ -2915,6 +2948,34 @@ async fn process_envelope_async(
                 | EcosystemEvent::CameraStreamControl { .. }
                 | EcosystemEvent::UniversalControlState { .. } => {
                     let _ = state.outbound_tx.send(raw_json.to_string());
+                }
+
+                EcosystemEvent::ThemeSync {
+                    seed,
+                    mode,
+                    use_dynamic_color,
+                    preset_id,
+                } => {
+                    if !matches!(mode.as_str(), "light" | "dark" | "system") {
+                        return Some(WireEnvelope::error_reply(
+                            &state.device_id,
+                            E_BAD_REQUEST,
+                            "Invalid theme_sync mode (expected light, dark, or system)",
+                            msg_id,
+                            false,
+                        ));
+                    }
+                    state.set_theme_state(ThemeSyncState {
+                        seed,
+                        mode,
+                        use_dynamic_color,
+                        preset_id,
+                        updated_at: now_millis(),
+                        source_device_id: source_device_id.clone(),
+                    });
+                    if state.outbound_tx.send(raw_json.to_string()).is_ok() {
+                        auth.skip_theme_syncs += 1;
+                    }
                 }
 
                 EcosystemEvent::DisplayStreamControl {
@@ -4086,5 +4147,77 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&src_dir);
         let _ = std::fs::remove_dir_all(&dst_dir);
+    }
+
+    #[tokio::test]
+    async fn theme_sync_updates_state_and_relays_to_other_peers_without_echo() {
+        let (state, _input_rx, _adb_rx, dir) = test_state();
+        state.pairing.set_require_confirmation(false);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            loop {
+                if let Ok((stream, peer_addr)) = listener.accept().await {
+                    let st = Arc::clone(&server_state);
+                    tokio::spawn(async move {
+                        let _ = handle_connection(stream, peer_addr, st, None).await;
+                    });
+                }
+            }
+        });
+
+        let pin = state.pairing.enable_pairing_mode(120);
+        let (mut ws_phone, mut ch_phone, _) =
+            pair_test_peer(addr, "phone-th", "Pixel", "phone", &pin).await;
+        let pin2 = state.pairing.enable_pairing_mode(120);
+        let (mut ws_tv, mut ch_tv, _) = pair_test_peer(addr, "tv-th", "TV", "tv", &pin2).await;
+
+        let mut env = WireEnvelope::new(
+            "phone-th",
+            EcosystemEvent::ThemeSync {
+                seed: 4287737380,
+                mode: "dark".to_string(),
+                use_dynamic_color: Some(false),
+                preset_id: Some("cyber_lime".to_string()),
+            },
+        );
+        env.seq = Some(77);
+        send_enc(&mut ws_phone, &mut ch_phone, &env).await;
+
+        let ack = recv_enc(&mut ws_phone, &mut ch_phone).await;
+        assert!(matches!(
+            ack.event,
+            EcosystemEvent::Ack { ack_seq: 77, ref status, .. } if status == "ok"
+        ));
+
+        // Sender must NOT receive echoed theme_sync
+        let phone_echo =
+            tokio::time::timeout(Duration::from_millis(120), ws_phone.next()).await;
+        assert!(phone_echo.is_err(), "theme_sync should not echo to sender");
+
+        // Other peer (TV) must receive relayed theme_sync
+        let relayed = recv_enc(&mut ws_tv, &mut ch_tv).await;
+        match relayed.event {
+            EcosystemEvent::ThemeSync {
+                seed,
+                mode,
+                use_dynamic_color,
+                preset_id,
+            } => {
+                assert_eq!(seed, 4287737380);
+                assert_eq!(mode, "dark");
+                assert_eq!(use_dynamic_color, Some(false));
+                assert_eq!(preset_id.as_deref(), Some("cyber_lime"));
+            }
+            other => panic!("expected relayed ThemeSync, got {:?}", other),
+        }
+
+        let stored = state.theme_state().expect("theme_state should be updated");
+        assert_eq!(stored.seed, 4287737380);
+        assert_eq!(stored.mode, "dark");
+        assert_eq!(stored.source_device_id, "phone-th");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

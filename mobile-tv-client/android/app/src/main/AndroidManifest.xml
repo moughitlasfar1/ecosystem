@@ -2,6 +2,8 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -180,6 +182,8 @@
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
                 <action android:name="com.ecosystem.client.ACTION_WIDGET_VOLUME_UP" />
                 <action android:name="com.ecosystem.client.ACTION_WIDGET_VOLUME_DOWN" />
+                <action android:name="com.ecosystem.client.ACTION_WIDGET_PLAY_PAUSE" />
+                <action android:name="com.ecosystem.client.ACTION_WIDGET_TOGGLE_TARGET" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"

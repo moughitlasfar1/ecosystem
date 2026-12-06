@@ -104,6 +104,12 @@ class EcosystemMediaSessionService : Service() {
 
         fun currentTarget(): String = activeTarget
 
+        fun currentStatus(): String = lastStatus
+
+        fun currentTitle(): String = lastTitle
+
+        fun currentVolumePct(): Int = lastVolumePct
+
         fun updateFromMediaState(
             context: Context,
             target: String,
@@ -295,6 +301,7 @@ class EcosystemMediaSessionService : Service() {
             if (currentRemotePlaying || lastStatus == "paused") {
                 postMediaNotification()
             }
+            EcosystemWidgetProvider.refreshAllWidgets(this)
             return
         }
 
@@ -348,6 +355,7 @@ class EcosystemMediaSessionService : Service() {
         )
         mediaSession.isActive = true
         postMediaNotification()
+        EcosystemWidgetProvider.refreshAllWidgets(this)
     }
 
     private fun deactivateSession() {
@@ -372,6 +380,7 @@ class EcosystemMediaSessionService : Service() {
             getSystemService(NotificationManager::class.java)?.cancel(MEDIA_NOTIFICATION_ID)
         } catch (_: Exception) {
         }
+        EcosystemWidgetProvider.refreshAllWidgets(this)
     }
 
     private fun postMediaNotification() {

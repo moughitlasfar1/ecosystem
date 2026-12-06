@@ -162,6 +162,7 @@ def check_sync(
         "stream_open",
         "universal_control_state",
         "tv_voice_search",
+        "theme_sync",
         "error",
     }
     dart_events = set(re.findall(r"type:\s*'([a-z_]+)'", dart_src))

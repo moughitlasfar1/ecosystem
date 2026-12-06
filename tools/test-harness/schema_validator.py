@@ -516,6 +516,15 @@ def main() -> int:
             "supported_range": "1.0..1.1",
         },
         {"type": "ack", "device_id": "pc-1", "timestamp": 1700000000020, "ack_seq": 1, "status": "ok"},
+        {
+            "type": "theme_sync",
+            "device_id": "phone-1",
+            "timestamp": 1700000000021,
+            "seed": 4287737380,
+            "mode": "dark",
+            "use_dynamic_color": False,
+            "preset_id": "cyber_lime",
+        },
     ]
 
     for msg in sample_messages:
