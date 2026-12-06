@@ -16,11 +16,14 @@ class PlatformBridge {
       StreamController<Map<String, String>>.broadcast();
   final StreamController<String> _launchActionController =
       StreamController<String>.broadcast();
+  final StreamController<Map<String, dynamic>> _voiceEventController =
+      StreamController<Map<String, dynamic>>.broadcast();
 
   Stream<EcosystemMessage> get localPeerMessages => _localPeerMsgController.stream;
   Stream<List<String>> get sharedFilesStream => _sharedFilesController.stream;
   Stream<Map<String, String>> get sharedTextStream => _sharedTextController.stream;
   Stream<String> get launchActionStream => _launchActionController.stream;
+  Stream<Map<String, dynamic>> get voiceEventStream => _voiceEventController.stream;
 
   PlatformBridge() {
     _channel.setMethodCallHandler((call) async {
@@ -49,6 +52,12 @@ class PlatformBridge {
         final act = call.arguments as String?;
         if (act != null && act.isNotEmpty && !_launchActionController.isClosed) {
           _launchActionController.add(act);
+        }
+      } else if (call.method == 'onVoiceEvent') {
+        final raw = call.arguments as Map?;
+        if (raw != null && !_voiceEventController.isClosed) {
+          final map = raw.map((k, v) => MapEntry(k.toString(), v));
+          _voiceEventController.add(map);
         }
       }
     });
@@ -404,10 +413,51 @@ class PlatformBridge {
     }
   }
 
+  Future<bool> startTvVoiceListening({
+    required String sessionId,
+    String? language,
+  }) async {
+    try {
+      return await _channel.invokeMethod<bool>('startTvVoiceListening', {
+            'sessionId': sessionId,
+            if (language != null) 'language': language,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> stopTvVoiceListening() async {
+    try {
+      await _channel.invokeMethod('stopTvVoiceListening');
+    } catch (_) {}
+  }
+
+  Future<Map<String, dynamic>?> transcribePcmForTvVoice({
+    required String sessionId,
+    required String pcmB64,
+    int sampleRate = 16000,
+    String? language,
+  }) async {
+    try {
+      final raw = await _channel.invokeMethod<Map>('transcribePcmForTvVoice', {
+        'sessionId': sessionId,
+        'pcmB64': pcmB64,
+        'sampleRate': sampleRate,
+        if (language != null) 'language': language,
+      });
+      return raw == null ? null : Map<String, dynamic>.from(raw);
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<void> dispose() async {
     await _localPeerMsgController.close();
     await _sharedFilesController.close();
     await _sharedTextController.close();
     await _launchActionController.close();
+    await _voiceEventController.close();
   }
 }

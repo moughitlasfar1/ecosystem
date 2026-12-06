@@ -130,7 +130,7 @@ class LocalPeerServer(
     )
 
     private val transfers = java.util.concurrent.ConcurrentHashMap<String, PendingTransfer>()
-    private val defaultTvCaps = listOf("cast", "clipboard", "files.v2", "input", "media_control", "notifications")
+    private val defaultTvCaps = listOf("cast", "clipboard", "files.v2", "input", "media_control", "notifications", "tv_voice_search")
 
     private val executor = Executors.newCachedThreadPool()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -275,7 +275,7 @@ class LocalPeerServer(
                 .put("ip", getLocalIpv4())
                 .put("port", WS_PORT)
                 .put("fingerprint", security.fingerprint())
-                .put("app_version", "1.5.0")
+                .put("app_version", "1.6.0")
                 .toString()
             writeWsText(output, beacon)
 
@@ -293,7 +293,7 @@ class LocalPeerServer(
                 .put("server_signature", srvSig)
                 .put("proto", JSONObject().put("major", 1).put("minor", 1))
                 .put("caps", JSONArray(defaultTvCaps))
-                .put("app_version", "1.5.0")
+                .put("app_version", "1.6.0")
                 .toString()
             writeWsText(output, challenge)
 
@@ -745,6 +745,17 @@ class LocalPeerServer(
                 forwardToFlutter(raw)
             }
 
+            "tv_voice_search" -> {
+                val act = obj.optString("action", "")
+                val query = obj.optString("query", "").trim()
+                val appHint = obj.optString("app_hint", "").ifBlank { null }
+                if (act == "submit" && query.isNotEmpty()) {
+                    mainHandler.post {
+                        executeDirectVoiceSearchOnTv(query, appHint)
+                    }
+                }
+            }
+
             else -> {
                 return errorReply("E_UNSUPPORTED_TYPE", "Unsupported message type '$type'")
             }
@@ -835,6 +846,53 @@ class LocalPeerServer(
                 try { context.startActivity(launch) } catch (_: Exception) {}
             }
         }
+    }
+
+    private fun executeDirectVoiceSearchOnTv(query: String, appHint: String?) {
+        val (targetStr, targetPkg) = VoiceSearchPolicy.buildDirectTvSearchUri(appHint, query)
+        if (targetPkg != null) {
+            try {
+                val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(targetStr)).apply {
+                    setPackage(targetPkg)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+                return
+            } catch (_: Exception) {}
+        }
+
+        val katnissIntents = listOf(
+            Intent("com.google.android.googlequicksearchbox.GOOGLE_SEARCH").apply {
+                setPackage("com.google.android.katniss")
+                putExtra("query", query)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+            Intent("android.search.action.GLOBAL_SEARCH").apply {
+                setPackage("com.google.android.katniss")
+                putExtra("query", query)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        )
+        for (intent in katnissIntents) {
+            try {
+                context.startActivity(intent)
+                return
+            } catch (_: Exception) {}
+        }
+
+        // Last-resort fallback: YouTube search deep link or FastInputDaemon typing
+        try {
+            val (ytUri, ytPkg) = VoiceSearchPolicy.buildDirectTvSearchUri("youtube", query)
+            val ytIntent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(ytUri)).apply {
+                setPackage(ytPkg)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(ytIntent)
+            return
+        } catch (_: Exception) {}
+
+        sendToFastInput("text ${query.replace('\n', ' ')}")
+        sendToFastInput("key 66")
     }
 
     private fun sendToFastInput(command: String): Boolean {

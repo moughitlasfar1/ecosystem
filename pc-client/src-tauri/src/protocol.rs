@@ -39,6 +39,7 @@ pub const DEFAULT_PC_CAPS: &[&str] = &[
     "telemetry",
     "trust_circle",
     "tv_adb",
+    "tv_voice_search",
     "universal_control",
 ];
 
@@ -533,6 +534,29 @@ pub enum EcosystemEvent {
         cursor_x: Option<f32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         cursor_y: Option<f32>,
+    },
+
+    #[serde(rename = "tv_voice_search")]
+    TvVoiceSearch {
+        action: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        language: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mic_source: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rms_db: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        audio_pcm_b64: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sample_rate: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        app_hint: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
 
     #[serde(rename = "error")]

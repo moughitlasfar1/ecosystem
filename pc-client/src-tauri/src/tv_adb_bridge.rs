@@ -8,6 +8,7 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, Notify};
 
 use crate::protocol::{EcosystemEvent, WireEnvelope};
+use crate::tv_voice::{self, TvSearchAction, TvVoiceManager};
 
 const FAST_INPUT_DEX: &[u8] = include_bytes!("../../../tools/fast-input/fast_input.dex");
 
@@ -865,26 +866,149 @@ pub fn parse_tv_media_session(
     None
 }
 
-pub fn query_tv_media_blocking() -> Option<TvMediaStateInfo> {
-    let serial = find_serial_for_target(DeviceTarget::Tv)?;
-    let output = Command::new("adb")
+fn query_tv_state_and_voice_blocking() -> (Option<TvMediaStateInfo>, bool) {
+    let Some(serial) = find_serial_for_target(DeviceTarget::Tv) else {
+        return (None, false);
+    };
+    let Ok(output) = Command::new("adb")
         .args([
             "-s",
             &serial,
             "shell",
-            "dumpsys media_session; echo '===ECOSYSTEM_AUDIO==='; dumpsys audio | grep -A 10 'STREAM_MUSIC:'",
+            "dumpsys media_session; echo '===ECOSYSTEM_AUDIO==='; dumpsys audio | grep -A 10 'STREAM_MUSIC:'; echo '===ECOSYSTEM_VOICE==='; dumpsys window | grep -E 'mCurrentFocus' | head -n 2; dumpsys audio | grep -A 8 'RecordActivityMonitor'",
         ])
         .output()
-        .ok()?;
+    else {
+        return (None, false);
+    };
     if !output.status.success() {
-        return None;
+        return (None, false);
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let (media_part, audio_part) = match stdout.split_once("===ECOSYSTEM_AUDIO===") {
-        Some((m, a)) => (m, Some(a)),
-        None => (stdout.as_ref(), None),
+    let (media_and_audio, voice_part) = match stdout.split_once("===ECOSYSTEM_VOICE===") {
+        Some((ma, v)) => (ma, v),
+        None => (stdout.as_ref(), ""),
     };
-    parse_tv_media_session(media_part, audio_part)
+    let (media_part, audio_part) = match media_and_audio.split_once("===ECOSYSTEM_AUDIO===") {
+        Some((m, a)) => (m, Some(a)),
+        None => (media_and_audio, None),
+    };
+    let media = parse_tv_media_session(media_part, audio_part);
+    let voice_active = tv_voice::detect_tv_voice_prompt_active(voice_part, voice_part);
+    (media, voice_active)
+}
+
+pub fn query_tv_media_blocking() -> Option<TvMediaStateInfo> {
+    query_tv_state_and_voice_blocking().0
+}
+
+fn query_tv_focus_and_ime(serial: &str) -> (String, bool) {
+    let Ok(out) = Command::new("adb")
+        .args([
+            "-s",
+            serial,
+            "shell",
+            "dumpsys window | grep mCurrentFocus | head -n 2; echo '===IME==='; dumpsys input_method | grep mInputShown | head -n 2",
+        ])
+        .output()
+    else {
+        return (String::new(), false);
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let (win, ime) = stdout.split_once("===IME===").unwrap_or((stdout.as_ref(), ""));
+    let input_shown = ime.contains("mInputShown=true");
+    (win.trim().to_string(), input_shown)
+}
+
+/// Executes a voice search query on Android TV using context-aware app deep links or Katniss global search.
+pub fn execute_tv_voice_search(
+    query: &str,
+    app_hint: Option<&str>,
+    adb_tx: &mpsc::UnboundedSender<DeviceCommand>,
+) -> Result<String, String> {
+    let serial = find_serial_for_target(DeviceTarget::Tv)
+        .ok_or_else(|| "Android TV is not connected over ADB".to_string())?;
+    let (focus_str, input_shown) = query_tv_focus_and_ime(&serial);
+    let hint_or_focus = app_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&focus_str);
+
+    let plan = tv_voice::build_tv_search_plan(hint_or_focus, input_shown, query);
+    match plan {
+        TvSearchAction::FastInputTypeAndEnter(text) => {
+            let _ = adb_tx.send(DeviceCommand::Text {
+                target: DeviceTarget::Tv,
+                text: text.clone(),
+            });
+            std::thread::sleep(Duration::from_millis(90));
+            let _ = adb_tx.send(DeviceCommand::KeyCode {
+                target: DeviceTarget::Tv,
+                code: 66, // KEYCODE_ENTER
+            });
+            Ok(format!("Typed voice query into TV search box: {}", text))
+        }
+        TvSearchAction::ViewUrl { url, package } => {
+            let cmd = format!(
+                "am start -a android.intent.action.VIEW -d {} -p {}",
+                tv_voice::shell_single_quote(&url),
+                tv_voice::shell_single_quote(&package)
+            );
+            let out = Command::new("adb")
+                .args(["-s", &serial, "shell", &cmd])
+                .output()
+                .map_err(|e| format!("ADB launch failed: {}", e))?;
+            if out.status.success() {
+                Ok(format!("Searched '{}' in {}", query, tv_adb_friendly_pkg(&package)))
+            } else {
+                Err(format!(
+                    "TV app search failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ))
+            }
+        }
+        TvSearchAction::ClipboardPasteAndEnter(q) => {
+            let quoted = tv_voice::shell_single_quote(&q);
+            let cmd = format!(
+                "am start -a android.search.action.GLOBAL_SEARCH --es query {} -p com.google.android.katniss || am start -a com.google.android.googlequicksearchbox.GOOGLE_SEARCH --es query {} -p com.google.android.katniss",
+                quoted, quoted
+            );
+            let _ = Command::new("adb").args(["-s", &serial, "shell", &cmd]).output();
+            Ok(format!("Submitted voice search '{}' on TV", q))
+        }
+        TvSearchAction::KatnissGlobalSearch(q) => {
+            let quoted = tv_voice::shell_single_quote(&q);
+            let cmd = format!(
+                "am start -a com.google.android.googlequicksearchbox.GOOGLE_SEARCH --es query {} -p com.google.android.katniss",
+                quoted
+            );
+            let out = Command::new("adb")
+                .args(["-s", &serial, "shell", &cmd])
+                .output()
+                .map_err(|e| format!("Katniss search failed: {}", e))?;
+            if out.status.success() {
+                Ok(format!("Searched Android TV for '{}'", q))
+            } else {
+                // Fallback to YouTube TV search if Katniss refuses the intent
+                let yt_url = format!(
+                    "https://www.youtube.com/results?search_query={}",
+                    tv_voice::percent_encode_query(&q)
+                );
+                let yt_cmd = format!(
+                    "am start -a android.intent.action.VIEW -d {} -p com.google.android.youtube.tv",
+                    tv_voice::shell_single_quote(&yt_url)
+                );
+                let _ = Command::new("adb")
+                    .args(["-s", &serial, "shell", &yt_cmd])
+                    .output();
+                Ok(format!("Searched YouTube on TV for '{}'", q))
+            }
+        }
+    }
+}
+
+fn tv_adb_friendly_pkg(pkg: &str) -> String {
+    friendly_tv_app_name(pkg)
 }
 
 pub fn control_tv_media(
@@ -968,14 +1092,18 @@ fn broadcast_sig(info: &TvMediaStateInfo) -> TvMediaBroadcastSig {
 }
 
 /// Polls Android TV `media_session` + `STREAM_MUSIC` volume every 2s (or immediately when nudged)
-/// and broadcasts live `media_state { target: "tv", ... }` updates to connected phones.
+/// and broadcasts live `media_state { target: "tv", ... }` updates to connected phones. Also watches
+/// for TV voice-search prompts so Ecosystem automatically listens via the closest mic.
 pub async fn start_tv_media_watcher(
     device_id: String,
     tv_media: Arc<Mutex<Option<TvMediaStateInfo>>>,
+    tv_voice: Arc<TvVoiceManager>,
+    adb_tx: mpsc::UnboundedSender<DeviceCommand>,
     outbound_tx: broadcast::Sender<String>,
     refresh_notify: Arc<Notify>,
 ) {
     let mut last_sig: Option<TvMediaBroadcastSig> = None;
+    let mut was_voice_prompt_active = false;
     let mut interval = tokio::time::interval(Duration::from_secs(2));
 
     loop {
@@ -986,10 +1114,23 @@ pub async fn start_tv_media_watcher(
             }
         }
 
-        let queried = tokio::task::spawn_blocking(query_tv_media_blocking)
-            .await
-            .ok()
-            .flatten();
+        let (queried, voice_prompt_active) =
+            tokio::task::spawn_blocking(query_tv_state_and_voice_blocking)
+                .await
+                .unwrap_or((None, false));
+
+        if voice_prompt_active && !was_voice_prompt_active && tv_voice.should_auto_detect() {
+            println!("[Ecosystem][TVVoice] Detected TV voice search prompt -> listening on closest mic");
+            tv_voice.start_session(
+                device_id.clone(),
+                None,
+                None,
+                "tv",
+                outbound_tx.clone(),
+                adb_tx.clone(),
+            );
+        }
+        was_voice_prompt_active = voice_prompt_active;
 
         if let Ok(mut guard) = tv_media.lock() {
             *guard = queried.clone();

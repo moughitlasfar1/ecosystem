@@ -38,6 +38,7 @@ use crate::screen_bridge::ScreenStreamManager;
 use crate::secure_channel::{EphemeralKeypair, SecureChannel};
 use crate::transfer::TransferManager;
 use crate::tv_adb_bridge::{self, DeviceCommand, DeviceTarget, TvMediaStateInfo};
+use crate::tv_voice::TvVoiceManager;
 use crate::universal_control::UniversalControlManager;
 #[cfg(target_os = "linux")]
 use crate::wayland_ei::{self, WaylandEiDriver};
@@ -138,6 +139,7 @@ pub struct ServiceState {
     pub current_media: Arc<Mutex<Option<MediaStateInfo>>>,
     pub tv_media: Arc<Mutex<Option<TvMediaStateInfo>>>,
     pub tv_media_refresh: Arc<Notify>,
+    pub tv_voice: Arc<TvVoiceManager>,
     pub audio: Arc<AudioSinkManager>,
     pub mic: Arc<MicBridgeManager>,
     pub camera: Arc<CameraBridgeManager>,
@@ -403,6 +405,7 @@ impl ServiceState {
             current_media: Arc::new(Mutex::new(None)),
             tv_media: Arc::new(Mutex::new(None)),
             tv_media_refresh: Arc::new(Notify::new()),
+            tv_voice: Arc::new(TvVoiceManager::new()),
             audio: Arc::new(AudioSinkManager::new()),
             mic: Arc::new(MicBridgeManager::new()),
             camera: Arc::new(CameraBridgeManager::new()),
@@ -457,6 +460,7 @@ impl ServiceState {
             current_media: Arc::new(Mutex::new(None)),
             tv_media: Arc::new(Mutex::new(None)),
             tv_media_refresh: Arc::new(Notify::new()),
+            tv_voice: Arc::new(TvVoiceManager::new()),
             audio: Arc::new(AudioSinkManager::new()),
             mic: Arc::new(MicBridgeManager::new()),
             camera: Arc::new(CameraBridgeManager::new()),
@@ -512,6 +516,7 @@ impl ServiceState {
             current_media: Arc::new(Mutex::new(None)),
             tv_media: Arc::new(Mutex::new(None)),
             tv_media_refresh: Arc::new(Notify::new()),
+            tv_voice: Arc::new(TvVoiceManager::new()),
             audio: Arc::new(AudioSinkManager::new()),
             mic: Arc::new(MicBridgeManager::new()),
             camera: Arc::new(CameraBridgeManager::new()),
@@ -1886,7 +1891,8 @@ async fn process_envelope_async(
                 | EcosystemEvent::TextInput { .. }
                 | EcosystemEvent::KeyAction { .. }
                 | EcosystemEvent::LaunchApp { .. }
-                | EcosystemEvent::RemotePointer { .. } => {
+                | EcosystemEvent::RemotePointer { .. }
+                | EcosystemEvent::TvVoiceSearch { .. } => {
                     if !perms.input {
                         Some("permission_denied:input")
                     } else {
@@ -2349,6 +2355,35 @@ async fn process_envelope_async(
                             updated_at: timestamp,
                         });
                     }
+                }
+
+                EcosystemEvent::TvVoiceSearch {
+                    action,
+                    session_id,
+                    query,
+                    language,
+                    mic_source,
+                    rms_db,
+                    app_hint,
+                    message,
+                    ..
+                } => {
+                    state
+                        .tv_voice
+                        .handle_peer_event(
+                            action,
+                            session_id,
+                            query,
+                            language,
+                            mic_source,
+                            rms_db,
+                            app_hint,
+                            message,
+                            state.device_id.clone(),
+                            state.outbound_tx.clone(),
+                            state.adb_tx.clone(),
+                        )
+                        .await;
                 }
 
                 EcosystemEvent::RemotePointer { .. }

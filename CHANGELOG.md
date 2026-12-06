@@ -2,6 +2,14 @@
 
 All notable changes to Ecosystem are documented in this file.
 
+## [1.6.0] - 2026-12-06
+
+### Phone-Mic & Closest-Mic TV Voice Search
+- **Closest-Mic Arbiter (`tv_voice.rs`):** Supports **Auto (Closest)**, **Phone Mic**, and **PC Mic** modes via the new `tv_voice_search` wire event. In `Auto (Closest)`, both PC (`parec`/`pw-record` 16 kHz PCM + VAD + dBFS metering) and Phone (`SpeechRecognizer` + calibrated dBFS levels via `VoiceSearchPolicy.kt`) listen simultaneously and automatically select whichever mic is closer to the speaker.
+- **PC-to-Phone Speech Offload (`TvVoiceRecognizer.kt`):** When the PC mic wins and no local STT CLI (`whisper-cli`/`vosk-transcriber`) is installed, the PC securely streams the utterance over the encrypted channel to Android 13+ `RecognizerIntent.EXTRA_AUDIO_SOURCE` (`transcribe_pcm` -> `transcribe_result`).
+- **Context-Aware TV Search Execution & Prompt Auto-Detect (`tv_adb_bridge.rs`, `LocalPeerServer.kt`):** Detects Google Katniss voice prompts or app audio-input focus on TV (with a 10s cooldown), and dispatches RFC 3986 percent-encoded deep links / Katniss global search / `FastInputDaemon` input for YouTube, Spotify, Netflix, Stremio, and system search — working both via PC ADB and direct Phone -> TV P2P.
+- **Phone & PC Hub Controls:** Added an inline dark-espresso TV Voice Search panel on Phone (`remote_screen.dart` + `mobile_home.dart` background/foreground handler + `tv_voice_search` Quick Action launcher) and a live TV Voice Search card + `Ctrl+K` action on PC Hub (`App.svelte`) with `Auto` / `AR` / `FR` / `EN` language pills and RTL/LTR transcript rendering.
+
 ## [1.5.0] - 2026-12-06
 
 ### TV Remote Hold-Press & Native Long-Press

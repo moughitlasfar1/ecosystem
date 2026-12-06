@@ -77,6 +77,7 @@
         "display_stream_control",
         "stream_open",
         "universal_control_state",
+        "tv_voice_search",
         "error",
         "ack"
       ]
@@ -593,6 +594,36 @@
         "cursor_y": { "type": "number", "minimum": 0, "maximum": 1 }
       },
       "required": ["active"]
+    },
+    {
+      "properties": {
+        "type": { "const": "tv_voice_search" },
+        "action": {
+          "type": "string",
+          "enum": [
+            "listen",
+            "stop",
+            "partial",
+            "submit",
+            "rms",
+            "transcribe_pcm",
+            "transcribe_result",
+            "start_pc_mic",
+            "unavailable",
+            "error"
+          ]
+        },
+        "session_id": { "type": "string" },
+        "query": { "type": "string" },
+        "language": { "type": "string" },
+        "mic_source": { "type": "string", "enum": ["auto", "phone", "pc", "tv"] },
+        "rms_db": { "type": "number" },
+        "audio_pcm_b64": { "type": "string" },
+        "sample_rate": { "type": "integer", "minimum": 8000, "maximum": 48000 },
+        "app_hint": { "type": "string" },
+        "message": { "type": "string" }
+      },
+      "required": ["action"]
     },
     {
       "properties": {

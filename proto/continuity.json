@@ -23,7 +23,8 @@
         "remote_pointer",
         "device_quick_action",
         "storage_list_request",
-        "storage_list_response"
+        "storage_list_response",
+        "tv_voice_search"
       ]
     }
   },
@@ -176,6 +177,36 @@
         "error": { "type": "string" }
       },
       "required": ["request_id", "folder", "entries"]
+    },
+    {
+      "properties": {
+        "type": { "const": "tv_voice_search" },
+        "action": {
+          "type": "string",
+          "enum": [
+            "listen",
+            "stop",
+            "partial",
+            "submit",
+            "rms",
+            "transcribe_pcm",
+            "transcribe_result",
+            "start_pc_mic",
+            "unavailable",
+            "error"
+          ]
+        },
+        "session_id": { "type": "string" },
+        "query": { "type": "string" },
+        "language": { "type": "string" },
+        "mic_source": { "type": "string", "enum": ["auto", "phone", "pc", "tv"] },
+        "rms_db": { "type": "number" },
+        "audio_pcm_b64": { "type": "string" },
+        "sample_rate": { "type": "integer", "minimum": 8000, "maximum": 48000 },
+        "app_hint": { "type": "string" },
+        "message": { "type": "string" }
+      },
+      "required": ["action"]
     }
   ]
 }

@@ -45,6 +45,7 @@
   let selectedPeerType = $state<'phone' | 'tv'>('phone');
 
   let remoteText = $state('');
+  let tvVoiceManualQuery = $state('');
   let showNumpad = $state(false);
   let tvVolDraft = $state<number | null>(null);
   let toastMsg = $state('');
@@ -675,6 +676,21 @@
       badge: 'Guest',
       run: () => (status?.guest_remote?.active ? revokeGuestRemote() : startGuestRemote()),
     },
+    {
+      id: 'tv_voice_search',
+      title:
+        status?.tv_voice?.state === 'listening' || status?.tv_voice?.state === 'transcribing'
+          ? 'Stop TV Voice Search'
+          : 'TV Voice Search (Closest Mic)',
+      subtitle: 'Speak using your Phone mic or closest PC mic to search YouTube/TV',
+      keywords: 'voice search tv mic phone microphone speak arabic',
+      badge: 'Voice',
+      run: async () => {
+        activeTarget = 'tv';
+        activeTab = 'control';
+        await toggleTvVoiceSearch();
+      },
+    },
   ]);
 
   const filteredPalette = $derived.by(() => {
@@ -1127,6 +1143,60 @@
     }
   }
 
+  function rmsToPct(db?: number | null): number {
+    if (db === null || db === undefined || Number.isNaN(db)) return 0;
+    return Math.round(Math.max(0, Math.min(100, ((db + 60) / 55) * 100)));
+  }
+
+  async function toggleTvVoiceSearch() {
+    const st = status?.tv_voice?.state;
+    try {
+      if (st === 'listening' || st === 'transcribing') {
+        await invoke('stop_tv_voice_search');
+        showToast('Stopped TV Voice Search');
+      } else {
+        await invoke('start_tv_voice_search', { micMode: null, language: null });
+        showToast('Listening on closest mic (Phone + PC)...');
+      }
+      await refreshStatus();
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  async function updateTvVoiceConfig(patch: {
+    micMode?: string;
+    autoDetectTv?: boolean;
+    language?: string;
+  }) {
+    try {
+      await invoke('set_tv_voice_config', {
+        micMode: patch.micMode ?? null,
+        autoDetectTv: patch.autoDetectTv ?? null,
+        language: patch.language ?? null,
+      });
+      await refreshStatus();
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
+  async function submitManualTvVoice() {
+    const q = tvVoiceManualQuery.trim();
+    if (!q) return;
+    try {
+      const msg = await invoke<string>('submit_tv_voice_query', {
+        query: q,
+        appHint: null,
+      });
+      tvVoiceManualQuery = '';
+      showToast(msg);
+      await refreshStatus();
+    } catch (err) {
+      showToast(String(err));
+    }
+  }
+
   function formatDurationMs(ms?: number | null): string {
     if (ms === null || ms === undefined || ms < 0) return '';
     const totalSecs = Math.floor(ms / 1000);
@@ -1473,6 +1543,12 @@
   onMount(() => {
     refreshStatus();
     const timer = setInterval(refreshStatus, 1500);
+    const voicePollTimer = setInterval(() => {
+      const vst = status?.tv_voice?.state;
+      if (vst === 'listening' || vst === 'transcribing' || vst === 'searching') {
+        refreshStatus();
+      }
+    }, 350);
     const camTimer = setInterval(async () => {
       if (activeTab === 'studio' && status?.camera?.active) {
         try {
@@ -1547,6 +1623,7 @@
     return () => {
       clearAllHoldTimers();
       clearInterval(timer);
+      clearInterval(voicePollTimer);
       clearInterval(camTimer);
       window.removeEventListener('keydown', onGlobalKey);
       window.removeEventListener('pointerup', clearAllHoldTimers);
@@ -2319,6 +2396,104 @@
         </div>
       </header>
 
+      {#if activeTarget === 'tv' && status?.tv_voice}
+        {@const tvv = status.tv_voice}
+        {@const voiceBusy = tvv.state === 'listening' || tvv.state === 'transcribing' || tvv.state === 'searching'}
+        <div class="surface-card tv-voice-card" class:listening={voiceBusy}>
+          <div class="tv-media-head">
+            <div style="min-width: 0; flex: 1;">
+              <div class="eyebrow">
+                <span class="tv-status-pill" class:playing={voiceBusy}>
+                  {tvv.state.toUpperCase()}
+                </span>
+                <span>TV VOICE SEARCH · CLOSEST MIC</span>
+                {#if tvv.active_mic}
+                  <span>· {tvv.active_mic.toUpperCase()} MIC</span>
+                {/if}
+              </div>
+              {#if tvv.partial_transcript}
+                <strong class="media-title" dir="auto">{tvv.partial_transcript}</strong>
+              {:else if tvv.last_query}
+                <strong class="media-title" dir="auto">Last search: {tvv.last_query}</strong>
+              {:else}
+                <strong class="media-title">Speak into Phone or PC mic — automatically searches Android TV</strong>
+              {/if}
+              {#if tvv.last_error}
+                <div class="file-meta" style="color: #b42318;">{tvv.last_error}</div>
+              {/if}
+            </div>
+            <button
+              class={voiceBusy ? 'btn-soft' : 'btn-primary-sm'}
+              onclick={toggleTvVoiceSearch}
+            >
+              {voiceBusy ? '⏹ Stop Listening' : '🎤 Voice Search'}
+            </button>
+          </div>
+
+          <div class="tv-voice-controls">
+            <div class="mode-seg" role="group" aria-label="Voice microphone source">
+              {#each [
+                { id: 'auto', label: 'Auto (Closest)' },
+                { id: 'phone', label: 'Phone Mic' },
+                { id: 'pc', label: 'PC Mic' },
+              ] as opt}
+                <button
+                  class="mode-btn"
+                  class:active={tvv.mic_mode === opt.id}
+                  onclick={() => updateTvVoiceConfig({ micMode: opt.id })}
+                >{opt.label}</button>
+              {/each}
+            </div>
+
+            <div class="mode-seg" role="group" aria-label="Voice language">
+              {#each [
+                { id: 'auto', label: 'Auto' },
+                { id: 'ar', label: 'AR' },
+                { id: 'fr', label: 'FR' },
+                { id: 'en', label: 'EN' },
+              ] as lang}
+                <button
+                  class="mode-btn"
+                  class:active={tvv.language === lang.id}
+                  onclick={() => updateTvVoiceConfig({ language: lang.id })}
+                >{lang.label}</button>
+              {/each}
+            </div>
+
+            <button
+              class="btn-soft"
+              class:active-chip={tvv.auto_detect_tv}
+              onclick={() => updateTvVoiceConfig({ autoDetectTv: !tvv.auto_detect_tv })}
+            >
+              {tvv.auto_detect_tv ? '✓ Auto-listen on TV' : 'Auto-listen on TV'}
+            </button>
+          </div>
+
+          {#if voiceBusy}
+            <div class="tv-voice-meters">
+              <div class="meter-row">
+                <span>Phone Mic</span>
+                <div class="meter-track"><div class="meter-fill" style={`width:${rmsToPct(tvv.phone_rms_db)}%`}></div></div>
+              </div>
+              <div class="meter-row">
+                <span>PC Mic</span>
+                <div class="meter-track"><div class="meter-fill" style={`width:${rmsToPct(tvv.pc_rms_db)}%`}></div></div>
+              </div>
+            </div>
+          {/if}
+
+          <form class="text-send-row" style="margin-top: 10px;" onsubmit={(e) => { e.preventDefault(); submitManualTvVoice(); }}>
+            <input
+              type="text"
+              dir="auto"
+              bind:value={tvVoiceManualQuery}
+              placeholder="Or type quick TV voice search (YouTube, Netflix, Spotify, Arabic supported)..."
+            />
+            <button type="submit" class="btn-soft">Search TV</button>
+          </form>
+        </div>
+      {/if}
+
       {#if activeTarget === 'tv' && status?.tv_media}
         {@const tvm = status.tv_media}
         {@const tvVolPct = tvVolDraft ?? Math.round((tvm.volume ?? 0) * 100)}
@@ -2494,7 +2669,10 @@
               onpointercancel={cancelLongPressKey}
               onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); sendKey('Menu', e.shiftKey); } }}
             >Menu</button>
-            <button class="btn-soft" onclick={() => sendKey('Voice')}>Voice</button>
+            <button
+              class="btn-soft"
+              onclick={() => (activeTarget === 'tv' ? toggleTvVoiceSearch() : sendKey('Voice'))}
+            >Voice</button>
             <button
               class="btn-soft"
               onpointerdown={(e) => startLongPressKey('Power', 'Power', e)}
@@ -4191,6 +4369,59 @@
     font-size: 13px;
     font-weight: 800;
     color: var(--m3-ink);
+  }
+
+  .tv-voice-card {
+    padding: 16px 22px;
+    border-radius: 28px;
+    margin-bottom: 14px;
+    border: 1.5px solid transparent;
+  }
+
+  .tv-voice-card.listening {
+    border-color: var(--m3-primary);
+  }
+
+  .tv-voice-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    margin-top: 12px;
+  }
+
+  .active-chip {
+    background: rgba(63, 67, 176, 0.14);
+    color: var(--m3-primary);
+  }
+
+  .tv-voice-meters {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 10px;
+    margin-top: 10px;
+  }
+
+  .meter-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    font-weight: 700;
+  }
+
+  .meter-track {
+    flex: 1;
+    height: 8px;
+    border-radius: 999px;
+    background: var(--m3-surface-soft);
+    overflow: hidden;
+  }
+
+  .meter-fill {
+    height: 100%;
+    background: var(--m3-primary);
+    transition: width 100ms ease-out;
   }
 
   .media-title {

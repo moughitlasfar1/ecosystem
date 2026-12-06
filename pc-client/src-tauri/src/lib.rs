@@ -17,6 +17,7 @@ pub mod transfer;
 pub mod tray;
 pub mod trust_circle;
 pub mod tv_adb_bridge;
+pub mod tv_voice;
 pub mod universal_control;
 #[cfg(target_os = "linux")]
 pub mod wayland_ei;
@@ -50,6 +51,7 @@ use crate::transfer::{
 };
 use crate::trust_circle::{TrustCircleManager, TrustCircleStatus};
 use crate::tv_adb_bridge::{AdbDeviceInfo, DeviceCommand, DeviceTarget, TvMediaStateInfo};
+use crate::tv_voice::TvVoiceStatus;
 use crate::universal_control::UniversalControlInfo;
 
 pub const WS_PORT: u16 = 8900;
@@ -98,6 +100,7 @@ pub struct HubStatus {
     pub guest_remote: GuestRemoteStatus,
     pub current_media: Option<MediaStateInfo>,
     pub tv_media: Option<TvMediaStateInfo>,
+    pub tv_voice: TvVoiceStatus,
     pub audio_sink: AudioSinkStatus,
     pub mic: MicStatus,
     pub camera: CameraStatus,
@@ -172,6 +175,7 @@ fn get_hub_status(ctx: State<'_, AppContext>) -> HubStatus {
         guest_remote,
         current_media: ctx.service_state.current_media(),
         tv_media: ctx.service_state.tv_media(),
+        tv_voice: ctx.service_state.tv_voice.status(),
         audio_sink: ctx.service_state.audio.status(),
         mic: ctx.service_state.mic.status(),
         camera: ctx.service_state.camera.status(),
@@ -464,6 +468,53 @@ fn control_tv_media(
     )?;
     ctx.service_state.tv_media_refresh.notify_one();
     Ok(())
+}
+
+#[tauri::command]
+fn start_tv_voice_search(
+    ctx: State<'_, AppContext>,
+    mic_mode: Option<String>,
+    language: Option<String>,
+) -> TvVoiceStatus {
+    ctx.service_state.tv_voice.start_session(
+        ctx.device_id.clone(),
+        mic_mode,
+        language,
+        "pc_hub",
+        ctx.outbound_tx.clone(),
+        ctx.service_state.adb_tx.clone(),
+    )
+}
+
+#[tauri::command]
+fn stop_tv_voice_search(ctx: State<'_, AppContext>) -> TvVoiceStatus {
+    ctx.service_state
+        .tv_voice
+        .stop_session(ctx.device_id.clone(), ctx.outbound_tx.clone())
+}
+
+#[tauri::command]
+fn set_tv_voice_config(
+    ctx: State<'_, AppContext>,
+    mic_mode: Option<String>,
+    auto_detect_tv: Option<bool>,
+    language: Option<String>,
+) -> TvVoiceStatus {
+    ctx.service_state
+        .tv_voice
+        .set_config(mic_mode, auto_detect_tv, language)
+}
+
+#[tauri::command]
+async fn submit_tv_voice_query(
+    ctx: State<'_, AppContext>,
+    query: String,
+    app_hint: Option<String>,
+) -> Result<String, String> {
+    ctx.service_state
+        .tv_voice
+        .submit_direct_query(&query, app_hint.as_deref(), "pc", &ctx.service_state.adb_tx)
+        .await
 }
 
 #[tauri::command]
@@ -1543,6 +1594,10 @@ pub fn run() {
             clear_handoffs,
             control_pc_media,
             control_tv_media,
+            start_tv_voice_search,
+            stop_tv_voice_search,
+            set_tv_voice_config,
+            submit_tv_voice_query,
             start_audio_sink,
             stop_audio_sink,
             start_continuity_mic,
@@ -1641,12 +1696,16 @@ pub fn run() {
 
             let tv_media_device = device_id.clone();
             let tv_media_state = Arc::clone(&service_state.tv_media);
+            let tv_voice_mgr = Arc::clone(&service_state.tv_voice);
+            let tv_media_adb = service_state.adb_tx.clone();
             let tv_media_tx = outbound_tx.clone();
             let tv_media_notify = Arc::clone(&service_state.tv_media_refresh);
             tauri::async_runtime::spawn(async move {
                 tv_adb_bridge::start_tv_media_watcher(
                     tv_media_device,
                     tv_media_state,
+                    tv_voice_mgr,
+                    tv_media_adb,
                     tv_media_tx,
                     tv_media_notify,
                 )

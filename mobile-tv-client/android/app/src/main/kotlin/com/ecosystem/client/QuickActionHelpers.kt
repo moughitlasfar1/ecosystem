@@ -1,7 +1,7 @@
 package com.ecosystem.client
 
 object QuickActionHelpers {
-    private val VALID_ACTIONS = setOf("touchpad", "remote", "files", "send_clipboard")
+    private val VALID_ACTIONS = setOf("touchpad", "remote", "files", "send_clipboard", "tv_voice_search")
 
     fun escapeJson(value: String): String {
         val sb = StringBuilder(value.length + 8)

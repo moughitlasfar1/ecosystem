@@ -3,7 +3,7 @@ import 'package:uuid/uuid.dart';
 
 const int kProtocolMajor = 1;
 const int kProtocolMinor = 1;
-const String kAppVersion = '1.5.0';
+const String kAppVersion = '1.6.0';
 const String kSupportedProtocolRange = '1.0..1.1';
 
 const List<String> kBaselineV10Caps = ['cast', 'clipboard', 'input'];
@@ -29,6 +29,7 @@ const List<String> kDefaultClientCaps = [
   'storage_browser',
   'telemetry',
   'trust_circle',
+  'tv_voice_search',
   'universal_control',
 ];
 
@@ -552,6 +553,38 @@ class EcosystemMessage {
           if (target != null) 'target': target,
           if (cursorX != null) 'cursor_x': cursorX,
           if (cursorY != null) 'cursor_y': cursorY,
+        },
+      );
+
+  factory EcosystemMessage.tvVoiceSearch({
+    required String deviceId,
+    required String action,
+    String? sessionId,
+    String? query,
+    String? language,
+    String? micSource,
+    double? rmsDb,
+    String? audioPcmB64,
+    int? sampleRate,
+    String? appHint,
+    String? message,
+  }) =>
+      EcosystemMessage(
+        type: 'tv_voice_search',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'action': action,
+          if (sessionId != null) 'session_id': sessionId,
+          if (query != null) 'query': query,
+          if (language != null) 'language': language,
+          if (micSource != null) 'mic_source': micSource,
+          if (rmsDb != null) 'rms_db': rmsDb,
+          if (audioPcmB64 != null) 'audio_pcm_b64': audioPcmB64,
+          if (sampleRate != null) 'sample_rate': sampleRate,
+          if (appHint != null) 'app_hint': appHint,
+          if (message != null) 'message': message,
         },
       );
 

@@ -110,4 +110,55 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
     expect(ws.sent.length, countWhileHeld);
   });
+
+  testWidgets(
+      'RemoteScreen TV Voice Search panel supports Arabic submission and PC Mic trigger',
+      (tester) async {
+    final ws = _FakeWsClient();
+    final pcMessages = <EcosystemMessage>[];
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: RemoteScreen(
+            deviceId: 'phone-test',
+            wsClient: ws,
+            pcConnected: true,
+            onSendPcVoiceMessage: pcMessages.add,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    await tester.tap(find.byIcon(Icons.mic_rounded).first);
+    await tester.pump();
+
+    expect(find.text('Auto (Closest)'), findsOneWidget);
+    expect(find.text('Phone Mic'), findsOneWidget);
+    expect(find.text('PC Mic'), findsOneWidget);
+    expect(find.text('AR'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField), 'عالم الحيوان');
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.search_rounded));
+    await tester.pump();
+
+    expect(ws.sent.length, 1);
+    expect(ws.sent.first.type, 'tv_voice_search');
+    expect(ws.sent.first.fields['action'], 'submit');
+    expect(ws.sent.first.fields['query'], 'عالم الحيوان');
+
+    await tester.tap(find.text('PC Mic'));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('voice_capture_btn')));
+    await tester.pump();
+
+    expect(pcMessages.length, 1);
+    expect(pcMessages.first.type, 'tv_voice_search');
+    expect(pcMessages.first.fields['action'], 'start_pc_mic');
+
+    // Advance past 2s feedback toast timer
+    await tester.pump(const Duration(seconds: 3));
+  });
 }

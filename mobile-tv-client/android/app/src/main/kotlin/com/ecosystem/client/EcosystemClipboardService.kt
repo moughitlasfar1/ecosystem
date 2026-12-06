@@ -1,5 +1,6 @@
 package com.ecosystem.client
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -12,6 +13,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -25,6 +27,8 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.StatFs
+import android.util.Base64
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -497,7 +501,21 @@ class EcosystemClipboardService : Service() {
         instance = this
         securityStore = DeviceSecurityStore(this)
         ensureNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification("Encrypted mesh ready"))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val hasMic = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            val fgsTypes = if (hasMic) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            }
+            startForeground(NOTIFICATION_ID, buildNotification("Encrypted mesh ready"), fgsTypes)
+        } else {
+            startForeground(NOTIFICATION_ID, buildNotification("Encrypted mesh ready"))
+        }
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboardManager.addPrimaryClipChangedListener(clipListener)
 
@@ -773,6 +791,7 @@ class EcosystemClipboardService : Service() {
                     "quick_actions",
                     "storage_browser",
                     "telemetry",
+                    "tv_voice_search",
                     "universal_control"
                 )
                 val cliHelloHash = if (srvHelloHash != null) {
@@ -791,7 +810,7 @@ class EcosystemClipboardService : Service() {
                     .put("client_nonce", CryptoPrimitives.encodeBase64(cliNonce))
                     .put("proto", JSONObject().put("major", 1).put("minor", 1))
                     .put("caps", JSONArray(myCaps))
-                    .put("app_version", "1.5.0")
+                    .put("app_version", "1.6.0")
                     .toString()
                 ws.send(kex)
 
@@ -1043,6 +1062,86 @@ class EcosystemClipboardService : Service() {
                 "trust_circle_sync" -> {
                     if (!state.authenticated) return
                     handleTrustCircleSync(obj)
+                }
+
+                "tv_voice_search" -> {
+                    if (!state.authenticated || isRunningOnTv()) return
+                    // When Flutter foreground UI is active, it owns `tv_voice_search` to avoid double mic grabs.
+                    if (MainActivity.platformChannel != null) return
+                    val act = obj.optString("action", "")
+                    val sid = obj.optString("session_id", "").ifBlank { "vs-bg" }
+                    val lang = obj.optString("language", "auto")
+                    when (act) {
+                        "listen" -> {
+                            val hasMic = ContextCompat.checkSelfPermission(
+                                this,
+                                Manifest.permission.RECORD_AUDIO
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (!hasMic) {
+                                val unavail = JSONObject()
+                                    .put("type", "tv_voice_search")
+                                    .put("device_id", currentDeviceId(this))
+                                    .put("timestamp", System.currentTimeMillis())
+                                    .put("action", "unavailable")
+                                    .put("session_id", sid)
+                                    .put("message", "Open Ecosystem on Phone to grant Microphone")
+                                    .toString()
+                                sendEncrypted(ws, state.channel ?: return, unavail)
+                                return
+                            }
+                            var peakDb = -90.0
+                            TvVoiceRecognizer.startListening(this, sid, lang) { ev ->
+                                val kind = ev["event"] as? String ?: return@startListening
+                                val payload = JSONObject()
+                                    .put("type", "tv_voice_search")
+                                    .put("device_id", currentDeviceId(this))
+                                    .put("timestamp", System.currentTimeMillis())
+                                    .put("session_id", sid)
+                                when (kind) {
+                                    "rms" -> {
+                                        val db = (ev["rmsDb"] as? Number)?.toDouble() ?: -60.0
+                                        if (db > peakDb) peakDb = db
+                                        payload.put("action", "rms").put("rms_db", db).put("mic_source", "phone")
+                                    }
+                                    "partial" -> {
+                                        payload.put("action", "partial")
+                                            .put("query", ev["query"] as? String ?: "")
+                                            .put("mic_source", "phone")
+                                    }
+                                    "result" -> {
+                                        payload.put("action", "submit")
+                                            .put("query", ev["query"] as? String ?: "")
+                                            .put("mic_source", "phone")
+                                            .put("rms_db", peakDb)
+                                    }
+                                    "error" -> {
+                                        payload.put("action", "unavailable")
+                                            .put("message", ev["message"] as? String ?: "Speech error")
+                                    }
+                                    else -> return@startListening
+                                }
+                                state.channel?.let { ch -> sendEncrypted(ws, ch, payload.toString()) }
+                            }
+                        }
+                        "transcribe_pcm" -> {
+                            val b64 = obj.optString("audio_pcm_b64", "")
+                            val sr = obj.optInt("sample_rate", 16000)
+                            val pcm = try { Base64.decode(b64, Base64.DEFAULT) } catch (_: Exception) { ByteArray(0) }
+                            TvVoiceRecognizer.transcribePcm(this, sid, pcm, sr, lang) { q, err ->
+                                val resp = JSONObject()
+                                    .put("type", "tv_voice_search")
+                                    .put("device_id", currentDeviceId(this))
+                                    .put("timestamp", System.currentTimeMillis())
+                                    .put("action", "transcribe_result")
+                                    .put("session_id", sid)
+                                    .put("mic_source", "pc")
+                                    .put("query", q ?: "")
+                                if (err != null) resp.put("message", err)
+                                state.channel?.let { ch -> sendEncrypted(ws, ch, resp.toString()) }
+                            }
+                        }
+                        "stop" -> TvVoiceRecognizer.stopListening()
+                    }
                 }
 
                 "launch_app" -> {

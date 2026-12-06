@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import '../core/clipboard_bridge.dart';
 import '../core/protocol.dart';
 import '../core/ws_client.dart';
 
@@ -40,6 +41,10 @@ class RemoteScreen extends StatefulWidget {
   final EcosystemWsClient wsClient;
   final Map<String, dynamic>? tvMedia;
   final void Function(String action, {double? volume})? onControlTvMedia;
+  final PlatformBridge? platformBridge;
+  final bool pcConnected;
+  final void Function(EcosystemMessage msg)? onSendPcVoiceMessage;
+  final int openVoiceSeq;
 
   const RemoteScreen({
     super.key,
@@ -47,6 +52,10 @@ class RemoteScreen extends StatefulWidget {
     required this.wsClient,
     this.tvMedia,
     this.onControlTvMedia,
+    this.platformBridge,
+    this.pcConnected = false,
+    this.onSendPcVoiceMessage,
+    this.openVoiceSeq = 0,
   });
 
   @override
@@ -126,15 +135,29 @@ class _RemoteScreenState extends State<RemoteScreen> {
   String? _longPressBadge;
   Timer? _longPressBadgeTimer;
 
+  bool _voicePanelOpen = false;
+  bool _voiceListening = false;
+  String _voiceMicMode = 'auto'; // auto | phone | pc
+  String _voiceLang = 'auto'; // auto | ar | fr | en
+  String? _localVoiceSessionId;
+  String? _voiceError;
+  double _voiceRmsDb = -60.0;
+  final TextEditingController _voiceQueryCtrl = TextEditingController();
+  StreamSubscription<Map<String, dynamic>>? _voiceSub;
+
   @override
   void initState() {
     super.initState();
     _loadShortcuts();
+    _voiceSub =
+        widget.platformBridge?.voiceEventStream.listen(_onLocalVoiceEvent);
   }
 
   @override
   void dispose() {
     _longPressBadgeTimer?.cancel();
+    _voiceSub?.cancel();
+    _voiceQueryCtrl.dispose();
     super.dispose();
   }
 
@@ -147,6 +170,9 @@ class _RemoteScreenState extends State<RemoteScreen> {
       if ((newVol.toDouble() - _draggingVolume!).abs() < 0.03) {
         _draggingVolume = null;
       }
+    }
+    if (widget.openVoiceSeq != oldWidget.openVoiceSeq) {
+      _openVoiceSearch();
     }
   }
 
@@ -196,6 +222,151 @@ class _RemoteScreenState extends State<RemoteScreen> {
         target: 'tv',
       ),
     );
+  }
+
+  void _onLocalVoiceEvent(Map<String, dynamic> ev) {
+    final activeSid = _localVoiceSessionId;
+    if (activeSid == null || ev['sessionId'] != activeSid) return;
+    final kind = (ev['event'] as String?) ?? '';
+    switch (kind) {
+      case 'rms':
+        final db = (ev['rmsDb'] as num?)?.toDouble() ?? -60.0;
+        if (mounted) setState(() => _voiceRmsDb = db);
+        break;
+      case 'partial':
+        final q = (ev['query'] as String?) ?? '';
+        if (mounted) {
+          setState(() {
+            _voiceQueryCtrl.text = q;
+            _voiceQueryCtrl.selection =
+                TextSelection.collapsed(offset: q.length);
+            _voiceError = null;
+          });
+        }
+        break;
+      case 'result':
+        final q = ((ev['query'] as String?) ?? '').trim();
+        _localVoiceSessionId = null;
+        if (mounted) {
+          setState(() {
+            _voiceListening = false;
+            if (q.isNotEmpty) {
+              _voiceQueryCtrl.text = q;
+              _voiceQueryCtrl.selection =
+                  TextSelection.collapsed(offset: q.length);
+            }
+          });
+        }
+        if (q.isNotEmpty) {
+          _submitVoiceSearchQuery(q, micSource: 'phone');
+        }
+        break;
+      case 'error':
+        final msg = (ev['message'] as String?) ?? 'Could not hear speech';
+        _localVoiceSessionId = null;
+        if (mounted) {
+          setState(() {
+            _voiceListening = false;
+            _voiceError = msg;
+          });
+        }
+        break;
+    }
+  }
+
+  Future<void> _openVoiceSearch() async {
+    HapticFeedback.selectionClick();
+    setState(() {
+      _voicePanelOpen = true;
+      _voiceError = null;
+    });
+    await _startVoiceCapture();
+  }
+
+  Future<void> _startVoiceCapture() async {
+    if (_voiceMicMode == 'pc') {
+      final pcMsg = EcosystemMessage.tvVoiceSearch(
+        deviceId: widget.deviceId,
+        action: 'start_pc_mic',
+        language: _voiceLang,
+        micSource: 'pc',
+      );
+      if (widget.onSendPcVoiceMessage != null && widget.pcConnected) {
+        widget.onSendPcVoiceMessage!(pcMsg);
+        setState(() {
+          _voiceListening = true;
+          _voiceError = null;
+        });
+      } else if (widget.pcConnected) {
+        widget.wsClient.send(pcMsg);
+        setState(() {
+          _voiceListening = true;
+          _voiceError = null;
+        });
+      } else {
+        setState(() {
+          _voiceListening = false;
+          _voiceError = 'Connect PC Hub to use PC Mic, or switch to Phone Mic';
+        });
+      }
+      return;
+    }
+
+    // When initiated on the Phone UI (`auto` or `phone`), the user is holding their Phone mic.
+    final sid = 'vs-phone-${DateTime.now().millisecondsSinceEpoch}';
+    _localVoiceSessionId = sid;
+    setState(() {
+      _voiceListening = true;
+      _voiceError = null;
+      _voiceRmsDb = -48.0;
+    });
+
+    final bridge = widget.platformBridge;
+    if (bridge == null) return;
+    final ok = await bridge.startTvVoiceListening(
+      sessionId: sid,
+      language: _voiceLang,
+    );
+    if (!ok && mounted) {
+      _localVoiceSessionId = null;
+      setState(() {
+        _voiceListening = false;
+        _voiceError = 'Grant Microphone permission on Phone or type below';
+      });
+    }
+  }
+
+  Future<void> _stopVoiceCapture() async {
+    _localVoiceSessionId = null;
+    setState(() => _voiceListening = false);
+    await widget.platformBridge?.stopTvVoiceListening();
+  }
+
+  void _submitVoiceSearchQuery(String raw, {String? micSource}) {
+    final clean = raw.trim();
+    if (clean.isEmpty) return;
+    HapticFeedback.mediumImpact();
+    final pkg = widget.tvMedia?['package_name'] as String?;
+    widget.wsClient.send(
+      EcosystemMessage.tvVoiceSearch(
+        deviceId: widget.deviceId,
+        action: 'submit',
+        query: clean,
+        micSource: micSource ?? (_voiceMicMode == 'auto' ? 'phone' : _voiceMicMode),
+        appHint: pkg,
+        rmsDb: _voiceRmsDb,
+      ),
+    );
+    if (mounted) {
+      setState(() {
+        _voiceListening = false;
+        _longPressBadge = 'Searching TV: $clean';
+      });
+      _longPressBadgeTimer?.cancel();
+      _longPressBadgeTimer = Timer(const Duration(seconds: 2), () {
+        if (mounted) setState(() => _longPressBadge = null);
+      });
+    }
   }
 
   void _flashLongPressBadge(String key) {
@@ -382,10 +553,15 @@ class _RemoteScreenState extends State<RemoteScreen> {
 
           const SizedBox(height: 12),
 
+          if (_voicePanelOpen) ...[
+            _buildVoiceSearchPanel(),
+            const SizedBox(height: 14),
+          ],
+
           if (widget.tvMedia != null) ...[
             _buildTvMediaCard(widget.tvMedia!),
             const SizedBox(height: 14),
-          ] else
+          ] else if (!_voicePanelOpen)
             const SizedBox(height: 4),
 
           // Expressive Top Pills: Power, Voice, Mute, Menu, Input
@@ -403,9 +579,21 @@ class _RemoteScreenState extends State<RemoteScreen> {
               _circlePill(
                 icon: Icons.mic_rounded,
                 label: 'Voice',
-                bg: const Color(0xFFFFDBD0),
-                fg: const Color(0xFF3A0B00),
-                onTap: () => _sendKey('Voice'),
+                bg: _voicePanelOpen
+                    ? const Color(0xFF2B1710)
+                    : const Color(0xFFFFDBD0),
+                fg: _voicePanelOpen
+                    ? const Color(0xFFFFDBD0)
+                    : const Color(0xFF3A0B00),
+                onTap: () {
+                  if (_voicePanelOpen) {
+                    _stopVoiceCapture();
+                    setState(() => _voicePanelOpen = false);
+                  } else {
+                    _openVoiceSearch();
+                  }
+                },
+                onLongPress: () => _sendKey('Voice', longPress: true),
               ),
               _circlePill(
                 icon: Icons.volume_off_rounded,
@@ -826,6 +1014,248 @@ class _RemoteScreenState extends State<RemoteScreen> {
                 style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900),
               ),
             ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildVoiceSearchPanel() {
+    final qText = _voiceQueryCtrl.text;
+    final normLevel = ((_voiceRmsDb + 58.0) / 48.0).clamp(0.0, 1.0);
+    return Container(
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+      decoration: BoxDecoration(
+        color: const Color(0xFF2B1710),
+        borderRadius: BorderRadius.circular(26),
+        border: Border.all(
+          color: _voiceListening
+              ? const Color(0xFFA63B1F)
+              : const Color(0xFF4B2E24),
+          width: 1.5,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 120),
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: _voiceListening
+                      ? Color.lerp(const Color(0xFFA63B1F),
+                          const Color(0xFFFFDBD0), normLevel * 0.45)
+                      : const Color(0xFF4B2E24),
+                ),
+                child: Icon(
+                  _voiceListening ? Icons.graphic_eq_rounded : Icons.mic_rounded,
+                  color: Colors.white,
+                  size: 18,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _voiceListening
+                          ? (_voiceMicMode == 'pc'
+                              ? 'Listening via PC Mic...'
+                              : 'Speak into Phone Mic...')
+                          : 'TV Voice Search',
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w800,
+                        color: Color(0xFFFFF8F5),
+                      ),
+                    ),
+                    Text(
+                      _voiceMicMode == 'auto'
+                          ? 'Closest mic active · searches current TV app'
+                          : 'Mic: ${_voiceMicMode.toUpperCase()}',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: Color(0xFFE6BFB3),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                tooltip: 'Close Voice Search',
+                visualDensity: VisualDensity.compact,
+                color: const Color(0xFFFFDBD0),
+                onPressed: () {
+                  _stopVoiceCapture();
+                  setState(() => _voicePanelOpen = false);
+                },
+                icon: const Icon(Icons.close_rounded, size: 20),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final m in const [
+                ('auto', 'Auto (Closest)'),
+                ('phone', 'Phone Mic'),
+                ('pc', 'PC Mic'),
+              ])
+                ChoiceChip(
+                  label: Text(
+                    m.$2,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w800,
+                      color: _voiceMicMode == m.$1
+                          ? const Color(0xFF3A0B00)
+                          : const Color(0xFFFFDBD0),
+                    ),
+                  ),
+                  selected: _voiceMicMode == m.$1,
+                  selectedColor: const Color(0xFFFFDBD0),
+                  backgroundColor: const Color(0xFF3F231A),
+                  side: BorderSide.none,
+                  visualDensity: VisualDensity.compact,
+                  onSelected: (_) {
+                    setState(() => _voiceMicMode = m.$1);
+                    if (_voiceListening) {
+                      _stopVoiceCapture().then((_) => _startVoiceCapture());
+                    }
+                  },
+                ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              for (final l in const [
+                ('auto', 'Auto'),
+                ('ar', 'AR'),
+                ('fr', 'FR'),
+                ('en', 'EN'),
+              ])
+                Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: ChoiceChip(
+                    label: Text(
+                      l.$2,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w800,
+                        color: _voiceLang == l.$1
+                            ? Colors.white
+                            : const Color(0xFFE6BFB3),
+                      ),
+                    ),
+                    selected: _voiceLang == l.$1,
+                    selectedColor: const Color(0xFFA63B1F),
+                    backgroundColor: const Color(0xFF3F231A),
+                    side: BorderSide.none,
+                    visualDensity: VisualDensity.compact,
+                    onSelected: (_) => setState(() => _voiceLang = l.$1),
+                  ),
+                ),
+            ],
+          ),
+          if (_voiceError != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              _voiceError!,
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+                color: Color(0xFFFFB4A2),
+              ),
+            ),
+          ],
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _voiceQueryCtrl,
+                  textDirection: _looksRtl(qText)
+                      ? TextDirection.rtl
+                      : TextDirection.ltr,
+                  style: const TextStyle(
+                    color: Color(0xFFFFF8F5),
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                  ),
+                  decoration: InputDecoration(
+                    hintText: 'Say or type what to search on TV...',
+                    hintStyle: const TextStyle(
+                      color: Color(0xFFB58E82),
+                      fontSize: 13,
+                    ),
+                    filled: true,
+                    fillColor: const Color(0xFF3F231A),
+                    isDense: true,
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 11,
+                    ),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(18),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                  onChanged: (_) => setState(() {}),
+                  onSubmitted: (val) => _submitVoiceSearchQuery(val),
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton(
+                key: const Key('voice_capture_btn'),
+                onPressed: _voiceListening
+                    ? _stopVoiceCapture
+                    : _startVoiceCapture,
+                style: FilledButton.styleFrom(
+                  backgroundColor: _voiceListening
+                      ? const Color(0xFFA63B1F)
+                      : const Color(0xFFFFDBD0),
+                  foregroundColor: _voiceListening
+                      ? Colors.white
+                      : const Color(0xFF3A0B00),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(18),
+                  ),
+                ),
+                child: Icon(
+                  _voiceListening ? Icons.stop_rounded : Icons.mic_rounded,
+                  size: 20,
+                ),
+              ),
+              const SizedBox(width: 6),
+              FilledButton(
+                onPressed: qText.trim().isEmpty
+                    ? null
+                    : () => _submitVoiceSearchQuery(qText),
+                style: FilledButton.styleFrom(
+                  backgroundColor: const Color(0xFFFFDBD0),
+                  foregroundColor: const Color(0xFF3A0B00),
+                  disabledBackgroundColor: const Color(0xFF4B2E24),
+                  disabledForegroundColor: const Color(0xFF9C7B70),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(18),
+                  ),
+                ),
+                child: const Icon(Icons.search_rounded, size: 20),
+              ),
+            ],
           ),
         ],
       ),

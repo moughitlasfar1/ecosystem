@@ -16,6 +16,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.util.Base64
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
@@ -38,6 +39,9 @@ class MainActivity : FlutterActivity() {
     private var pendingCameraResult: MethodChannel.Result? = null
     private var pendingCameraFacing: String = "back"
     private var pendingMicResult: MethodChannel.Result? = null
+    private var pendingVoiceResult: MethodChannel.Result? = null
+    private var pendingVoiceSessionId: String = ""
+    private var pendingVoiceLanguage: String? = null
     private val pendingSharedPaths = mutableListOf<String>()
     private val pendingSharedTexts = mutableListOf<Map<String, String>>()
     private var pendingLaunchAction: String? = null
@@ -285,6 +289,65 @@ class MainActivity : FlutterActivity() {
                     result.success(true)
                 }
 
+                "startTvVoiceListening" -> {
+                    val sid = call.argument<String>("sessionId") ?: "vs-local"
+                    val lang = call.argument<String>("language")
+                    val granted = ContextCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (!granted) {
+                        pendingVoiceResult?.success(false)
+                        pendingVoiceResult = result
+                        pendingVoiceSessionId = sid
+                        pendingVoiceLanguage = lang
+                        ActivityCompat.requestPermissions(
+                            this,
+                            arrayOf(Manifest.permission.RECORD_AUDIO),
+                            8904
+                        )
+                    } else {
+                        TvVoiceRecognizer.startListening(this, sid, lang) { ev ->
+                            mainHandler.post {
+                                platformChannel?.invokeMethod("onVoiceEvent", ev)
+                            }
+                        }
+                        result.success(true)
+                    }
+                }
+
+                "stopTvVoiceListening" -> {
+                    TvVoiceRecognizer.stopListening()
+                    result.success(true)
+                }
+
+                "transcribePcmForTvVoice" -> {
+                    val sid = call.argument<String>("sessionId") ?: "vs-pcm"
+                    val pcmB64 = call.argument<String>("pcmB64") ?: ""
+                    val sr = call.argument<Int>("sampleRate") ?: 16000
+                    val lang = call.argument<String>("language")
+                    val pcmBytes = try {
+                        Base64.decode(pcmB64, Base64.DEFAULT)
+                    } catch (_: Exception) {
+                        ByteArray(0)
+                    }
+                    if (pcmBytes.isEmpty()) {
+                        result.success(mapOf("query" to "", "error" to "Empty PCM payload"))
+                    } else {
+                        TvVoiceRecognizer.transcribePcm(this, sid, pcmBytes, sr, lang) { q, err ->
+                            mainHandler.post {
+                                result.success(
+                                    mapOf(
+                                        "sessionId" to sid,
+                                        "query" to (q ?: ""),
+                                        "error" to err
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+
                 "startFindDeviceAlarm" -> {
                     val msg = call.argument<String>("message")
                     EcosystemClipboardService.startFindDeviceAlarm(this, msg)
@@ -421,6 +484,23 @@ class MainActivity : FlutterActivity() {
                 grantResults[0] == PackageManager.PERMISSION_GRANTED
             if (granted) {
                 cb?.success(EcosystemClipboardService.startMicStream())
+            } else {
+                cb?.success(false)
+            }
+        } else if (requestCode == 8904) {
+            val cb = pendingVoiceResult
+            val sid = pendingVoiceSessionId
+            val lang = pendingVoiceLanguage
+            pendingVoiceResult = null
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                TvVoiceRecognizer.startListening(this, sid, lang) { ev ->
+                    mainHandler.post {
+                        platformChannel?.invokeMethod("onVoiceEvent", ev)
+                    }
+                }
+                cb?.success(true)
             } else {
                 cb?.success(false)
             }

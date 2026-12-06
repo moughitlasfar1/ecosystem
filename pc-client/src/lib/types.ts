@@ -239,6 +239,22 @@ export interface AdbDeviceInfo {
   height: number;
 }
 
+export interface TvVoiceStatus {
+  state: 'idle' | 'listening' | 'transcribing' | 'searching' | 'error' | string;
+  mic_mode: 'auto' | 'phone' | 'pc' | string;
+  active_mic?: string | null;
+  auto_detect_tv: boolean;
+  language: string;
+  session_id?: string | null;
+  partial_transcript: string;
+  last_query?: string | null;
+  last_error?: string | null;
+  pc_rms_db?: number | null;
+  phone_rms_db?: number | null;
+  pc_mic_available: boolean;
+  local_stt_engine?: string | null;
+}
+
 export interface SharedFileEntry {
   name: string;
   size_bytes: number;
@@ -274,6 +290,7 @@ export interface HubStatus {
   guest_remote?: GuestRemoteStatus;
   current_media?: MediaStateInfo | null;
   tv_media?: MediaStateInfo | null;
+  tv_voice?: TvVoiceStatus;
   audio_sink?: AudioSinkStatus;
   camera?: CameraStatus;
   mic?: MicStatus;

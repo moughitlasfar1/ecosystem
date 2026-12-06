@@ -78,6 +78,11 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   double _ucCursorY = 0.5;
   Map<String, dynamic>? _pcMedia;
   Map<String, dynamic>? _tvMedia;
+  String? _voiceSessionId;
+  double _voicePeakDb = -90.0;
+  String _voiceStatus = 'idle';
+  String _voicePartial = '';
+  int _openVoiceSeq = 0;
   bool _trustedWifiOnly = false;
   List<String> _trustedSsids = const [];
   String _currentSsid = '';
@@ -91,6 +96,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   StreamSubscription? _sharedFilesSub;
   StreamSubscription? _sharedTextSub;
   StreamSubscription? _launchActionSub;
+  StreamSubscription? _voiceEventSub;
 
   @override
   void initState() {
@@ -196,6 +202,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     _sharedFilesSub = widget.platformBridge.sharedFilesStream.listen(_onSharedFilesReceived);
     _sharedTextSub = widget.platformBridge.sharedTextStream.listen(_onSharedTextReceived);
     _launchActionSub = widget.platformBridge.launchActionStream.listen(_handleLaunchAction);
+    _voiceEventSub = widget.platformBridge.voiceEventStream.listen(_onPlatformVoiceEvent);
     final pendingAction = await widget.platformBridge.consumePendingLaunchAction();
     if (pendingAction != null) {
       unawaited(_handleLaunchAction(pendingAction));
@@ -452,6 +459,13 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           _keyboardBarOpen = false;
         });
         break;
+      case 'tv_voice_search':
+        setState(() {
+          _tabIndex = 1;
+          _keyboardBarOpen = false;
+          _openVoiceSeq++;
+        });
+        break;
       case 'files':
         setState(() {
           _tabIndex = 2;
@@ -466,6 +480,83 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
         }
         if (mounted) {
           await _sendPhoneClipboard();
+        }
+        break;
+    }
+  }
+
+  void _onPlatformVoiceEvent(Map<String, dynamic> ev) {
+    final activeSid = _voiceSessionId;
+    final evSid = ev['sessionId'] as String?;
+    if (activeSid == null || evSid != activeSid) return;
+
+    final kind = (ev['event'] as String?) ?? '';
+    switch (kind) {
+      case 'rms':
+        final db = (ev['rmsDb'] as num?)?.toDouble() ?? -60.0;
+        if (db > _voicePeakDb) _voicePeakDb = db;
+        if (_pcAuthenticated) {
+          _pcWs.send(
+            EcosystemMessage.tvVoiceSearch(
+              deviceId: _deviceId,
+              action: 'rms',
+              sessionId: activeSid,
+              micSource: 'phone',
+              rmsDb: db,
+            ),
+          );
+        }
+        break;
+      case 'partial':
+        final txt = (ev['query'] as String?) ?? '';
+        if (mounted) setState(() => _voicePartial = txt);
+        if (_pcAuthenticated) {
+          _pcWs.send(
+            EcosystemMessage.tvVoiceSearch(
+              deviceId: _deviceId,
+              action: 'partial',
+              sessionId: activeSid,
+              query: txt,
+              micSource: 'phone',
+            ),
+          );
+        }
+        break;
+      case 'result':
+        final txt = (ev['query'] as String?) ?? '';
+        _voiceSessionId = null;
+        if (mounted) {
+          setState(() {
+            _voiceStatus = 'idle';
+            _voicePartial = txt;
+          });
+        }
+        if (_pcAuthenticated) {
+          _pcWs.send(
+            EcosystemMessage.tvVoiceSearch(
+              deviceId: _deviceId,
+              action: 'submit',
+              sessionId: activeSid,
+              query: txt,
+              micSource: 'phone',
+              rmsDb: _voicePeakDb,
+            ),
+          );
+        }
+        break;
+      case 'error':
+        final msg = (ev['message'] as String?) ?? 'Phone mic unavailable';
+        _voiceSessionId = null;
+        if (mounted) setState(() => _voiceStatus = 'idle');
+        if (_pcAuthenticated) {
+          _pcWs.send(
+            EcosystemMessage.tvVoiceSearch(
+              deviceId: _deviceId,
+              action: 'unavailable',
+              sessionId: activeSid,
+              message: msg,
+            ),
+          );
         }
         break;
     }
@@ -834,6 +925,65 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
             if (cx is num) _ucCursorX = cx.toDouble().clamp(0.0, 1.0);
             if (cy is num) _ucCursorY = cy.toDouble().clamp(0.0, 1.0);
           });
+        }
+      }
+    } else if (msg.type == 'tv_voice_search' && !isTv) {
+      final act = (msg.fields['action'] as String?) ?? '';
+      final sid = (msg.fields['session_id'] as String?) ?? '';
+      final lang = msg.fields['language'] as String?;
+      if (act == 'listen' && sid.isNotEmpty) {
+        _voiceSessionId = sid;
+        _voicePeakDb = -90.0;
+        if (mounted) {
+          setState(() {
+            _voiceStatus = 'listening';
+            _voicePartial = '';
+          });
+        }
+        final ok = await widget.platformBridge.startTvVoiceListening(
+          sessionId: sid,
+          language: lang,
+        );
+        if (!ok) {
+          _voiceSessionId = null;
+          if (mounted) setState(() => _voiceStatus = 'idle');
+          if (_pcAuthenticated) {
+            _pcWs.send(
+              EcosystemMessage.tvVoiceSearch(
+                deviceId: _deviceId,
+                action: 'unavailable',
+                sessionId: sid,
+                message: 'Grant Microphone permission on Phone',
+              ),
+            );
+          }
+        }
+      } else if (act == 'transcribe_pcm' && sid.isNotEmpty) {
+        final b64 = (msg.fields['audio_pcm_b64'] as String?) ?? '';
+        final sr = (msg.fields['sample_rate'] as num?)?.toInt() ?? 16000;
+        final res = await widget.platformBridge.transcribePcmForTvVoice(
+          sessionId: sid,
+          pcmB64: b64,
+          sampleRate: sr,
+          language: lang,
+        );
+        if (_pcAuthenticated) {
+          _pcWs.send(
+            EcosystemMessage.tvVoiceSearch(
+              deviceId: _deviceId,
+              action: 'transcribe_result',
+              sessionId: sid,
+              query: (res?['query'] as String?) ?? '',
+              micSource: 'pc',
+              message: res?['error'] as String?,
+            ),
+          );
+        }
+      } else if (act == 'stop') {
+        if (sid.isEmpty || sid == _voiceSessionId) {
+          _voiceSessionId = null;
+          await widget.platformBridge.stopTvVoiceListening();
+          if (mounted) setState(() => _voiceStatus = 'idle');
         }
       }
     } else if (msg.type == 'error') {
@@ -1723,6 +1873,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     _sharedFilesSub?.cancel();
     _sharedTextSub?.cancel();
     _launchActionSub?.cancel();
+    _voiceEventSub?.cancel();
     _transferService?.dispose();
     _discovery.dispose();
     _pcWs.dispose();
@@ -1877,6 +2028,51 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                   const SizedBox(height: 12),
                 ],
 
+                if (_voiceStatus == 'listening') ...[
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 14, vertical: 10),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF2B1710),
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.mic_rounded,
+                            color: Color(0xFFFFDBD0), size: 18),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            _voicePartial.isNotEmpty
+                                ? _voicePartial
+                                : 'Listening with Phone mic for TV Voice Search...',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: Color(0xFFFFF8F5),
+                            ),
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: () {
+                            _voiceSessionId = null;
+                            setState(() => _voiceStatus = 'idle');
+                            unawaited(
+                                widget.platformBridge.stopTvVoiceListening());
+                          },
+                          child: const Text(
+                            'Stop',
+                            style: TextStyle(color: Color(0xFFFFDBD0)),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                ],
+
                 // Main Content Viewport
                 Expanded(
                   child: IndexedStack(
@@ -1894,6 +2090,12 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                         wsClient: tvRemoteSocket,
                         tvMedia: _tvMedia,
                         onControlTvMedia: _sendTvMediaControl,
+                        platformBridge: widget.platformBridge,
+                        pcConnected: _pcAuthenticated,
+                        onSendPcVoiceMessage: (m) {
+                          if (_pcAuthenticated) _pcWs.send(m);
+                        },
+                        openVoiceSeq: _openVoiceSeq,
                       ),
                       FilesScreen(
                         platformBridge: widget.platformBridge,
