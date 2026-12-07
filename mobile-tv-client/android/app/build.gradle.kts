@@ -85,8 +85,8 @@ flutter {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
-    implementation("androidx.media:media:1.7.0")
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("org.bouncycastle:bcprov-jdk15to18:1.78.1")
+    implementation("androidx.media:media:1.8.0")
+    implementation("com.squareup.okhttp3:okhttp:4.12.1")
+    implementation("org.bouncycastle:bcprov-jdk15to18:1.87")
     testImplementation("junit:junit:4.13.2")
 }
