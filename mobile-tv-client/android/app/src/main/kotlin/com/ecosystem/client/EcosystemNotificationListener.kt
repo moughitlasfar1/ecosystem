@@ -2,9 +2,20 @@ package com.ecosystem.client
 
 import android.app.Notification
 import android.app.RemoteInput
+import android.app.UiModeManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
+import android.media.AudioManager
+import android.media.MediaMetadata
+import android.media.session.MediaController
+import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import org.json.JSONObject
@@ -86,16 +97,219 @@ class EcosystemNotificationListener : NotificationListenerService() {
                 false
             }
         }
+
+        fun refreshPhoneMediaSnapshot() {
+            val svc = instance ?: return
+            svc.publishPhoneMediaSnapshot(force = true)
+        }
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var mediaSessionManager: MediaSessionManager? = null
+    private var activeSessionsListener: MediaSessionManager.OnActiveSessionsChangedListener? = null
+    private val watchedControllers = mutableListOf<Pair<MediaController, MediaController.Callback>>()
+    @Volatile
+    private var lastPhoneMediaSignature: String? = null
+
+    private fun isTvUiMode(): Boolean {
+        val uiMode = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager ?: return false
+        return uiMode.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
     }
 
     override fun onListenerConnected() {
         super.onListenerConnected()
         instance = this
+        startPhoneMediaWatcher()
     }
 
     override fun onListenerDisconnected() {
+        stopPhoneMediaWatcher()
         if (instance === this) instance = null
         super.onListenerDisconnected()
+    }
+
+    override fun onDestroy() {
+        stopPhoneMediaWatcher()
+        if (instance === this) instance = null
+        super.onDestroy()
+    }
+
+    private fun startPhoneMediaWatcher() {
+        if (isTvUiMode()) return
+        stopPhoneMediaWatcher()
+        try {
+            val mgr = getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager ?: return
+            val comp = ComponentName(this, EcosystemNotificationListener::class.java)
+            val listener = MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
+                attachControllerCallbacks(controllers ?: emptyList())
+                publishPhoneMediaSnapshot(force = false, controllers = controllers)
+            }
+            mediaSessionManager = mgr
+            activeSessionsListener = listener
+            mgr.addOnActiveSessionsChangedListener(listener, comp, mainHandler)
+            val current = mgr.getActiveSessions(comp)
+            attachControllerCallbacks(current)
+            publishPhoneMediaSnapshot(force = false, controllers = current)
+        } catch (_: SecurityException) {
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun stopPhoneMediaWatcher() {
+        clearControllerCallbacks()
+        val mgr = mediaSessionManager
+        val listener = activeSessionsListener
+        if (mgr != null && listener != null) {
+            try {
+                mgr.removeOnActiveSessionsChangedListener(listener)
+            } catch (_: Exception) {
+            }
+        }
+        activeSessionsListener = null
+        mediaSessionManager = null
+    }
+
+    private fun clearControllerCallbacks() {
+        synchronized(watchedControllers) {
+            for ((controller, cb) in watchedControllers) {
+                try {
+                    controller.unregisterCallback(cb)
+                } catch (_: Exception) {
+                }
+            }
+            watchedControllers.clear()
+        }
+    }
+
+    private fun attachControllerCallbacks(controllers: List<MediaController>) {
+        clearControllerCallbacks()
+        synchronized(watchedControllers) {
+            for (controller in controllers) {
+                if (controller.packageName == packageName) continue
+                val cb = object : MediaController.Callback() {
+                    override fun onPlaybackStateChanged(state: PlaybackState?) {
+                        publishPhoneMediaSnapshot(force = false)
+                    }
+
+                    override fun onMetadataChanged(metadata: MediaMetadata?) {
+                        publishPhoneMediaSnapshot(force = false)
+                    }
+
+                    override fun onAudioInfoChanged(info: MediaController.PlaybackInfo) {
+                        publishPhoneMediaSnapshot(force = false)
+                    }
+
+                    override fun onSessionDestroyed() {
+                        publishPhoneMediaSnapshot(force = false)
+                    }
+                }
+                try {
+                    controller.registerCallback(cb, mainHandler)
+                    watchedControllers.add(controller to cb)
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun mapPlaybackStatus(stateCode: Int?): String {
+        return when (stateCode) {
+            PlaybackState.STATE_PLAYING,
+            PlaybackState.STATE_FAST_FORWARDING,
+            PlaybackState.STATE_REWINDING,
+            PlaybackState.STATE_SKIPPING_TO_NEXT,
+            PlaybackState.STATE_SKIPPING_TO_PREVIOUS,
+            PlaybackState.STATE_BUFFERING -> "playing"
+            PlaybackState.STATE_PAUSED -> "paused"
+            else -> "stopped"
+        }
+    }
+
+    private fun publishPhoneMediaSnapshot(
+        force: Boolean,
+        controllers: List<MediaController>? = null
+    ) {
+        if (isTvUiMode()) return
+        try {
+            val comp = ComponentName(this, EcosystemNotificationListener::class.java)
+            val list = controllers
+                ?: mediaSessionManager?.getActiveSessions(comp)
+                ?: emptyList()
+            val external = list.filter { it.packageName != packageName }
+            val primary = external.maxByOrNull { c ->
+                when (mapPlaybackStatus(c.playbackState?.state)) {
+                    "playing" -> 3
+                    "paused" -> 2
+                    else -> 1
+                }
+            }
+
+            val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            val curVol = audio?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 0
+            val maxVol = (audio?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 1).coerceAtLeast(1)
+            val muted = if (audio != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                audio.isStreamMute(AudioManager.STREAM_MUSIC)
+            } else {
+                curVol == 0
+            }
+            val volScalar = (curVol.toFloat() / maxVol.toFloat()).coerceIn(0f, 1f)
+
+            val json = JSONObject()
+                .put("type", "media_state")
+                .put("device_id", EcosystemClipboardService.currentDeviceId(this))
+                .put("timestamp", System.currentTimeMillis())
+                .put("target", "phone")
+                .put("volume", volScalar.toDouble())
+                .put("muted", muted)
+
+            val signature: String
+            if (primary != null) {
+                val pb = primary.playbackState
+                val status = mapPlaybackStatus(pb?.state)
+                val meta = primary.metadata
+                val title = (meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
+                    ?: meta?.getString(MediaMetadata.METADATA_KEY_TITLE)
+                    ?: "").trim()
+                val artist = (meta?.getString(MediaMetadata.METADATA_KEY_ARTIST)
+                    ?: meta?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
+                    ?: meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE))
+                    ?.trim()?.takeIf { it.isNotEmpty() }
+                val album = meta?.getString(MediaMetadata.METADATA_KEY_ALBUM)
+                    ?.trim()?.takeIf { it.isNotEmpty() }
+                val player = resolveAppLabel(primary.packageName)
+                val actions = pb?.actions ?: 0L
+                val canNext = actions == 0L || (actions and (PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_FAST_FORWARD)) != 0L
+                val canPrev = actions == 0L || (actions and (PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_REWIND)) != 0L
+                val posMs = pb?.position?.takeIf { it >= 0L }
+
+                json.put("player", player)
+                json.put("package_name", primary.packageName)
+                json.put("status", status)
+                json.put("title", title.ifEmpty { player })
+                if (artist != null) json.put("artist", artist)
+                if (album != null) json.put("album", album)
+                if (posMs != null) json.put("position_ms", posMs)
+                json.put("can_next", canNext)
+                json.put("can_prev", canPrev)
+
+                signature = "${primary.packageName}|$status|$title|$artist|$volScalar|$muted|$canNext|$canPrev"
+            } else {
+                json.put("player", "Phone")
+                json.put("status", "stopped")
+                json.put("title", "")
+                json.put("can_next", false)
+                json.put("can_prev", false)
+                signature = "none|stopped|$volScalar|$muted"
+            }
+
+            if (!force && signature == lastPhoneMediaSignature) {
+                return
+            }
+            lastPhoneMediaSignature = signature
+            EcosystemClipboardService.sendRawJson(json.toString())
+        } catch (_: SecurityException) {
+        } catch (_: Exception) {
+        }
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {

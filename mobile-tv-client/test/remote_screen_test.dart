@@ -289,4 +289,91 @@ void main() {
 
     await tester.pump(const Duration(seconds: 3));
   });
+
+  testWidgets(
+      'RemoteScreen TV Keyboard Bar sends UTF-8 text_input and Voice target chip sets app_hint',
+      (tester) async {
+    final ws = _FakeWsClient();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: RemoteScreen(
+            deviceId: 'phone-test',
+            wsClient: ws,
+            target: 'tv',
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    // 1. Toggle collapsible TV Keyboard Bar via Type button
+    expect(find.byKey(const Key('tv_keyboard_bar')), findsNothing);
+    await tester.ensureVisible(find.byKey(const Key('remote_type_btn')));
+    await tester.tap(find.byKey(const Key('remote_type_btn')));
+    await tester.pump();
+    expect(find.byKey(const Key('tv_keyboard_bar')), findsOneWidget);
+
+    await tester.ensureVisible(find.byKey(const Key('tv_keyboard_field')));
+    await tester.enterText(
+      find.byKey(const Key('tv_keyboard_field')),
+      'بحث في يوتيوب',
+    );
+    await tester.pump();
+    await tester.ensureVisible(find.byKey(const Key('tv_keyboard_send')));
+    await tester.tap(find.byKey(const Key('tv_keyboard_send')));
+    await tester.pump();
+
+    expect(ws.sent.length, 1);
+    expect(ws.sent.first.type, 'text_input');
+    expect(ws.sent.first.fields['text'], 'بحث في يوتيوب');
+    expect(ws.sent.first.fields['target'], 'tv');
+
+    // Enter sends text ending in newline
+    await tester.ensureVisible(find.byKey(const Key('tv_keyboard_field')));
+    await tester.enterText(find.byKey(const Key('tv_keyboard_field')), 'hello');
+    await tester.pump();
+    await tester.ensureVisible(find.byKey(const Key('tv_keyboard_enter')));
+    await tester.tap(find.byKey(const Key('tv_keyboard_enter')));
+    await tester.pump();
+    expect(ws.sent.last.type, 'text_input');
+    expect(ws.sent.last.fields['text'], 'hello\n');
+    expect(ws.sent.last.fields['target'], 'tv');
+
+    // Close keyboard bar before testing voice target chip
+    await tester.ensureVisible(find.byKey(const Key('remote_type_btn')));
+    await tester.tap(find.byKey(const Key('remote_type_btn')));
+    await tester.pump();
+
+    // Scroll back up to top of deck before opening Voice Search panel
+    await tester.drag(
+      find.byType(SingleChildScrollView).first,
+      const Offset(0, 600),
+    );
+    await tester.pump();
+
+    // 2. Open Voice Search panel and choose Play Store app target chip
+    await tester.ensureVisible(find.byIcon(Icons.mic_rounded).first);
+    await tester.tap(find.byIcon(Icons.mic_rounded).first);
+    await tester.pump();
+    await tester.ensureVisible(find.byKey(const Key('voice_target_playstore')));
+    await tester.tap(find.byKey(const Key('voice_target_playstore')));
+    await tester.pump();
+    await tester.ensureVisible(find.byType(TextField));
+    await tester.enterText(find.byType(TextField), 'stremio');
+    await tester.pump();
+    final searchBtn = find.ancestor(
+      of: find.byIcon(Icons.search_rounded),
+      matching: find.byType(FilledButton),
+    );
+    await tester.ensureVisible(searchBtn);
+    await tester.tap(searchBtn);
+    await tester.pump();
+
+    expect(ws.sent.last.type, 'tv_voice_search');
+    expect(ws.sent.last.fields['action'], 'submit');
+    expect(ws.sent.last.fields['query'], 'stremio');
+    expect(ws.sent.last.fields['app_hint'], 'playstore');
+  });
 }

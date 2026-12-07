@@ -105,6 +105,9 @@ class OsIntegrationPolicyTest {
         assertEquals("Paused · YouTube", WidgetPolicy.formatPlaybackLabel("paused", "YouTube", "tv"))
         assertEquals("Idle · TV", WidgetPolicy.formatPlaybackLabel("stopped", "", "tv"))
         assertEquals("TV · 42%", WidgetPolicy.formatVolumeLabel("tv", 42))
+        assertEquals("🔇 TV · 42%", WidgetPolicy.formatVolumeLabel("tv", 42, muted = true))
         assertEquals("VOL · PC", WidgetPolicy.formatVolumeLabel("pc", null))
+        assertEquals("ECOSYSTEM · Pixel", WidgetPolicy.formatHeaderTitle("Pixel"))
+        assertEquals("ECOSYSTEM · Offline", WidgetPolicy.formatHeaderTitle(null))
     }
 }

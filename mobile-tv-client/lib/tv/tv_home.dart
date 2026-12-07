@@ -78,6 +78,8 @@ class _TvHomeScreenState extends State<TvHomeScreen>
   int _focusedIndex = 0;
   int _notificationCount = 0;
   String _lastCastTitle = '';
+  Map<String, dynamic>? _remoteMedia;
+  List<DiscoveredPeer> _lastDiscoveredPcs = const [];
   _TvNotificationBanner? _activeBanner;
   _TvNotificationBanner? _lastNotification;
   Timer? _bannerTimer;
@@ -135,13 +137,16 @@ class _TvHomeScreenState extends State<TvHomeScreen>
 
     _peersSub = _discovery.peersStream.listen((peers) async {
       final pcPeers = peers.where((p) => p.deviceType == 'pc').toList();
+      _lastDiscoveredPcs = pcPeers;
       if (pcPeers.isEmpty) return;
       final pcHub = pcPeers.first;
       final trusted = await _pairing.isPeerTrusted(
         pcHub.deviceId,
         fingerprint: pcHub.fingerprint,
       );
-      if (!trusted) return;
+      final hasCircleCert =
+          await widget.platformBridge.getMyDeviceCertificate(_deviceId) != null;
+      if (!trusted && !hasCircleCert) return;
       final ipChanged = _hub == null ||
           _hub!.host != pcHub.host ||
           _hub!.port != pcHub.port;
@@ -192,6 +197,25 @@ class _TvHomeScreenState extends State<TvHomeScreen>
       }
     }
     await _refreshLocalServerInfo();
+    if (!_connected && mounted) {
+      if (_lastDiscoveredPcs.isNotEmpty) {
+        final pcHub = _lastDiscoveredPcs.first;
+        final trusted = await _pairing.isPeerTrusted(
+          pcHub.deviceId,
+          fingerprint: pcHub.fingerprint,
+        );
+        final hasCircleCert =
+            await widget.platformBridge.getMyDeviceCertificate(_deviceId) != null;
+        if (trusted || hasCircleCert) {
+          unawaited(_linkToHub(pcHub));
+        }
+      } else {
+        final saved = await widget.platformBridge.getSavedPeer(role: 'pc');
+        if (saved != null && mounted) {
+          unawaited(_linkToHub(saved));
+        }
+      }
+    }
   }
 
   Future<void> _linkToHub(DiscoveredPeer peer, {String? pin}) async {
@@ -404,6 +428,13 @@ class _TvHomeScreenState extends State<TvHomeScreen>
           await widget.platformBridge.startFindDeviceAlarm(message: txt);
         } else if (action == 'stop') {
           await widget.platformBridge.stopFindDeviceAlarm();
+        }
+      }
+    } else if (msg.type == 'media_state') {
+      final target = (msg.fields['target'] as String?) ?? '';
+      if (target == 'phone' || target == 'pc') {
+        if (mounted) {
+          setState(() => _remoteMedia = Map<String, dynamic>.from(msg.fields));
         }
       }
     } else if (msg.type == 'key_action') {
@@ -809,6 +840,49 @@ class _TvHomeScreenState extends State<TvHomeScreen>
                                       ),
                                     ),
                                   ),
+
+                                  if (_remoteMedia != null &&
+                                      ((_remoteMedia!['status'] == 'playing') ||
+                                          (_remoteMedia!['status'] == 'paused')) &&
+                                      ((_remoteMedia!['title'] as String?) ?? '')
+                                          .isNotEmpty) ...[
+                                    const SizedBox(height: 16),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 18, vertical: 12),
+                                      decoration: BoxDecoration(
+                                        color: cs.surface.withValues(alpha: 0.72),
+                                        borderRadius: BorderRadius.circular(24),
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(
+                                            _remoteMedia!['status'] == 'playing'
+                                                ? Icons.music_note_rounded
+                                                : Icons.pause_circle_outline_rounded,
+                                            size: 22,
+                                            color: cs.primary,
+                                          ),
+                                          const SizedBox(width: 10),
+                                          Expanded(
+                                            child: Text(
+                                              '${(_remoteMedia!['target'] == 'phone') ? 'Phone' : 'PC'} · '
+                                              '${_remoteMedia!['title']}'
+                                              '${((_remoteMedia!['player'] as String?) ?? '').isNotEmpty ? ' · ${_remoteMedia!['player']}' : ''}',
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                fontSize: 18,
+                                                fontWeight: FontWeight.w800,
+                                                color: cs.onSurface,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
 
                                   const Spacer(),
 

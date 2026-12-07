@@ -112,7 +112,8 @@
     {
       "properties": {
         "type": { "const": "text_input" },
-        "text": { "type": "string" }
+        "text": { "type": "string" },
+        "target": { "type": "string", "enum": ["pc", "tv"] }
       },
       "required": ["text"]
     },

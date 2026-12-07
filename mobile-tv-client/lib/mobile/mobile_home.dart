@@ -677,8 +677,11 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
             _voicePartial = txt;
           });
         }
-        if (_pcAuthenticated) {
-          _pcWs.send(
+        final voiceTargetWs = _tvAuthenticated
+            ? _tvWs
+            : (_pcAuthenticated ? _pcWs : null);
+        if (voiceTargetWs != null) {
+          voiceTargetWs.send(
             EcosystemMessage.tvVoiceSearch(
               deviceId: _deviceId,
               action: 'submit',
@@ -1011,6 +1014,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
       }
     } else if (msg.type == 'media_state') {
       final target = (msg.fields['target'] as String?) ?? (isTv ? 'tv' : 'pc');
+      if (target == 'phone') return;
       final incomingPlayer = (msg.fields['player'] as String?) ?? '';
       final incomingStatus = (msg.fields['status'] as String?) ?? 'stopped';
       final incomingTitle = (msg.fields['title'] as String?) ?? '';
@@ -2520,6 +2524,11 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                               if (_pcAuthenticated) _pcWs.send(m);
                             },
                             openVoiceSeq: _openVoiceSeq,
+                            showKeyboardBar: _keyboardBarOpen,
+                            onOpenKeyboard: () =>
+                                setState(() => _keyboardBarOpen = true),
+                            onCloseKeyboard: () =>
+                                setState(() => _keyboardBarOpen = false),
                           ),
                           FilesScreen(
                             platformBridge: widget.platformBridge,
@@ -2561,11 +2570,13 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                               cs: cs,
                               tooltip: widget.l10n.t('dock.keyboard'),
                               icon: Icons.keyboard_alt_outlined,
-                              active: _tabIndex == 0,
+                              active: _tabIndex == 0 ||
+                                  (_tabIndex == 1 && _keyboardBarOpen),
                               onTap: () {
                                 HapticFeedback.selectionClick();
-                                if (_tabIndex == 0) {
-                                  setState(() => _keyboardBarOpen = !_keyboardBarOpen);
+                                if (_tabIndex == 0 || _tabIndex == 1) {
+                                  setState(() =>
+                                      _keyboardBarOpen = !_keyboardBarOpen);
                                 } else {
                                   _selectTab(0);
                                   setState(() => _keyboardBarOpen = true);

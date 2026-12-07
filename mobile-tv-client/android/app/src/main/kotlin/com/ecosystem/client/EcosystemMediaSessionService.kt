@@ -59,6 +59,17 @@ object MediaSessionPolicy {
  */
 class EcosystemMediaSessionService : Service() {
     companion object {
+        data class MediaTargetSnapshot(
+            val target: String,
+            val player: String,
+            val status: String,
+            val title: String,
+            val artist: String,
+            val volumePct: Int,
+            val muted: Boolean,
+            val positionMs: Long
+        )
+
         private const val MEDIA_CHANNEL_ID = "ecosystem_media_remote"
         private const val MEDIA_NOTIFICATION_ID = 8940
 
@@ -78,6 +89,10 @@ class EcosystemMediaSessionService : Service() {
         private const val EXTRA_HAS_VOLUME = "has_volume"
         private const val EXTRA_MUTED = "muted"
         private const val EXTRA_POSITION_MS = "position_ms"
+
+        private val mainUiHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        private val targetSnapshots = java.util.concurrent.ConcurrentHashMap<String, MediaTargetSnapshot>()
+        private val stateListeners = java.util.concurrent.CopyOnWriteArraySet<() -> Unit>()
 
         @Volatile
         private var currentRemotePlaying: Boolean = false
@@ -110,6 +125,30 @@ class EcosystemMediaSessionService : Service() {
 
         fun currentVolumePct(): Int = lastVolumePct
 
+        fun snapshotFor(target: String): MediaTargetSnapshot? {
+            val clean = if (target == "tv") "tv" else "pc"
+            return targetSnapshots[clean]
+        }
+
+        fun addListener(listener: () -> Unit) {
+            stateListeners.add(listener)
+        }
+
+        fun removeListener(listener: () -> Unit) {
+            stateListeners.remove(listener)
+        }
+
+        private fun notifyListeners() {
+            mainUiHandler.post {
+                for (listener in stateListeners) {
+                    try {
+                        listener()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+
         fun updateFromMediaState(
             context: Context,
             target: String,
@@ -122,6 +161,34 @@ class EcosystemMediaSessionService : Service() {
             positionMs: Long
         ) {
             val cleanTarget = if (target == "tv") "tv" else "pc"
+            val prev = targetSnapshots[cleanTarget]
+            val hasVol = volume != null && !volume.isNaN()
+            val pct = if (hasVol) MediaSessionPolicy.volumeFloatToPercent(volume) else (prev?.volumePct ?: 50)
+            if (MediaSessionPolicy.isVolumeOnlyTvPush(cleanTarget, player, status, title)) {
+                targetSnapshots[cleanTarget] = (prev ?: MediaTargetSnapshot(
+                    target = cleanTarget,
+                    player = "Android TV",
+                    status = "stopped",
+                    title = "",
+                    artist = "",
+                    volumePct = pct,
+                    muted = muted,
+                    positionMs = 0L
+                )).copy(volumePct = pct, muted = muted)
+            } else {
+                targetSnapshots[cleanTarget] = MediaTargetSnapshot(
+                    target = cleanTarget,
+                    player = player,
+                    status = status,
+                    title = title,
+                    artist = artist,
+                    volumePct = pct,
+                    muted = muted,
+                    positionMs = positionMs
+                )
+            }
+            notifyListeners()
+
             val intent = Intent(context, EcosystemMediaSessionService::class.java).apply {
                 action = ACTION_UPDATE_MEDIA
                 putExtra(EXTRA_TARGET, cleanTarget)
@@ -129,7 +196,7 @@ class EcosystemMediaSessionService : Service() {
                 putExtra(EXTRA_STATUS, status)
                 putExtra(EXTRA_TITLE, title)
                 putExtra(EXTRA_ARTIST, artist)
-                putExtra(EXTRA_HAS_VOLUME, volume != null && !volume.isNaN())
+                putExtra(EXTRA_HAS_VOLUME, hasVol)
                 putExtra(EXTRA_VOLUME, volume ?: 0.5)
                 putExtra(EXTRA_MUTED, muted)
                 putExtra(EXTRA_POSITION_MS, positionMs)
@@ -137,12 +204,20 @@ class EcosystemMediaSessionService : Service() {
             try {
                 context.startService(intent)
             } catch (_: Exception) {
+                EcosystemWidgetProvider.refreshAllWidgets(context)
+                EcosystemClipboardService.requestQuickTilesRefresh(context)
             }
         }
 
         fun onTargetDisconnected(context: Context, role: String) {
             val cleanRole = if (role == "tv") "tv" else "pc"
-            if (activeTarget != cleanRole && !currentRemotePlaying) return
+            targetSnapshots.remove(cleanRole)
+            notifyListeners()
+            if (activeTarget != cleanRole && !currentRemotePlaying) {
+                EcosystemWidgetProvider.refreshAllWidgets(context)
+                EcosystemClipboardService.requestQuickTilesRefresh(context)
+                return
+            }
             val intent = Intent(context, EcosystemMediaSessionService::class.java).apply {
                 action = ACTION_TARGET_DISCONNECTED
                 putExtra(EXTRA_TARGET, cleanRole)
@@ -152,6 +227,8 @@ class EcosystemMediaSessionService : Service() {
             } catch (_: Exception) {
                 currentRemotePlaying = false
                 lastStatus = "stopped"
+                EcosystemWidgetProvider.refreshAllWidgets(context)
+                EcosystemClipboardService.requestQuickTilesRefresh(context)
             }
         }
     }
@@ -302,6 +379,8 @@ class EcosystemMediaSessionService : Service() {
                 postMediaNotification()
             }
             EcosystemWidgetProvider.refreshAllWidgets(this)
+            EcosystemClipboardService.requestQuickTilesRefresh(this)
+            notifyListeners()
             return
         }
 
@@ -356,6 +435,8 @@ class EcosystemMediaSessionService : Service() {
         mediaSession.isActive = true
         postMediaNotification()
         EcosystemWidgetProvider.refreshAllWidgets(this)
+        EcosystemClipboardService.requestQuickTilesRefresh(this)
+        notifyListeners()
     }
 
     private fun deactivateSession() {
@@ -381,6 +462,8 @@ class EcosystemMediaSessionService : Service() {
         } catch (_: Exception) {
         }
         EcosystemWidgetProvider.refreshAllWidgets(this)
+        EcosystemClipboardService.requestQuickTilesRefresh(this)
+        notifyListeners()
     }
 
     private fun postMediaNotification() {

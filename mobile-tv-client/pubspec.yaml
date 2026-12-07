@@ -1,7 +1,7 @@
 name: ecosystem_mobile_tv_client
 description: Unified Flutter client for Android Phone (Touchpad, Remote, Clipboard) and Android TV (Leanback D-Pad, Media Receiver).
 publish_to: "none"
-version: 1.7.1+18
+version: 1.7.3+20
 
 environment:
   sdk: ">=3.4.0 <4.0.0"

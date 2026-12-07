@@ -11,15 +11,27 @@ class QuickRemoteTileService : TileService() {
 
     override fun onStartListening() {
         super.onStartListening()
-        val online = EcosystemClipboardService.hasAuthenticatedPeer() ||
+        val target = EcosystemClipboardService.getActiveRemoteTarget(applicationContext)
+        val peerLabel = EcosystemClipboardService.connectedPeerLabel(target)
+        val online = peerLabel != null ||
+            EcosystemClipboardService.hasAuthenticatedPeer(target) ||
             MainActivity.platformChannel != null
+        val snap = EcosystemMediaSessionService.snapshotFor(target)
         qsTile?.apply {
             state = if (online) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
             label = "Quick Remote"
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val target = EcosystemClipboardService.getActiveRemoteTarget(applicationContext)
-                val targetLabel = if (target == "tv") "Android TV" else "PC Hub"
-                subtitle = if (online) targetLabel else "$targetLabel · Offline"
+                val targetLabel = peerLabel ?: if (target == "tv") "Android TV" else "PC Hub"
+                val sub = when {
+                    !online -> "$targetLabel · Offline"
+                    snap != null && snap.title.isNotBlank() &&
+                        (snap.status.equals("playing", true) || snap.status.equals("paused", true)) ->
+                        "${target.uppercase()} · ${snap.title}"
+                    snap != null ->
+                        if (snap.muted) "${target.uppercase()} · Muted" else "${target.uppercase()} · ${snap.volumePct}%"
+                    else -> targetLabel
+                }
+                subtitle = sub.take(40)
             }
             updateTile()
         }
@@ -27,6 +39,7 @@ class QuickRemoteTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
+        HapticHelper.click(this)
         EcosystemClipboardService.ensureConnected(this)
         val intent = Intent(this, FloatingRemoteActivity::class.java).apply {
             action = "com.ecosystem.client.TILE_QUICK_REMOTE"

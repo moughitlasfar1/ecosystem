@@ -61,15 +61,34 @@ static CACHED_DEVICES: OnceLock<Arc<RwLock<Vec<AdbDeviceInfo>>>> = OnceLock::new
 fn device_cache() -> &'static Arc<RwLock<Vec<AdbDeviceInfo>>> {
     CACHED_DEVICES.get_or_init(|| {
         let initial = query_adb_devices_blocking();
+        let initial_serials: Vec<String> = initial.iter().map(|d| d.serial.clone()).collect();
         let cache = Arc::new(RwLock::new(initial));
         let bg = Arc::clone(&cache);
         let _ = std::thread::Builder::new()
             .name("ecosystem-adb-poller".to_string())
-            .spawn(move || loop {
-                std::thread::sleep(Duration::from_secs(6));
-                let next = query_adb_devices_blocking();
-                if let Ok(mut guard) = bg.write() {
-                    *guard = next;
+            .spawn(move || {
+                let mut last_tcp_check: HashMap<String, std::time::Instant> = HashMap::new();
+                for serial in initial_serials {
+                    last_tcp_check.insert(serial.clone(), std::time::Instant::now());
+                    ensure_device_tcp_fast_input(&serial);
+                }
+                loop {
+                    std::thread::sleep(Duration::from_secs(6));
+                    let next = query_adb_devices_blocking();
+                    let now = std::time::Instant::now();
+                    for dev in &next {
+                        let due = last_tcp_check
+                            .get(&dev.serial)
+                            .map(|t| now.duration_since(*t) >= Duration::from_secs(30))
+                            .unwrap_or(true);
+                        if due {
+                            last_tcp_check.insert(dev.serial.clone(), now);
+                            ensure_device_tcp_fast_input(&dev.serial);
+                        }
+                    }
+                    if let Ok(mut guard) = bg.write() {
+                        *guard = next;
+                    }
                 }
             });
         cache
@@ -397,19 +416,29 @@ pub fn find_serial_for_target(target: DeviceTarget) -> Option<String> {
     }
 }
 
+static DEX_TMP_PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+static TCP_FAST_INPUT_CHILDREN: OnceLock<Mutex<HashMap<String, Child>>> = OnceLock::new();
+static TCP_DEPLOY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
 fn ensure_dex_on_device(serial: &str) -> bool {
-    let tmp_path = std::env::temp_dir().join("ecosystem_fast_input.dex");
-    if std::fs::write(&tmp_path, FAST_INPUT_DEX).is_err() {
+    let tmp_opt = DEX_TMP_PATH.get_or_init(|| {
+        let dex_sig = crate::clipboard_watcher::sha256_hex(FAST_INPUT_DEX);
+        let path = std::env::temp_dir()
+            .join(format!("ecosystem_fast_input_{}.dex", &dex_sig[..12]));
+        if std::fs::write(&path, FAST_INPUT_DEX).is_ok() {
+            Some(path)
+        } else {
+            None
+        }
+    });
+    let Some(ref tmp_path) = *tmp_opt else {
         return false;
-    }
+    };
+    let Some(tmp_str) = tmp_path.to_str() else {
+        return false;
+    };
     Command::new("adb")
-        .args([
-            "-s",
-            serial,
-            "push",
-            tmp_path.to_str().unwrap_or("/tmp/ecosystem_fast_input.dex"),
-            "/data/local/tmp/fast_input.dex",
-        ])
+        .args(["-s", serial, "push", tmp_str, "/data/local/tmp/fast_input.dex"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -417,11 +446,134 @@ fn ensure_dex_on_device(serial: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn ensure_device_tcp_fast_input(serial: &str) {
+    let serial_owned = serial.to_string();
+    let dex_sig = crate::clipboard_watcher::sha256_hex(FAST_INPUT_DEX);
+    let _ = std::thread::Builder::new()
+        .name("ecosystem-fastinput-tcp".to_string())
+        .spawn(move || {
+            let _deploy_guard = TCP_DEPLOY_LOCK
+                .get_or_init(|| Mutex::new(()))
+                .lock()
+                .ok();
+            let token_file = "/sdcard/Android/data/com.ecosystem.client/files/fast_input.token";
+            let stamp_file = "/data/local/tmp/fast_input.sha256";
+            let check_cmd = format!(
+                "test -s '{0}' && [ \"$(cat '{1}' 2>/dev/null)\" = '{2}' ] && (ss -tln 2>/dev/null || netstat -tln 2>/dev/null) | grep -q ':8905 '",
+                token_file, stamp_file, dex_sig
+            );
+            let already_ok = Command::new("adb")
+                .args(["-s", &serial_owned, "shell", &check_cmd])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if already_ok {
+                return;
+            }
+            let has_token = Command::new("adb")
+                .args([
+                    "-s",
+                    &serial_owned,
+                    "shell",
+                    "test",
+                    "-s",
+                    token_file,
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !has_token {
+                return;
+            }
+            if !ensure_dex_on_device(&serial_owned) {
+                return;
+            }
+            if let Some(map) = TCP_FAST_INPUT_CHILDREN.get() {
+                if let Ok(mut guard) = map.lock() {
+                    if let Some(mut old) = guard.remove(&serial_owned) {
+                        let _ = old.kill();
+                        let _ = old.wait();
+                    }
+                }
+            }
+            let prep_cmd = format!(
+                "pkill -f '[F]astInputDaemon --tcp' 2>/dev/null || true; sleep 0.2; printf '%s\\n' '{}' > '{}'",
+                dex_sig, stamp_file
+            );
+            let _ = Command::new("adb")
+                .args(["-s", &serial_owned, "shell", &prep_cmd])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+
+            let setsid_cmd = format!(
+                "setsid sh -c 'CLASSPATH=/data/local/tmp/fast_input.dex app_process / FastInputDaemon --tcp 8905 --token-file {0}' </dev/null >/dev/null 2>&1 & sleep 0.7",
+                token_file
+            );
+            let _ = Command::new("adb")
+                .args(["-s", &serial_owned, "shell", &setsid_cmd])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+
+            let port_listen_cmd = "(ss -tln 2>/dev/null || netstat -tln 2>/dev/null) | grep -q ':8905 '";
+            let persisted_detached = Command::new("adb")
+                .args(["-s", &serial_owned, "shell", port_listen_cmd])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if persisted_detached {
+                println!(
+                    "[Ecosystem][FastInput] TCP :8905 daemon READY (detached) on {}",
+                    serial_owned
+                );
+                return;
+            }
+
+            let child_res = Command::new("adb")
+                .args([
+                    "-s",
+                    &serial_owned,
+                    "shell",
+                    "CLASSPATH=/data/local/tmp/fast_input.dex",
+                    "app_process",
+                    "/",
+                    "FastInputDaemon",
+                    "--tcp",
+                    "8905",
+                    "--token-file",
+                    token_file,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            if let Ok(child) = child_res {
+                let map = TCP_FAST_INPUT_CHILDREN.get_or_init(|| Mutex::new(HashMap::new()));
+                if let Ok(mut guard) = map.lock() {
+                    guard.insert(serial_owned.clone(), child);
+                }
+                std::thread::sleep(Duration::from_millis(500));
+                println!(
+                    "[Ecosystem][FastInput] TCP :8905 daemon READY (persistent adb) on {}",
+                    serial_owned
+                );
+            }
+        });
+}
+
 fn open_fast_input_session(target: DeviceTarget) -> Option<(String, Child, ChildStdin)> {
     let serial = find_serial_for_target(target)?;
     if !ensure_dex_on_device(&serial) {
         return None;
     }
+    ensure_device_tcp_fast_input(&serial);
 
     let mut child = Command::new("adb")
         .args([
@@ -1110,16 +1262,12 @@ pub async fn start_tv_media_watcher(
 
     loop {
         if !first_pass {
-            if tv_voice.should_auto_detect() {
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                    _ = refresh_notify.notified() => {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                    }
+            let interval_secs = if tv_voice.should_auto_detect() { 2 } else { 5 };
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(interval_secs)) => {}
+                _ = refresh_notify.notified() => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
-            } else {
-                refresh_notify.notified().await;
-                tokio::time::sleep(Duration::from_millis(250)).await;
             }
         }
         first_pass = false;

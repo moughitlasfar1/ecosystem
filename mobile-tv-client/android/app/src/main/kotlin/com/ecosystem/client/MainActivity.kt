@@ -81,6 +81,7 @@ class MainActivity : FlutterActivity() {
     private val pendingSharedTexts = mutableListOf<Map<String, String>>()
     private var pendingLaunchAction: String? = null
     private var pendingClipboardSendOnFocus: Boolean = false
+    private var lastAutoSyncedClipboardHash: String? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -622,8 +623,39 @@ class MainActivity : FlutterActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && pendingClipboardSendOnFocus) {
+        if (!hasFocus) return
+        if (pendingClipboardSendOnFocus) {
             executePendingClipboardSend()
+        } else {
+            syncChangedClipboardOnResume()
+        }
+    }
+
+    private fun computeSha256Hex(text: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(text.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun syncChangedClipboardOnResume() {
+        try {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = clipboard.primaryClip ?: return
+            if (clip.itemCount == 0) return
+            val text = clip.getItemAt(0).coerceToText(this)?.toString().orEmpty()
+            if (text.isEmpty() || text.length > 512 * 1024) return
+            val hash = computeSha256Hex(text)
+            if (hash == lastAutoSyncedClipboardHash ||
+                text == EcosystemClipboardService.lastRemoteText ||
+                hash == EcosystemClipboardService.lastRemoteHash
+            ) {
+                lastAutoSyncedClipboardHash = hash
+                return
+            }
+            if (EcosystemClipboardService.pushClipboardTextNow(this, text)) {
+                lastAutoSyncedClipboardHash = hash
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -644,6 +676,7 @@ class MainActivity : FlutterActivity() {
             }
             val sent = EcosystemClipboardService.pushClipboardTextNow(this, text)
             if (sent) {
+                lastAutoSyncedClipboardHash = computeSha256Hex(text)
                 Toast.makeText(this, "Sent clipboard to Ecosystem ✓", Toast.LENGTH_SHORT).show()
             } else {
                 EcosystemClipboardService.ensureConnected(this)

@@ -5,7 +5,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::io::Cursor;
+use std::io::{Cursor, Write};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
@@ -223,6 +224,108 @@ pub fn decode_clipboard_image(b64: &str) -> Option<(usize, usize, Vec<u8>, Strin
     Some((w as usize, h as usize, rgba.into_raw(), hash))
 }
 
+#[cfg(target_os = "linux")]
+fn is_wayland_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
+#[cfg(target_os = "linux")]
+fn wayland_get_text() -> Option<String> {
+    if !is_wayland_session() {
+        return None;
+    }
+    let primary = Command::new("wl-paste")
+        .args(["--no-newline", "--type", "text/plain;charset=utf-8"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    if let Ok(out) = primary {
+        if out.status.success() {
+            if let Ok(txt) = String::from_utf8(out.stdout) {
+                if !txt.is_empty() {
+                    return Some(txt);
+                }
+            }
+        }
+    }
+    let fallback = Command::new("wl-paste")
+        .args(["--no-newline"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !fallback.status.success() {
+        return None;
+    }
+    let txt = String::from_utf8(fallback.stdout).ok()?;
+    if txt.is_empty() {
+        None
+    } else {
+        Some(txt)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wayland_get_image_rgba() -> Option<(usize, usize, Vec<u8>)> {
+    if !is_wayland_session() {
+        return None;
+    }
+    let types_out = Command::new("wl-paste")
+        .args(["--list-types"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !types_out.status.success() {
+        return None;
+    }
+    let types = String::from_utf8_lossy(&types_out.stdout);
+    let mime = if types.lines().any(|l| l.trim() == "image/png") {
+        "image/png"
+    } else if types.lines().any(|l| l.trim() == "image/jpeg") {
+        "image/jpeg"
+    } else {
+        return None;
+    };
+    let img_out = Command::new("wl-paste")
+        .args(["--type", mime])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !img_out.status.success() || img_out.stdout.is_empty() {
+        return None;
+    }
+    let dyn_img = image::load_from_memory(&img_out.stdout).ok()?;
+    let rgba = dyn_img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Some((w as usize, h as usize, rgba.into_raw()))
+}
+
+#[cfg(target_os = "linux")]
+fn wayland_set_bytes(mime: &str, bytes: &[u8]) -> bool {
+    if !is_wayland_session() {
+        return false;
+    }
+    let Ok(mut child) = Command::new("wl-copy")
+        .args(["--type", mime])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if stdin.write_all(bytes).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+    }
+    child.wait().map(|s| s.success()).unwrap_or(false)
+}
+
 /// Decodes raw PNG/JPEG bytes and applies them directly to the OS clipboard with echo suppression.
 pub fn apply_remote_image_bytes(
     clipboard: &Arc<Mutex<Option<Clipboard>>>,
@@ -233,12 +336,18 @@ pub fn apply_remote_image_bytes(
     let Ok(dyn_img) = image::load_from_memory(raw_bytes) else {
         return false;
     };
+    let mut png_bytes = Vec::new();
+    let _ = dyn_img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png);
     let rgba = dyn_img.to_rgba8();
     let (w, h) = rgba.dimensions();
     let raw_rgba = rgba.into_raw();
     let rgba_hash = sha256_hex(&raw_rgba);
     if let Ok(mut last) = last_remote_hash.lock() {
         *last = Some(format!("{}|{}", raw_hash, rgba_hash));
+    }
+    #[cfg(target_os = "linux")]
+    if !png_bytes.is_empty() && wayland_set_bytes("image/png", &png_bytes) {
+        return true;
     }
     if let Ok(mut guard) = clipboard.lock() {
         if let Some(ref mut cb) = *guard {
@@ -269,6 +378,16 @@ pub fn apply_remote_clipboard(
                 // Store both raw hash and decoded RGBA hash marker
                 *last = Some(format!("{}|{}", declared_hash.unwrap_or(&raw_hash), rgba_hash));
             }
+            #[cfg(target_os = "linux")]
+            if let Ok(raw) = BASE64.decode(payload) {
+                if wayland_set_bytes(mime_type, &raw) {
+                    println!(
+                        "[Ecosystem] Synced remote {} ({}x{}) to Wayland PC clipboard",
+                        mime_type, w, h
+                    );
+                    return;
+                }
+            }
             if let Ok(mut guard) = clipboard.lock() {
                 if let Some(ref mut cb) = *guard {
                     let img_data = ImageData {
@@ -290,6 +409,11 @@ pub fn apply_remote_clipboard(
         .unwrap_or_else(|| sha256_hex(payload.as_bytes()));
     if let Ok(mut last) = last_remote_hash.lock() {
         *last = Some(hash);
+    }
+    #[cfg(target_os = "linux")]
+    if wayland_set_bytes("text/plain;charset=utf-8", payload.as_bytes()) {
+        println!("[Ecosystem] Synced remote text payload to Wayland PC clipboard");
+        return;
     }
     if let Ok(mut guard) = clipboard.lock() {
         if let Some(ref mut cb) = *guard {
@@ -325,7 +449,28 @@ pub async fn start_clipboard_watcher(
     loop {
         interval.tick().await;
 
-        let (current_text, current_image) = {
+        #[cfg(target_os = "linux")]
+        let wayland_snapshot = if is_wayland_session() {
+            tokio::task::spawn_blocking(|| {
+                let text = wayland_get_text();
+                let image = if text.is_none() {
+                    wayland_get_image_rgba()
+                } else {
+                    None
+                };
+                (text, image)
+            })
+            .await
+            .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let wayland_snapshot: (Option<String>, Option<(usize, usize, Vec<u8>)>) = (None, None);
+
+        let (current_text, current_image) = if wayland_snapshot.0.is_some() || wayland_snapshot.1.is_some() {
+            wayland_snapshot
+        } else {
             let Ok(mut guard) = clipboard.lock() else {
                 continue;
             };
@@ -348,6 +493,13 @@ pub async fn start_clipboard_watcher(
             if text_hash != last_seen_text_hash {
                 last_seen_text_hash = text_hash.clone();
                 if !is_remote_hash_echo(&last_remote_clipboard, &text_hash) {
+                    if let Ok(mut last) = last_remote_clipboard.lock() {
+                        *last = None;
+                    }
+                    println!(
+                        "[Ecosystem][Clipboard] Broadcast local PC text ({} bytes)",
+                        text.len()
+                    );
                     history.record("text/plain", &text, &text_hash, "pc");
                     let envelope = WireEnvelope::new(
                         device_id.clone(),
@@ -370,6 +522,9 @@ pub async fn start_clipboard_watcher(
             if rgba_hash != last_seen_image_hash {
                 last_seen_image_hash = rgba_hash.clone();
                 if !is_remote_hash_echo(&last_remote_clipboard, &rgba_hash) {
+                    if let Ok(mut last) = last_remote_clipboard.lock() {
+                        *last = None;
+                    }
                     if let Some((mime, b64, png_hash)) = encode_rgba_for_clipboard(w, h, &rgba) {
                         history.record(&mime, &b64, &png_hash, "pc");
                         let envelope = WireEnvelope::new(

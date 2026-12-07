@@ -33,13 +33,25 @@ object WidgetPolicy {
         }
     }
 
-    fun formatVolumeLabel(target: String, volumePct: Int?): String {
+    fun formatVolumeLabel(target: String, volumePct: Int?, muted: Boolean = false): String {
         val role = if (target.equals("tv", ignoreCase = true)) "TV" else "PC"
+        if (muted) {
+            return if (volumePct != null && volumePct in 0..100) {
+                "🔇 $role · ${volumePct}%"
+            } else {
+                "🔇 $role"
+            }
+        }
         return if (volumePct != null && volumePct in 0..100) {
             "$role · ${volumePct}%"
         } else {
             "VOL · $role"
         }
+    }
+
+    fun formatHeaderTitle(peerLabel: String?): String {
+        val clean = peerLabel?.trim().orEmpty()
+        return if (clean.isNotEmpty()) "ECOSYSTEM · $clean" else "ECOSYSTEM · Offline"
     }
 }
 
@@ -49,6 +61,7 @@ class EcosystemWidgetProvider : AppWidgetProvider() {
         const val ACTION_VOLUME_DOWN = "com.ecosystem.client.ACTION_WIDGET_VOLUME_DOWN"
         const val ACTION_PLAY_PAUSE = "com.ecosystem.client.ACTION_WIDGET_PLAY_PAUSE"
         const val ACTION_TOGGLE_TARGET = "com.ecosystem.client.ACTION_WIDGET_TOGGLE_TARGET"
+        const val ACTION_TOGGLE_MUTE = "com.ecosystem.client.ACTION_WIDGET_TOGGLE_MUTE"
 
         fun refreshAllWidgets(context: Context) {
             try {
@@ -66,19 +79,48 @@ class EcosystemWidgetProvider : AppWidgetProvider() {
 
         private fun buildRemoteViews(context: Context): RemoteViews {
             val target = EcosystemClipboardService.getActiveRemoteTarget(context)
-            val status = EcosystemMediaSessionService.currentStatus()
-            val title = EcosystemMediaSessionService.currentTitle()
-            val volPct = EcosystemMediaSessionService.currentVolumePct()
+            val snap = EcosystemMediaSessionService.snapshotFor(target)
+            val status = snap?.status
+                ?: if (EcosystemMediaSessionService.currentTarget() == target) {
+                    EcosystemMediaSessionService.currentStatus()
+                } else {
+                    "stopped"
+                }
+            val title = snap?.title
+                ?: if (EcosystemMediaSessionService.currentTarget() == target) {
+                    EcosystemMediaSessionService.currentTitle()
+                } else {
+                    ""
+                }
+            val player = snap?.player.orEmpty()
+            val displayTitle = when {
+                title.isNotBlank() && player.isNotBlank() && !title.contains(player, ignoreCase = true) ->
+                    "$title · $player"
+                title.isNotBlank() -> title
+                else -> player
+            }
+            val volPct = snap?.volumePct
+                ?: if (EcosystemMediaSessionService.currentTarget() == target) {
+                    EcosystemMediaSessionService.currentVolumePct()
+                } else {
+                    null
+                }
+            val muted = snap?.muted ?: false
             val playing = status.equals("playing", ignoreCase = true)
+            val peerLabel = EcosystemClipboardService.connectedPeerLabel(target)
 
             val views = RemoteViews(context.packageName, R.layout.widget_ecosystem)
+            views.setTextViewText(
+                R.id.widget_header_title,
+                WidgetPolicy.formatHeaderTitle(peerLabel)
+            )
             views.setTextViewText(
                 R.id.widget_btn_target,
                 if (target == "tv") "TARGET: TV" else "TARGET: PC"
             )
             views.setTextViewText(
                 R.id.widget_playback_status,
-                WidgetPolicy.formatPlaybackLabel(status, title, target)
+                WidgetPolicy.formatPlaybackLabel(status, displayTitle, target)
             )
             views.setImageViewResource(
                 R.id.widget_btn_play_pause,
@@ -86,7 +128,7 @@ class EcosystemWidgetProvider : AppWidgetProvider() {
             )
             views.setTextViewText(
                 R.id.widget_vol_label,
-                WidgetPolicy.formatVolumeLabel(target, volPct)
+                WidgetPolicy.formatVolumeLabel(target, volPct, muted)
             )
 
             views.setOnClickPendingIntent(
@@ -116,6 +158,10 @@ class EcosystemWidgetProvider : AppWidgetProvider() {
             views.setOnClickPendingIntent(
                 R.id.widget_btn_target,
                 buildBroadcastIntent(context, ACTION_TOGGLE_TARGET, 8957)
+            )
+            views.setOnClickPendingIntent(
+                R.id.widget_vol_label,
+                buildBroadcastIntent(context, ACTION_TOGGLE_MUTE, 8958)
             )
             return views
         }
@@ -156,21 +202,31 @@ class EcosystemWidgetProvider : AppWidgetProvider() {
         super.onReceive(context, intent)
         when (intent.action) {
             ACTION_VOLUME_UP -> {
+                HapticHelper.click(context)
                 val ok = EcosystemClipboardService.sendMediaControl(context, "volume_up")
                 if (!ok) notifyReconnecting(context)
                 refreshAllWidgets(context)
             }
             ACTION_VOLUME_DOWN -> {
+                HapticHelper.click(context)
                 val ok = EcosystemClipboardService.sendMediaControl(context, "volume_down")
                 if (!ok) notifyReconnecting(context)
                 refreshAllWidgets(context)
             }
             ACTION_PLAY_PAUSE -> {
+                HapticHelper.click(context)
                 val ok = EcosystemClipboardService.sendMediaControl(context, "play_pause")
                 if (!ok) notifyReconnecting(context)
                 refreshAllWidgets(context)
             }
+            ACTION_TOGGLE_MUTE -> {
+                HapticHelper.doubleTick(context)
+                val ok = EcosystemClipboardService.sendMediaControl(context, "volume_mute")
+                if (!ok) notifyReconnecting(context)
+                refreshAllWidgets(context)
+            }
             ACTION_TOGGLE_TARGET -> {
+                HapticHelper.doubleTick(context)
                 val next = WidgetPolicy.toggleTarget(
                     EcosystemClipboardService.getActiveRemoteTarget(context)
                 )

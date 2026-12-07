@@ -50,6 +50,9 @@ class RemoteScreen extends StatefulWidget {
   final void Function(EcosystemMessage msg)? onSendPcVoiceMessage;
   final int openVoiceSeq;
   final String? target;
+  final bool showKeyboardBar;
+  final VoidCallback? onCloseKeyboard;
+  final VoidCallback? onOpenKeyboard;
 
   const RemoteScreen({
     super.key,
@@ -65,6 +68,9 @@ class RemoteScreen extends StatefulWidget {
     this.onSendPcVoiceMessage,
     this.openVoiceSeq = 0,
     this.target,
+    this.showKeyboardBar = false,
+    this.onCloseKeyboard,
+    this.onOpenKeyboard,
   });
 
   @override
@@ -152,15 +158,21 @@ class _RemoteScreenState extends State<RemoteScreen> {
   bool _voiceListening = false;
   String _voiceMicMode = 'auto'; // auto | phone | pc
   String _voiceLang = 'auto'; // auto | ar | fr | en
+  String? _voiceAppHint; // null (Auto) | youtube | playstore | netflix | spotify | stremio
   String? _localVoiceSessionId;
   String? _voiceError;
   double _voiceRmsDb = -60.0;
   final TextEditingController _voiceQueryCtrl = TextEditingController();
   StreamSubscription<Map<String, dynamic>>? _voiceSub;
 
+  late bool _keyboardOpen;
+  final TextEditingController _kbCtrl = TextEditingController();
+  final FocusNode _kbFocus = FocusNode();
+
   @override
   void initState() {
     super.initState();
+    _keyboardOpen = widget.showKeyboardBar;
     _volumeTarget = _target == 'pc' ? 'pc' : 'tv';
     _loadShortcuts();
     _voiceSub =
@@ -172,6 +184,8 @@ class _RemoteScreenState extends State<RemoteScreen> {
     _longPressBadgeTimer?.cancel();
     _voiceSub?.cancel();
     _voiceQueryCtrl.dispose();
+    _kbCtrl.dispose();
+    _kbFocus.dispose();
     super.dispose();
   }
 
@@ -183,6 +197,14 @@ class _RemoteScreenState extends State<RemoteScreen> {
     }
     if (widget.openVoiceSeq != oldWidget.openVoiceSeq) {
       _openVoiceSearch();
+    }
+    if (widget.showKeyboardBar != oldWidget.showKeyboardBar) {
+      _keyboardOpen = widget.showKeyboardBar;
+      if (_keyboardOpen) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _kbFocus.requestFocus();
+        });
+      }
     }
   }
 
@@ -464,14 +486,13 @@ class _RemoteScreenState extends State<RemoteScreen> {
     final clean = raw.trim();
     if (clean.isEmpty) return;
     HapticFeedback.mediumImpact();
-    final pkg = widget.tvMedia?['package_name'] as String?;
     widget.wsClient.send(
       EcosystemMessage.tvVoiceSearch(
         deviceId: widget.deviceId,
         action: 'submit',
         query: clean,
         micSource: micSource ?? (_voiceMicMode == 'auto' ? 'phone' : _voiceMicMode),
-        appHint: pkg,
+        appHint: _voiceAppHint,
         rmsDb: _voiceRmsDb,
       ),
     );
@@ -485,6 +506,47 @@ class _RemoteScreenState extends State<RemoteScreen> {
         if (mounted) setState(() => _longPressBadge = null);
       });
     }
+  }
+
+  void _toggleKeyboardBar() {
+    HapticFeedback.selectionClick();
+    final next = !_keyboardOpen;
+    setState(() => _keyboardOpen = next);
+    if (next) {
+      widget.onOpenKeyboard?.call();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _kbFocus.requestFocus();
+      });
+    } else {
+      widget.onCloseKeyboard?.call();
+    }
+  }
+
+  void _sendTvTextInput(String raw, {bool pressEnter = false, bool clear = true}) {
+    if (raw.isEmpty) {
+      if (pressEnter) _sendKey('Return');
+      return;
+    }
+    HapticFeedback.selectionClick();
+    final payload = pressEnter && !raw.endsWith('\n') ? '$raw\n' : raw;
+    widget.wsClient.send(
+      EcosystemMessage.textInput(
+        widget.deviceId,
+        payload,
+        target: _target == 'pc' ? 'pc' : 'tv',
+      ),
+    );
+    if (clear) _kbCtrl.clear();
+  }
+
+  Future<void> _pasteClipboardIntoTvBar() async {
+    HapticFeedback.selectionClick();
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final txt = data?.text ?? '';
+    if (txt.isEmpty) return;
+    _kbCtrl.text = txt;
+    _kbCtrl.selection = TextSelection.collapsed(offset: txt.length);
+    if (mounted) setState(() {});
   }
 
   void _flashLongPressBadge(String key) {
@@ -818,16 +880,22 @@ class _RemoteScreenState extends State<RemoteScreen> {
 
           const SizedBox(height: 12),
 
-          // Asymmetric Navigation Row: Back | Home | 123
+          if (_keyboardOpen) ...[
+            _buildTvKeyboardBar(cs),
+            const SizedBox(height: 12),
+          ],
+
+          // Asymmetric Navigation Row: Back | Home | Type | 123
           Row(
             children: [
               Expanded(
+                flex: 3,
                 child: FilledButton.icon(
                   style: FilledButton.styleFrom(
                     backgroundColor: cs.elevatedControl,
                     foregroundColor: cs.onSurface,
                     side: BorderSide(color: cs.cardBorder),
-                    padding: const EdgeInsets.symmetric(vertical: 14),
+                    padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 6),
                     shape: const RoundedRectangleBorder(
                       borderRadius: BorderRadius.horizontal(
                         left: Radius.circular(28),
@@ -837,29 +905,54 @@ class _RemoteScreenState extends State<RemoteScreen> {
                   ),
                   onPressed: () => _sendKey('Back'),
                   onLongPress: () => _sendKey('Back', longPress: true),
-                  icon: const Icon(Icons.arrow_back_rounded, size: 20),
+                  icon: const Icon(Icons.arrow_back_rounded, size: 19),
                   label: const Text('Back'),
                 ),
               ),
               const SizedBox(width: 4),
               Expanded(
+                flex: 3,
                 child: FilledButton.icon(
                   style: FilledButton.styleFrom(
                     backgroundColor: cs.primaryContainer,
                     foregroundColor: cs.onPrimaryContainer,
-                    padding: const EdgeInsets.symmetric(vertical: 14),
+                    padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 6),
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(12),
                     ),
                   ),
                   onPressed: () => _sendKey('Home'),
                   onLongPress: () => _sendKey('Home', longPress: true),
-                  icon: const Icon(Icons.home_rounded, size: 20),
+                  icon: const Icon(Icons.home_rounded, size: 19),
                   label: const Text('Home'),
                 ),
               ),
               const SizedBox(width: 4),
               Expanded(
+                flex: 3,
+                child: FilledButton.icon(
+                  key: const Key('remote_type_btn'),
+                  style: FilledButton.styleFrom(
+                    backgroundColor:
+                        _keyboardOpen ? cs.primary : cs.elevatedControl,
+                    foregroundColor:
+                        _keyboardOpen ? cs.onPrimary : cs.onSurface,
+                    side: BorderSide(
+                      color: _keyboardOpen ? cs.primary : cs.cardBorder,
+                    ),
+                    padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 6),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                  ),
+                  onPressed: _toggleKeyboardBar,
+                  icon: const Icon(Icons.keyboard_alt_rounded, size: 18),
+                  label: const Text('Type'),
+                ),
+              ),
+              const SizedBox(width: 4),
+              Expanded(
+                flex: 2,
                 child: FilledButton(
                   style: FilledButton.styleFrom(
                     backgroundColor:
@@ -869,7 +962,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
                     side: BorderSide(
                       color: _showNumpad ? cs.primary : cs.cardBorder,
                     ),
-                    padding: const EdgeInsets.symmetric(vertical: 14),
+                    padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 4),
                     shape: const RoundedRectangleBorder(
                       borderRadius: BorderRadius.horizontal(
                         left: Radius.circular(12),
@@ -1611,6 +1704,45 @@ class _RemoteScreenState extends State<RemoteScreen> {
                 ),
             ],
           ),
+          const SizedBox(height: 6),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                for (final appTarget in const [
+                  (null, 'Auto App'),
+                  ('youtube', 'YouTube'),
+                  ('playstore', 'Play Store'),
+                  ('netflix', 'Netflix'),
+                  ('spotify', 'Spotify'),
+                  ('stremio', 'Stremio'),
+                ])
+                  Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: ChoiceChip(
+                      key: Key('voice_target_${appTarget.$1 ?? 'auto'}'),
+                      label: Text(
+                        appTarget.$2,
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w800,
+                          color: _voiceAppHint == appTarget.$1
+                              ? cs.onPrimaryContainer
+                              : cs.onSurfaceVariant,
+                        ),
+                      ),
+                      selected: _voiceAppHint == appTarget.$1,
+                      selectedColor: cs.primaryContainer,
+                      backgroundColor: cs.surfaceContainerHighest,
+                      side: BorderSide.none,
+                      visualDensity: VisualDensity.compact,
+                      onSelected: (_) =>
+                          setState(() => _voiceAppHint = appTarget.$1),
+                    ),
+                  ),
+              ],
+            ),
+          ),
           if (_voiceError != null) ...[
             const SizedBox(height: 8),
             Text(
@@ -1705,6 +1837,137 @@ class _RemoteScreenState extends State<RemoteScreen> {
                   ),
                 ),
                 child: const Icon(Icons.search_rounded, size: 20),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTvKeyboardBar(ColorScheme cs) {
+    final kbText = _kbCtrl.text;
+    final targetLabel = _target == 'pc' ? 'PC' : 'TV';
+    return Container(
+      key: const Key('tv_keyboard_bar'),
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+      decoration: BoxDecoration(
+        color: cs.cardSurface,
+        borderRadius: BorderRadius.circular(24),
+        border: Border.all(color: cs.primary.withValues(alpha: 0.45), width: 1.4),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.keyboard_alt_rounded, size: 18, color: cs.primary),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '$targetLabel Keyboard (supports Arabic & UTF-8)',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                    color: cs.onSurface,
+                  ),
+                ),
+              ),
+              IconButton(
+                key: const Key('tv_keyboard_paste'),
+                tooltip: 'Paste clipboard',
+                visualDensity: VisualDensity.compact,
+                icon: Icon(Icons.content_paste_rounded, size: 18, color: cs.primary),
+                onPressed: _pasteClipboardIntoTvBar,
+              ),
+              IconButton(
+                key: const Key('tv_keyboard_backspace'),
+                tooltip: 'Backspace on TV',
+                visualDensity: VisualDensity.compact,
+                icon: Icon(Icons.backspace_outlined, size: 18, color: cs.onSurface),
+                onPressed: () => _sendKey('Delete'),
+              ),
+              IconButton(
+                tooltip: 'Close keyboard',
+                visualDensity: VisualDensity.compact,
+                icon: Icon(Icons.close_rounded, size: 18, color: cs.onSurfaceVariant),
+                onPressed: _toggleKeyboardBar,
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  key: const Key('tv_keyboard_field'),
+                  controller: _kbCtrl,
+                  focusNode: _kbFocus,
+                  textDirection:
+                      _looksRtl(kbText) ? TextDirection.rtl : TextDirection.ltr,
+                  style: TextStyle(
+                    color: cs.onSurface,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                  ),
+                  decoration: InputDecoration(
+                    hintText: 'Type text to send to $targetLabel...',
+                    hintStyle: TextStyle(
+                      color: cs.onSurfaceVariant,
+                      fontSize: 13,
+                    ),
+                    filled: true,
+                    fillColor: cs.surfaceContainerHighest,
+                    isDense: true,
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 11,
+                    ),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(18),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                  onChanged: (_) => setState(() {}),
+                  onSubmitted: (val) =>
+                      _sendTvTextInput(val, pressEnter: true),
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton(
+                key: const Key('tv_keyboard_send'),
+                onPressed: kbText.isEmpty
+                    ? null
+                    : () => _sendTvTextInput(kbText, pressEnter: false),
+                style: FilledButton.styleFrom(
+                  backgroundColor: cs.primaryContainer,
+                  foregroundColor: cs.onPrimaryContainer,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 11,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                ),
+                child: const Icon(Icons.send_rounded, size: 18),
+              ),
+              const SizedBox(width: 6),
+              FilledButton(
+                key: const Key('tv_keyboard_enter'),
+                onPressed: () => _sendTvTextInput(kbText, pressEnter: true),
+                style: FilledButton.styleFrom(
+                  backgroundColor: cs.primary,
+                  foregroundColor: cs.onPrimary,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 11,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                ),
+                child: const Icon(Icons.keyboard_return_rounded, size: 18),
               ),
             ],
           ),

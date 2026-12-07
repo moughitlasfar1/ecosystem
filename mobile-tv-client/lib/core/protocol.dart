@@ -3,7 +3,7 @@ import 'package:uuid/uuid.dart';
 
 const int kProtocolMajor = 1;
 const int kProtocolMinor = 1;
-const String kAppVersion = '1.7.1';
+const String kAppVersion = '1.7.3';
 const String kSupportedProtocolRange = '1.0..1.1';
 
 const List<String> kBaselineV10Caps = ['cast', 'clipboard', 'input'];
@@ -146,13 +146,21 @@ class EcosystemMessage {
         fields: {'dx': dx, 'dy': dy},
       );
 
-  factory EcosystemMessage.textInput(String deviceId, String text, {int? seq}) =>
+  factory EcosystemMessage.textInput(
+    String deviceId,
+    String text, {
+    String? target,
+    int? seq,
+  }) =>
       EcosystemMessage(
         type: 'text_input',
         deviceId: deviceId,
         timestamp: nowMs(),
         seq: seq,
-        fields: {'text': text},
+        fields: {
+          'text': text,
+          if (target != null) 'target': target,
+        },
       );
 
   factory EcosystemMessage.keyAction(

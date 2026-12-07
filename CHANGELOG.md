@@ -2,6 +2,23 @@
 
 All notable changes to Ecosystem are documented in this file.
 
+## [1.7.3] - 2026-12-07
+
+### Transfer Consent Pop-Ups, 3-Device Background Clipboard & Stability
+- **Interactive Incoming File Transfer Pop-Up (`desktop_notify.rs`, `pairing.rs`, `network_listener.rs`):** When a paired phone/TV offers a file while PC Hub is closed to tray, Linux displays a critical KDE/FreeDesktop notification with **Accept** / **Reject** action buttons that immediately resolve `TransferManager` consent.
+- **3-Device Background Auto Clipboard Without Accessibility (`FastInputDaemon.java`, `FastInputClient.kt`, `EcosystemClipboardService.kt`, `LocalPeerServer.kt`, `tv_adb_bridge.rs`, `clipboard_watcher.rs`):** Added shell-privileged `IClipboard` (`clip_get`/`clip_set`) to `FastInputDaemon` (`--tcp 8905`), auto-deployed it over ADB to both Phone and Android TV, added a lightweight `850ms` background poller in `EcosystemClipboardService` (zero Accessibility service / banking-RASP safe), and fixed bidirectional loop-free `clipboard_sync` relaying across Phone ↔ PC ↔ Android TV.
+- **TV Voice Search Stability (`tv_voice.rs`, `lib.rs`, `wayland_ei.rs`):** Made `start_tv_voice_search` async and added `spawn_voice_task` fallback so triggering TV Voice Search from PC Hub never panics on the GTK main thread, plus diagnostic logging when KDE omits a portal `restore_token`.
+
+## [1.7.2] - 2026-12-07
+
+### Cross-Device Reliability, Background Sync & Wayland Persistence
+- **KDE Wayland Portal Restore Token (`wayland_ei.rs`):** Persisted XDG RemoteDesktop `restore_token` (`~/.config/ecosystem-pc/wayland_restore_token`, mode `0600`) with `PersistMode::ExplicitlyRevoked` and automatic stale-token fallback so KDE Plasma no longer prompts for remote-control permission on every PC Hub launch.
+- **Wayland Background Clipboard & 3-Way Mesh Sync (`clipboard_watcher.rs`, `network_listener.rs`, `LocalPeerServer.kt`, `MainActivity.kt`):** Added `wl-paste`/`wl-copy` Wayland clipboard backend on Linux (working reliably in the background), enabled anti-loop 3-way `clipboard_sync` relay across Phone ↔ PC ↔ Android TV, added a persistent foreground notification **Push Clipboard** action, and added automatic foreground clipboard sync on Phone focus resume.
+- **Encrypted File Transfer Fix (`transfer_service.dart`, `files_screen.dart`, `network_listener.rs`, `LocalPeerServer.kt`):** Advertised bulk-only `["files.v2"]` capability on bulk transfer sockets, gated unsolicited `media_state` pushes on `"media_control"` capability and non-bulk sockets, and skipped out-of-band push frames cleanly while awaiting `auth_result`/`transfer_accept`/`transfer_done`.
+- **Direct Phone ↔ TV App Shortcuts, Voice Search & TV Keyboard (`FastInputDaemon.java`, `VoiceSearchPolicy.kt`, `tv_voice.rs`, `LocalPeerServer.kt`, `remote_screen.dart`, `mobile_home.dart`):** Upgraded `FastInputDaemon` (`fast_input.dex`) with shell-privileged `launch`, `view`, `search`, `query_focus`, and `query_media` commands for direct Phone ↔ TV app launching, YouTube / Play Store / Prime Video / Netflix / Spotify / Stremio voice search, live TV focus/IME detection, and a full **TV Keyboard Bar** (`text_input { target: "tv" }` + Unicode clipboard paste fallback).
+- **Bidirectional Now Playing (`tv_adb_bridge.rs`, `LocalPeerServer.kt`, `EcosystemNotificationListener.kt`, `tv_home.dart`):** Added direct TV `media_state` polling over `FastInputDaemon`, restored 5s periodic TV media fallback alongside ADB notifications, published active Phone `MediaSession` state to PC & TV, and rendered live Now Playing status on Android TV Home.
+- **Haptic & Dynamic Home Widget & Quick Settings Tiles (`HapticHelper.kt`, `EcosystemMediaSessionService.kt`, `EcosystemClipboardService.kt`, `EcosystemWidgetProvider.kt`, `*TileService.kt`, `FloatingRemoteActivity.kt`):** Added per-target (`pc`/`tv`) media/volume snapshots, haptic feedback across all widget/tile/floating-remote interactions, live peer/track/volume subtitles on QS tiles and widget, mute toggle on the widget volume pill, and live volume `SeekBar` sync in `FloatingRemoteActivity`.
+
 ## [1.7.1] - 2026-12-06
 
 ### Home-Screen Widget & Quick Settings Tiles (Android 15/16)

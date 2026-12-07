@@ -77,6 +77,9 @@ class EcosystemClipboardService : Service() {
         var lastRemoteHash: String? = null
 
         @Volatile
+        var lastObservedLocalClipHash: String? = null
+
+        @Volatile
         var activeRemoteTarget: String = "pc"
 
         @Volatile
@@ -85,6 +88,14 @@ class EcosystemClipboardService : Service() {
         fun sha256Hex(bytes: ByteArray): String {
             val md = MessageDigest.getInstance("SHA-256")
             return md.digest(bytes).joinToString("") { "%02x".format(it) }
+        }
+
+        fun relayClipboardFromLocalServer(rawJson: String): Boolean {
+            return instance?.broadcastClipboardToMesh(
+                json = rawJson,
+                excludeState = null,
+                relayToLocalServer = false
+            ) ?: false
         }
 
         @Volatile
@@ -138,6 +149,41 @@ class EcosystemClipboardService : Service() {
                     pc?.connected == true && pc.authenticated
                 }
                 else -> svc.peers.values.any { it.connected && it.authenticated }
+            }
+        }
+
+        fun connectedPeerLabel(target: String): String? {
+            val svc = instance ?: return null
+            val clean = if (target == "tv") "tv" else "pc"
+            val direct = svc.peers[clean]
+            if (direct != null && direct.connected && direct.authenticated) {
+                return direct.peerName
+            }
+            if (clean == "tv") {
+                val pc = svc.peers["pc"]
+                if (pc != null && pc.connected && pc.authenticated) {
+                    return "${pc.peerName} (Relay)"
+                }
+            }
+            return null
+        }
+
+        fun requestQuickTilesRefresh(context: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+            val appCtx = context.applicationContext
+            val tileClasses = listOf(
+                QuickRemoteTileService::class.java,
+                SendClipboardTileService::class.java,
+                FindPcTileService::class.java
+            )
+            for (cls in tileClasses) {
+                try {
+                    android.service.quicksettings.TileService.requestListeningState(
+                        appCtx,
+                        android.content.ComponentName(appCtx, cls)
+                    )
+                } catch (_: Exception) {
+                }
             }
         }
 
@@ -465,7 +511,12 @@ class EcosystemClipboardService : Service() {
                     text = text,
                     sha256Hex = hash
                 )
-                if (svc.broadcastToAllPeers(payload)) return true
+                lastObservedLocalClipHash = hash
+                lastRemoteText = text
+                lastRemoteHash = hash
+                if (svc.broadcastClipboardToMesh(payload, excludeState = null, relayToLocalServer = true)) {
+                    return true
+                }
             }
             return MainActivity.dispatchNativeControlAction(
                 mapOf(
@@ -573,6 +624,8 @@ class EcosystemClipboardService : Service() {
 
     private val peers = ConcurrentHashMap<String, PeerSocketState>()
     private var localServer: LocalPeerServer? = null
+    private lateinit var fastInputClient: FastInputClient
+    private var fastClipPollerThread: Thread? = null
     private var audioPlayer: AudioStreamPlayer? = null
     private var cameraStreamer: ContinuityCameraStreamer? = null
     private var micStreamer: ContinuityMicStreamer? = null
@@ -656,6 +709,10 @@ class EcosystemClipboardService : Service() {
         val hash = sha256Hex(text.toByteArray(Charsets.UTF_8))
         if (hash == lastRemoteHash) return@OnPrimaryClipChangedListener
 
+        lastObservedLocalClipHash = hash
+        lastRemoteText = text
+        lastRemoteHash = hash
+
         val payload = JSONObject()
             .put("type", "clipboard_sync")
             .put("device_id", currentDeviceId(this))
@@ -665,7 +722,7 @@ class EcosystemClipboardService : Service() {
             .put("content_hash", hash)
             .toString()
 
-        broadcastToAllPeers(payload)
+        broadcastClipboardToMesh(payload, excludeState = null, relayToLocalServer = true)
     }
 
     private fun sendLocalClipboardImage(uri: Uri) {
@@ -704,6 +761,9 @@ class EcosystemClipboardService : Service() {
             val imgHash = sha256Hex(encodedBytes)
             if (imgHash == lastRemoteHash) return
 
+            lastObservedLocalClipHash = imgHash
+            lastRemoteHash = imgHash
+
             val payload = JSONObject()
                 .put("type", "clipboard_sync")
                 .put("device_id", currentDeviceId(this))
@@ -712,7 +772,7 @@ class EcosystemClipboardService : Service() {
                 .put("payload", b64)
                 .put("content_hash", imgHash)
                 .toString()
-            broadcastToAllPeers(payload)
+            broadcastClipboardToMesh(payload, excludeState = null, relayToLocalServer = true)
         } catch (_: Exception) {
         }
     }
@@ -737,6 +797,8 @@ class EcosystemClipboardService : Service() {
         }
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboardManager.addPrimaryClipChangedListener(clipListener)
+        FastInputClient.ensureTokenFiles(this, securityStore)
+        fastInputClient = FastInputClient(this)
 
         if (isRunningOnTv()) {
             val tvId = currentDeviceId(this)
@@ -748,6 +810,7 @@ class EcosystemClipboardService : Service() {
         if (!isRunningOnTv()) {
             connectRole("tv")
         }
+        startBackgroundClipboardPoller()
         acquireNetworkLocks()
         mainHandler.postDelayed(wakeRenewRunnable, 8 * 60 * 1000L)
         mainHandler.postDelayed(telemetryRunnable, 5_000L)
@@ -822,6 +885,11 @@ class EcosystemClipboardService : Service() {
         stopContinuityMic()
         localServer?.stop()
         localServer = null
+        fastClipPollerThread?.interrupt()
+        fastClipPollerThread = null
+        if (::fastInputClient.isInitialized) {
+            fastInputClient.close()
+        }
         clipboardManager.removePrimaryClipChangedListener(clipListener)
         for (state in peers.values) {
             state.retryRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -914,6 +982,8 @@ class EcosystemClipboardService : Service() {
                 EcosystemAccessibilityService.instance?.hideCursor()
                 EcosystemMediaSessionService.onTargetDisconnected(this@EcosystemClipboardService, role)
                 refreshStatusNotification()
+                requestQuickTilesRefresh(this@EcosystemClipboardService)
+                EcosystemWidgetProvider.refreshAllWidgets(this@EcosystemClipboardService)
                 scheduleReconnect(role, state)
             }
 
@@ -926,6 +996,8 @@ class EcosystemClipboardService : Service() {
                 EcosystemAccessibilityService.instance?.hideCursor()
                 EcosystemMediaSessionService.onTargetDisconnected(this@EcosystemClipboardService, role)
                 refreshStatusNotification()
+                requestQuickTilesRefresh(this@EcosystemClipboardService)
+                EcosystemWidgetProvider.refreshAllWidgets(this@EcosystemClipboardService)
                 scheduleReconnect(role, state)
             }
         })
@@ -999,6 +1071,79 @@ class EcosystemClipboardService : Service() {
             }
         }
         return sentAny
+    }
+
+    private fun broadcastClipboardToMesh(
+        json: String,
+        excludeState: PeerSocketState? = null,
+        relayToLocalServer: Boolean = true
+    ): Boolean {
+        var sentAny = false
+        for (peerState in peers.values) {
+            if (peerState === excludeState) continue
+            val ws = peerState.socket
+            val ch = peerState.channel
+            if (peerState.connected && peerState.authenticated && ws != null && ch != null) {
+                if (sendEncrypted(ws, ch, json)) {
+                    sentAny = true
+                }
+            }
+        }
+        if (relayToLocalServer && localServer?.broadcastClipboard(json) == true) {
+            sentAny = true
+        }
+        return sentAny
+    }
+
+    private fun startBackgroundClipboardPoller() {
+        fastClipPollerThread?.interrupt()
+        lateinit var poller: Thread
+        poller = Thread {
+            while (fastClipPollerThread === poller && !Thread.currentThread().isInterrupted) {
+                try {
+                    Thread.sleep(850L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                if (fastClipPollerThread !== poller) break
+                if (!isCurrentNetworkTrusted(this)) continue
+                val hasPeer = peers.values.any {
+                    it.connected && it.authenticated && it.socket != null && it.channel != null
+                } || (localServer?.hasClipboardClients() == true)
+                if (!hasPeer) continue
+
+                val text = if (::fastInputClient.isInitialized) {
+                    fastInputClient.getClipboardText()
+                } else {
+                    null
+                } ?: continue
+
+                val hash = sha256Hex(text.toByteArray(Charsets.UTF_8))
+                val prevObserved = lastObservedLocalClipHash
+                if (prevObserved == null) {
+                    lastObservedLocalClipHash = hash
+                    continue
+                }
+                if (hash != prevObserved && hash != lastRemoteHash && text != lastRemoteText) {
+                    lastObservedLocalClipHash = hash
+                    lastRemoteText = text
+                    lastRemoteHash = hash
+                    val payload = QuickActionHelpers.buildClipboardPayload(
+                        deviceId = currentDeviceId(this),
+                        timestampMs = System.currentTimeMillis(),
+                        text = text,
+                        sha256Hex = hash
+                    )
+                    if (broadcastClipboardToMesh(payload, excludeState = null, relayToLocalServer = true)) {
+                        Log.i("EcosystemBg", "Background clipboard synced (${text.length} chars)")
+                    }
+                }
+            }
+        }
+        poller.isDaemon = true
+        poller.name = "EcosystemBgClipboardPoller"
+        fastClipPollerThread = poller
+        poller.start()
     }
 
     private fun handleInboundMessage(ws: WebSocket, state: PeerSocketState, raw: String) {
@@ -1093,7 +1238,7 @@ class EcosystemClipboardService : Service() {
                     .put("client_nonce", CryptoPrimitives.encodeBase64(cliNonce))
                     .put("proto", JSONObject().put("major", 1).put("minor", 1))
                     .put("caps", JSONArray(myCaps))
-                    .put("app_version", "1.7.1")
+                    .put("app_version", "1.7.3")
                     .toString()
                 ws.send(kex)
 
@@ -1134,9 +1279,13 @@ class EcosystemClipboardService : Service() {
                     state.authenticated = obj.optBoolean("authenticated", false)
                     Log.i("EcosystemBg", "auth_result peer=${state.peerName} ok=${state.authenticated}")
                     refreshStatusNotification()
+                    requestQuickTilesRefresh(this)
                     EcosystemWidgetProvider.refreshAllWidgets(this)
                     if (state.authenticated) {
                         sendTelemetrySnapshot()
+                        if (!isRunningOnTv()) {
+                            EcosystemNotificationListener.refreshPhoneMediaSnapshot()
+                        }
                     }
                 }
 
@@ -1152,6 +1301,7 @@ class EcosystemClipboardService : Service() {
                         val computedHash = if (contentHash.isNotEmpty()) contentHash else sha256Hex(raw)
                         if (computedHash == lastRemoteHash) return
                         lastRemoteHash = computedHash
+                        lastObservedLocalClipHash = computedHash
                         try {
                             val dir = File(cacheDir, "clipboard_images").apply { mkdirs() }
                             val ext = if (mime.contains("jpeg") || mime.contains("jpg")) "jpg" else "png"
@@ -1163,26 +1313,54 @@ class EcosystemClipboardService : Service() {
                                 outFile
                             )
                             mainHandler.post {
-                                clipboardManager.setPrimaryClip(
-                                    ClipData.newUri(contentResolver, "EcosystemImage", uri)
-                                )
+                                try {
+                                    clipboardManager.setPrimaryClip(
+                                        ClipData.newUri(contentResolver, "EcosystemImage", uri)
+                                    )
+                                } catch (_: Exception) {
+                                }
                             }
                         } catch (_: Exception) {
                         }
+                        val relayJson = QuickActionHelpers.buildClipboardPayload(
+                            deviceId = currentDeviceId(this),
+                            timestampMs = obj.optLong("timestamp", System.currentTimeMillis()),
+                            text = payload,
+                            sha256Hex = computedHash,
+                            mimeType = mime
+                        )
+                        broadcastClipboardToMesh(relayJson, excludeState = state, relayToLocalServer = true)
                     } else {
                         val computedHash = if (contentHash.isNotEmpty()) {
                             contentHash
                         } else {
                             sha256Hex(payload.toByteArray(Charsets.UTF_8))
                         }
-                        if (payload != lastRemoteText && computedHash != lastRemoteHash) {
+                        if (computedHash != lastRemoteHash) {
                             lastRemoteText = payload
                             lastRemoteHash = computedHash
+                            lastObservedLocalClipHash = computedHash
                             mainHandler.post {
-                                clipboardManager.setPrimaryClip(
-                                    ClipData.newPlainText("EcosystemSync", payload)
-                                )
+                                try {
+                                    clipboardManager.setPrimaryClip(
+                                        ClipData.newPlainText("EcosystemSync", payload)
+                                    )
+                                } catch (_: Exception) {
+                                    Thread {
+                                        if (::fastInputClient.isInitialized) {
+                                            fastInputClient.setClipboardText(payload)
+                                        }
+                                    }.start()
+                                }
                             }
+                            val relayJson = QuickActionHelpers.buildClipboardPayload(
+                                deviceId = currentDeviceId(this),
+                                timestampMs = obj.optLong("timestamp", System.currentTimeMillis()),
+                                text = payload,
+                                sha256Hex = computedHash,
+                                mimeType = mime
+                            )
+                            broadcastClipboardToMesh(relayJson, excludeState = state, relayToLocalServer = true)
                         }
                     }
                 }
@@ -1284,9 +1462,16 @@ class EcosystemClipboardService : Service() {
                 }
 
                 "media_state" -> {
-                    if (!state.authenticated || isRunningOnTv()) return
+                    if (!state.authenticated) return
+                    if (isRunningOnTv()) {
+                        mainHandler.post {
+                            MainActivity.platformChannel?.invokeMethod("onLocalPeerMessage", decrypted)
+                        }
+                        return
+                    }
                     val fallbackTarget = if (state === peers["tv"]) "tv" else "pc"
                     val target = obj.optString("target", fallbackTarget).ifBlank { fallbackTarget }
+                    if (target == "phone") return
                     val player = obj.optString("player", "")
                     val status = obj.optString("status", "stopped")
                     val title = obj.optString("title", "")
@@ -1464,18 +1649,33 @@ class EcosystemClipboardService : Service() {
                     }
                 }
 
+                "text_input" -> {
+                    if (!state.authenticated || !isRunningOnTv()) return
+                    val text = obj.optString("text", "")
+                    if (text.isNotEmpty()) {
+                        Thread {
+                            localServer?.injectRemoteText(text)
+                        }.start()
+                    }
+                }
+
                 "launch_app" -> {
                     if (!state.authenticated) return
                     val pkg = obj.optString("package_name", "")
                     if (pkg.isNotEmpty() && pkg.contains('.') &&
                         pkg.all { it.isLetterOrDigit() || it == '.' || it == '_' }
                     ) {
-                        mainHandler.post {
-                            val launch = packageManager.getLeanbackLaunchIntentForPackage(pkg)
-                                ?: packageManager.getLaunchIntentForPackage(pkg)
-                            if (launch != null) {
-                                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                startActivity(launch)
+                        val srv = localServer
+                        if (isRunningOnTv() && srv != null) {
+                            srv.launchAppOnDevice(pkg)
+                        } else {
+                            mainHandler.post {
+                                val launch = packageManager.getLeanbackLaunchIntentForPackage(pkg)
+                                    ?: packageManager.getLaunchIntentForPackage(pkg)
+                                if (launch != null) {
+                                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    startActivity(launch)
+                                }
                             }
                         }
                     }
@@ -1805,12 +2005,32 @@ class EcosystemClipboardService : Service() {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
         }
-        return builder
+        builder
             .setContentTitle("Ecosystem Mesh")
             .setContentText(contentText)
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setContentIntent(pending)
             .setOngoing(true)
-            .build()
+        if (!isRunningOnTv() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val pushClipIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(MainActivity.EXTRA_LAUNCH_ACTION, "send_clipboard")
+            }
+            val pushClipPending = MainActivity.createBalSafeActivityPendingIntent(
+                this,
+                8951,
+                pushClipIntent
+            )
+            builder.addAction(
+                Notification.Action.Builder(
+                    android.R.drawable.ic_menu_share,
+                    "Push Clipboard",
+                    pushClipPending
+                ).build()
+            )
+        }
+        return builder.build()
     }
 }

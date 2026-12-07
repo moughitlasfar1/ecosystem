@@ -1,8 +1,13 @@
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::broadcast;
 
 use crate::protocol::{EcosystemEvent, WireEnvelope};
+use crate::transfer::TransferManager;
 
 /// Validates that a URL uses an explicit safe web scheme (`http://` or `https://`).
 pub fn is_safe_web_url(url: &str) -> bool {
@@ -308,6 +313,104 @@ pub fn notify_find_pc(source_label: String, message: String) {
     }
 }
 
+/// Formats a transfer byte count into a human-readable string (`B`, `KB`, `MB`, `GB`).
+pub fn format_transfer_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{} B", bytes)
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+/// Drops/cancels the desktop transfer approval notification helper when consent resolves or times out.
+pub struct TransferPromptNotificationGuard {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for TransferPromptNotificationGuard {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Shows a critical interactive Linux desktop notification with Accept / Reject actions for an
+/// incoming file offer so the user can approve or decline even while PC Hub is closed to tray.
+pub fn notify_transfer_offer(
+    transfer_id: String,
+    peer_label: String,
+    filename: String,
+    size_bytes: u64,
+    transfers: Arc<TransferManager>,
+) -> TransferPromptNotificationGuard {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    #[cfg(target_os = "linux")]
+    {
+        let cancelled_bg = Arc::clone(&cancelled);
+        std::thread::spawn(move || {
+            let summary = format!("Incoming File from {}", peer_label);
+            let body = format!("{} ({})", filename, format_transfer_size(size_bytes));
+            let Ok(mut child) = Command::new("notify-send")
+                .args([
+                    "-a",
+                    "Ecosystem",
+                    "-u",
+                    "critical",
+                    "-i",
+                    "document-save",
+                    "-t",
+                    "45000",
+                    "--action=accept=Accept",
+                    "--action=reject=Reject",
+                    &summary,
+                    &body,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                return;
+            };
+
+            loop {
+                if cancelled_bg.load(Ordering::SeqCst) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                match child.try_wait() {
+                    Ok(Some(_status)) => break,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                    Err(_) => return,
+                }
+            }
+
+            let mut out_str = String::new();
+            if let Some(mut stdout) = child.stdout.take() {
+                let _ = stdout.read_to_string(&mut out_str);
+            }
+            match out_str.trim() {
+                "accept" => {
+                    transfers.resolve_consent(&transfer_id, true);
+                }
+                "reject" => {
+                    transfers.resolve_consent(&transfer_id, false);
+                }
+                _ => {}
+            }
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (transfer_id, peer_label, filename, size_bytes, transfers);
+    }
+    TransferPromptNotificationGuard { cancelled }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,5 +423,13 @@ mod tests {
         assert!(!is_safe_web_url("javascript:alert(1)"));
         assert!(!is_safe_web_url("https://evil.com\nrm -rf /"));
         assert!(!is_safe_web_url(""));
+    }
+
+    #[test]
+    fn format_transfer_size_human_readable() {
+        assert_eq!(format_transfer_size(512), "512 B");
+        assert_eq!(format_transfer_size(2048), "2.0 KB");
+        assert_eq!(format_transfer_size(5 * 1024 * 1024), "5.0 MB");
+        assert_eq!(format_transfer_size(2 * 1024 * 1024 * 1024), "2.00 GB");
     }
 }

@@ -3022,7 +3022,7 @@ dependencies = [
 
 [[package]]
 name = "pc-client"
-version = "1.7.1"
+version = "1.7.3"
 dependencies = [
  "arboard",
  "ashpd",

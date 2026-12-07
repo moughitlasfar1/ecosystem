@@ -11,13 +11,21 @@ class SendClipboardTileService : TileService() {
 
     override fun onStartListening() {
         super.onStartListening()
-        val online = EcosystemClipboardService.hasAuthenticatedPeer() ||
+        val target = EcosystemClipboardService.getActiveRemoteTarget(applicationContext)
+        val peerLabel = EcosystemClipboardService.connectedPeerLabel(target)
+            ?: EcosystemClipboardService.connectedPeerLabel("pc")
+        val online = peerLabel != null ||
+            EcosystemClipboardService.hasAuthenticatedPeer() ||
             MainActivity.platformChannel != null
         qsTile?.apply {
             state = if (online) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
             label = "Send Clipboard"
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                subtitle = if (online) "Tap to push" else "Open Hub"
+                subtitle = when {
+                    peerLabel != null -> "To $peerLabel"
+                    online -> "Tap to push"
+                    else -> "Offline · Tap to open"
+                }
             }
             updateTile()
         }
@@ -25,6 +33,7 @@ class SendClipboardTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
+        HapticHelper.click(this)
         EcosystemClipboardService.ensureConnected(this)
         val intent = Intent(this, MainActivity::class.java).apply {
             action = "com.ecosystem.client.TILE_SEND_CLIPBOARD"

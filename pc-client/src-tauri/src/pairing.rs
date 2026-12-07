@@ -1001,6 +1001,19 @@ impl PairingManager {
             .and_then(|peers| peers.get(device_id).map(|p| p.permissions))
     }
 
+    pub fn peer_display_name(&self, device_id: &str) -> String {
+        self.trusted_peers
+            .lock()
+            .ok()
+            .and_then(|peers| {
+                peers
+                    .get(device_id)
+                    .map(|p| p.device_name.trim().to_string())
+                    .filter(|n| !n.is_empty())
+            })
+            .unwrap_or_else(|| device_id.to_string())
+    }
+
     pub fn is_trusted(&self, device_id: &str) -> bool {
         self.trusted_peers
             .lock()

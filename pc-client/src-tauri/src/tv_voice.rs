@@ -11,6 +11,17 @@ use uuid::Uuid;
 use crate::protocol::{EcosystemEvent, WireEnvelope};
 use crate::tv_adb_bridge::{self, DeviceCommand};
 
+fn spawn_voice_task<F>(fut: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(fut);
+    } else {
+        tauri::async_runtime::spawn(fut);
+    }
+}
+
 /// 8 seconds of 16 kHz mono s16le PCM (~341 KiB base64, comfortably below 1 MiB WS cap).
 pub const MAX_VOICE_PCM_BYTES: usize = 256_000;
 pub const VOICE_SAMPLE_RATE: u32 = 16_000;
@@ -230,6 +241,18 @@ pub fn build_tv_search_plan(focused_pkg: &str, input_shown: bool, query: &str) -
         return TvSearchAction::ViewUrl {
             url: format!("https://www.youtube.com/results?search_query={}", encoded),
             package: "com.google.android.youtube.tv".to_string(),
+        };
+    }
+    if pkg.contains("vending") || pkg.contains("play") || pkg.contains("store") {
+        return TvSearchAction::ViewUrl {
+            url: format!("market://search?q={}", encoded),
+            package: "com.android.vending".to_string(),
+        };
+    }
+    if pkg.contains("amazonvideo") || pkg.contains("prime") {
+        return TvSearchAction::ViewUrl {
+            url: format!("https://app.primevideo.com/search?phrase={}", encoded),
+            package: "com.amazon.amazonvideo.livingroom".to_string(),
         };
     }
     if pkg.contains("spotify") {
@@ -518,7 +541,7 @@ impl TvVoiceManager {
             let init_label = initiator.to_string();
             let out = outbound_tx.clone();
             let adb = adb_tx.clone();
-            tokio::spawn(async move {
+            spawn_voice_task(async move {
                 mgr.run_pc_capture_task(sid, init_label, cancel_pc, stop_pc, dev, out, adb)
                     .await;
             });
@@ -1082,7 +1105,7 @@ impl TvVoiceManager {
                 let mgr_timeout = Arc::clone(self);
                 let sid_timeout = session_id.to_string();
                 let adb_timeout = adb_tx.clone();
-                tokio::spawn(async move {
+                spawn_voice_task(async move {
                     tokio::time::sleep(Duration::from_secs(10)).await;
                     let fallback = {
                         let mut g = mgr_timeout.inner.lock().expect("tv_voice mutex poisoned");
@@ -1388,6 +1411,22 @@ mod tests {
         );
 
         assert_eq!(
+            build_tv_search_plan("com.android.vending", false, "vlc media player"),
+            TvSearchAction::ViewUrl {
+                url: "market://search?q=vlc%20media%20player".into(),
+                package: "com.android.vending".into(),
+            }
+        );
+
+        assert_eq!(
+            build_tv_search_plan("com.amazon.amazonvideo.livingroom", false, "reacher"),
+            TvSearchAction::ViewUrl {
+                url: "https://app.primevideo.com/search?phrase=reacher".into(),
+                package: "com.amazon.amazonvideo.livingroom".into(),
+            }
+        );
+
+        assert_eq!(
             build_tv_search_plan("com.android.tv.launcher", false, "weather today"),
             TvSearchAction::KatnissGlobalSearch("weather today".into())
         );
@@ -1468,5 +1507,14 @@ mod tests {
         assert!(!st_auto.pc_mic_recording);
 
         mgr.stop_session("pc-1".into(), out_tx);
+    }
+
+    #[test]
+    fn spawn_voice_task_works_without_current_tokio_reactor() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn_voice_task(async move {
+            let _ = tx.send(true);
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)), Ok(true));
     }
 }

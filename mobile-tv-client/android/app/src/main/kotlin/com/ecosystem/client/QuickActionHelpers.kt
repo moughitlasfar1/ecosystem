@@ -34,10 +34,11 @@ object QuickActionHelpers {
         deviceId: String,
         timestampMs: Long,
         text: String,
-        sha256Hex: String
+        sha256Hex: String,
+        mimeType: String = "text/plain"
     ): String {
         return "{\"type\":\"clipboard_sync\",\"device_id\":\"${escapeJson(deviceId)}\"," +
-            "\"timestamp\":$timestampMs,\"mime_type\":\"text/plain\"," +
+            "\"timestamp\":$timestampMs,\"mime_type\":\"${escapeJson(mimeType)}\"," +
             "\"payload\":\"${escapeJson(text)}\",\"content_hash\":\"${escapeJson(sha256Hex)}\"}"
     }
 

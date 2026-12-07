@@ -168,7 +168,14 @@ class LocalPeerServer(
 
     private val fastLock = Any()
     private var fastSocket: Socket? = null
+    private var fastReader: java.io.BufferedReader? = null
     private var fastWriter: PrintWriter? = null
+
+    @Volatile
+    private var latestTvMediaJson: String? = null
+    @Volatile
+    private var lastTvMediaSnapshot: TvMediaSnapshot? = null
+    private var tvMediaPollerThread: Thread? = null
 
     fun start() {
         if (running) return
@@ -177,17 +184,18 @@ class LocalPeerServer(
         executor.execute { runWsServer() }
         registerMdns()
         registerVolumeObserver()
+        startTvMediaPoller()
     }
 
     fun stop() {
         running = false
         unregisterVolumeObserver()
         unregisterMdns()
+        tvMediaPollerThread?.interrupt()
+        tvMediaPollerThread = null
         try { wsServerSocket?.close() } catch (_: Exception) {}
         synchronized(fastLock) {
-            try { fastSocket?.close() } catch (_: Exception) {}
-            fastSocket = null
-            fastWriter = null
+            closeFastInputLocked()
         }
         for (c in activeClients) {
             try { c.socket.close() } catch (_: Exception) {}
@@ -249,18 +257,107 @@ class LocalPeerServer(
                 lastObservedVolumeIndex = cur
                 lastObservedMuted = muted
             }
-            val payload = QuickActionHelpers.buildTvVolumeMediaStatePayload(
-                deviceId = deviceId,
-                timestampMs = System.currentTimeMillis(),
-                volume = (cur.toFloat() / max.toFloat()).coerceIn(0f, 1f),
-                muted = muted
-            )
-            for (client in activeClients) {
-                sendEncryptedPush(client, payload)
+            val snap = lastTvMediaSnapshot
+            val volScalar = (cur.toFloat() / max.toFloat()).coerceIn(0f, 1f)
+            val payload = if (snap != null && (snap.status == "playing" || snap.title.isNotEmpty())) {
+                val updated = snap.copy(
+                    volume = volScalar,
+                    volumeIndex = cur,
+                    volumeMax = max,
+                    muted = muted
+                )
+                lastTvMediaSnapshot = updated
+                TvMediaDumpsysParser.toMediaStateJson(
+                    deviceId = deviceId,
+                    timestampMs = System.currentTimeMillis(),
+                    snap = updated
+                )
+            } else {
+                QuickActionHelpers.buildTvVolumeMediaStatePayload(
+                    deviceId = deviceId,
+                    timestampMs = System.currentTimeMillis(),
+                    volume = volScalar,
+                    muted = muted
+                )
             }
-            EcosystemClipboardService.sendRawJson(payload)
+            latestTvMediaJson = payload
+            broadcastMediaPayload(payload)
         } catch (_: Exception) {
         }
+    }
+
+    private fun isMediaCapableClient(client: ActiveClient): Boolean {
+        val caps = client.session.negotiatedCaps
+        return client.session.authenticatedDeviceId != null &&
+            client.session.activeBulkFile == null &&
+            "media_control" in caps &&
+            caps.any { it != "files.v2" }
+    }
+
+    private fun broadcastMediaPayload(payload: String) {
+        for (client in activeClients) {
+            if (isMediaCapableClient(client)) {
+                sendEncryptedPush(client, payload)
+            }
+        }
+        EcosystemClipboardService.sendRawJson(payload)
+    }
+
+    private fun startTvMediaPoller() {
+        tvMediaPollerThread?.interrupt()
+        val t = Thread {
+            var lastHash = ""
+            while (running && !Thread.currentThread().isInterrupted) {
+                try {
+                    val hasObserver = activeClients.any { isMediaCapableClient(it) } ||
+                        EcosystemClipboardService.hasAuthenticatedPeer("pc")
+                    if (hasObserver) {
+                        val reply = sendFastInputRequest("query_media", 3500)
+                        if (reply != null && reply.startsWith("MEDIA ")) {
+                            val b64 = reply.substring(6).trim()
+                            val decoded = try {
+                                String(
+                                    android.util.Base64.decode(b64, android.util.Base64.DEFAULT),
+                                    Charsets.UTF_8
+                                )
+                            } catch (_: Exception) {
+                                ""
+                            }
+                            if (decoded.isNotEmpty()) {
+                                val snap = TvMediaDumpsysParser.parse(decoded)
+                                if (snap != null) {
+                                    lastTvMediaSnapshot = snap
+                                    val signature = "${snap.packageName}|${snap.status}|${snap.title}|${snap.artist}|${snap.volumeIndex}|${snap.volumeMax}|${snap.muted}|${snap.canNext}|${snap.canPrev}"
+                                    if (signature != lastHash) {
+                                        lastHash = signature
+                                        val payload = TvMediaDumpsysParser.toMediaStateJson(
+                                            deviceId = deviceId,
+                                            timestampMs = System.currentTimeMillis(),
+                                            snap = snap
+                                        )
+                                        latestTvMediaJson = payload
+                                        broadcastMediaPayload(payload)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Thread.sleep(3000L)
+                } catch (_: InterruptedException) {
+                    break
+                } catch (_: Exception) {
+                    try {
+                        Thread.sleep(3000L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+            }
+        }
+        t.isDaemon = true
+        t.name = "EcosystemTvMediaPoller"
+        tvMediaPollerThread = t
+        t.start()
     }
 
     private fun sendEncryptedPush(client: ActiveClient, plaintextJson: String) {
@@ -282,17 +379,35 @@ class LocalPeerServer(
         }
     }
 
-    private fun persistFastInputTokenFile() {
-        try {
-            val token = security.getOrCreateFastInputToken()
-            val file = File(context.filesDir, "fast_input.token")
-            file.writeText("$token\n", Charsets.UTF_8)
-            file.setReadable(false, false)
-            file.setReadable(true, true)
-            file.setWritable(false, false)
-            file.setWritable(true, true)
-        } catch (_: Exception) {
+    internal fun hasClipboardClients(): Boolean {
+        return activeClients.any { client ->
+            client.session.authenticatedDeviceId != null &&
+                client.session.activeBulkFile == null &&
+                "clipboard" in client.session.negotiatedCaps &&
+                client.session.negotiatedCaps.any { it != "files.v2" }
         }
+    }
+
+    internal fun broadcastClipboard(rawJson: String, excludeDeviceId: String? = null): Boolean {
+        var sentAny = false
+        for (client in activeClients) {
+            val cid = client.session.authenticatedDeviceId
+            val caps = client.session.negotiatedCaps
+            if (cid != null &&
+                cid != excludeDeviceId &&
+                client.session.activeBulkFile == null &&
+                "clipboard" in caps &&
+                caps.any { it != "files.v2" }
+            ) {
+                sendEncryptedPush(client, rawJson)
+                sentAny = true
+            }
+        }
+        return sentAny
+    }
+
+    private fun persistFastInputTokenFile() {
+        FastInputClient.ensureTokenFiles(context, security)
     }
 
     private fun registerMdns() {
@@ -377,6 +492,7 @@ class LocalPeerServer(
 
             val activeClient = ActiveClient(socket, output, session)
             activeClients.add(activeClient)
+            var pushedInitialMedia = false
 
             // 1) Announce device metadata with real SHA-256 fingerprint
             val beacon = JSONObject()
@@ -388,7 +504,7 @@ class LocalPeerServer(
                 .put("ip", getLocalIpv4())
                 .put("port", WS_PORT)
                 .put("fingerprint", security.fingerprint())
-                .put("app_version", "1.7.1")
+                .put("app_version", "1.7.3")
                 .toString()
             writeWsText(output, beacon)
 
@@ -406,7 +522,7 @@ class LocalPeerServer(
                 .put("server_signature", srvSig)
                 .put("proto", JSONObject().put("major", 1).put("minor", 1))
                 .put("caps", JSONArray(defaultTvCaps))
-                .put("app_version", "1.7.1")
+                .put("app_version", "1.7.3")
             security.myCertificateJson(deviceId)?.let { challengeJson.put("device_cert", it) }
             val challenge = challengeJson.toString()
             writeWsText(output, challenge)
@@ -538,6 +654,10 @@ class LocalPeerServer(
                                     .toString()
                                 writeWsText(output, wrapped)
                             }
+                        }
+                        if (!pushedInitialMedia && isMediaCapableClient(activeClient)) {
+                            pushedInitialMedia = true
+                            latestTvMediaJson?.let { sendEncryptedPush(activeClient, it) }
                         }
                     }
                     0x8 -> break // Close
@@ -839,7 +959,7 @@ class LocalPeerServer(
             "text_input" -> {
                 val text = obj.optString("text", "")
                 if (text.isNotEmpty()) {
-                    sendToFastInput("text ${text.replace('\n', ' ')}")
+                    executor.execute { injectRemoteText(text) }
                 }
             }
 
@@ -851,12 +971,44 @@ class LocalPeerServer(
             }
 
             "clipboard_sync" -> {
+                val mime = obj.optString("mime_type", "text/plain")
                 val payload = obj.optString("payload", "")
+                val declaredHash = obj.optString("content_hash", "")
                 if (payload.isNotEmpty()) {
-                    EcosystemClipboardService.lastRemoteText = payload
-                    mainHandler.post {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("EcosystemSync", payload))
+                    val computedHash = if (declaredHash.isNotEmpty()) {
+                        declaredHash
+                    } else {
+                        EcosystemClipboardService.sha256Hex(payload.toByteArray(Charsets.UTF_8))
+                    }
+                    if (computedHash != EcosystemClipboardService.lastRemoteHash) {
+                        if (!mime.startsWith("image/")) {
+                            EcosystemClipboardService.lastRemoteText = payload
+                        }
+                        EcosystemClipboardService.lastRemoteHash = computedHash
+                        EcosystemClipboardService.lastObservedLocalClipHash = computedHash
+                        if (!mime.startsWith("image/")) {
+                            mainHandler.post {
+                                try {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("EcosystemSync", payload))
+                                } catch (_: Exception) {
+                                    executor.execute {
+                                        sendFastInputRequest(FastInputClient.encodeClipSetCommand(payload), 2000)
+                                    }
+                                }
+                            }
+                        }
+                        val relayJson = QuickActionHelpers.buildClipboardPayload(
+                            deviceId = deviceId,
+                            timestampMs = obj.optLong("timestamp", System.currentTimeMillis()),
+                            text = payload,
+                            sha256Hex = computedHash,
+                            mimeType = mime
+                        )
+                        broadcastClipboard(relayJson, excludeDeviceId = sourceDeviceId)
+                        if (!sourceDeviceId.startsWith("pc")) {
+                            EcosystemClipboardService.relayClipboardFromLocalServer(relayJson)
+                        }
                     }
                 }
             }
@@ -887,7 +1039,7 @@ class LocalPeerServer(
                 val query = obj.optString("query", "").trim()
                 val appHint = obj.optString("app_hint", "").ifBlank { null }
                 if (act == "submit" && query.isNotEmpty()) {
-                    mainHandler.post {
+                    executor.execute {
                         executeDirectVoiceSearchOnTv(query, appHint)
                     }
                 }
@@ -895,9 +1047,14 @@ class LocalPeerServer(
 
             "trust_circle_sync" -> {
                 security.applyTrustCircleSync(obj)
+                forwardToFlutter(raw)
             }
 
             "theme_sync" -> {
+                forwardToFlutter(raw)
+            }
+
+            "media_state" -> {
                 forwardToFlutter(raw)
             }
 
@@ -982,94 +1139,226 @@ class LocalPeerServer(
         audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
     }
 
-    private fun launchAppOnDevice(pkg: String) {
+    fun injectRemoteText(text: String) {
+        if (text.isEmpty()) return
+        val submitEnter = text.endsWith("\n")
+        val clean = text.trimEnd('\r', '\n')
+        if (clean.isEmpty()) {
+            if (submitEnter) sendToFastInput("key 66")
+            return
+        }
+        val isPrintableAscii = clean.all { it.code in 0x20..0x7E }
+        if (isPrintableAscii) {
+            sendToFastInput("text $clean")
+            if (submitEnter) sendToFastInput("key 66")
+            return
+        }
+        // Unicode / Arabic / emoji fallback via TV ClipboardManager + KEYCODE_PASTE (279)
+        EcosystemClipboardService.lastRemoteText = clean
+        EcosystemClipboardService.sha256Hex(clean.toByteArray(Charsets.UTF_8)).let { h ->
+            EcosystemClipboardService.lastRemoteHash = h
+            EcosystemClipboardService.lastObservedLocalClipHash = h
+        }
+        val latch = java.util.concurrent.CountDownLatch(1)
         mainHandler.post {
-            val launch = context.packageManager.getLeanbackLaunchIntentForPackage(pkg)
-                ?: context.packageManager.getLaunchIntentForPackage(pkg)
-            if (launch != null) {
-                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                try { context.startActivity(launch) } catch (_: Exception) {}
+            try {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("EcosystemText", clean))
+            } catch (_: Exception) {
+            } finally {
+                latch.countDown()
+            }
+        }
+        try {
+            latch.await(300L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            Thread.sleep(80L)
+        } catch (_: InterruptedException) {
+        }
+        sendToFastInput("key 279")
+        if (submitEnter) {
+            sendToFastInput("key 66")
+        }
+    }
+
+    internal fun launchAppOnDevice(pkg: String) {
+        executor.execute {
+            if (sendFastInputRequest("launch $pkg", 4000) == "OK") {
+                return@execute
+            }
+            mainHandler.post {
+                val launch = context.packageManager.getLeanbackLaunchIntentForPackage(pkg)
+                    ?: context.packageManager.getLaunchIntentForPackage(pkg)
+                if (launch != null) {
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    try { context.startActivity(launch) } catch (_: Exception) {}
+                }
             }
         }
     }
 
     private fun executeDirectVoiceSearchOnTv(query: String, appHint: String?) {
-        val (targetStr, targetPkg) = VoiceSearchPolicy.buildDirectTvSearchUri(appHint, query)
+        val focusReply = sendFastInputRequest("query_focus", 2500)
+        var focusedPkg: String? = null
+        var inputShown = false
+        if (focusReply != null && focusReply.startsWith("FOCUS ")) {
+            val parts = focusReply.split(' ')
+            focusedPkg = parts.getOrNull(1)?.takeIf { it.isNotBlank() && it != "none" }
+            inputShown = parts.getOrNull(2) == "1"
+        }
+
+        if (inputShown && appHint.isNullOrBlank()) {
+            injectRemoteText(query)
+            sendToFastInput("key 66")
+            return
+        }
+
+        val effectiveHint = appHint ?: focusedPkg
+        val (targetStr, targetPkg) = VoiceSearchPolicy.buildDirectTvSearchUri(effectiveHint, query)
+        val b64Query = android.util.Base64.encodeToString(
+            query.toByteArray(Charsets.UTF_8),
+            android.util.Base64.NO_WRAP
+        )
+
         if (targetPkg != null) {
-            try {
-                val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(targetStr)).apply {
-                    setPackage(targetPkg)
+            if (sendFastInputRequest("view $targetPkg $targetStr", 3500) == "OK") {
+                return
+            }
+            if (targetPkg == "com.google.android.youtube.tv" &&
+                sendFastInputRequest("search MEDIA_PLAY_FROM_SEARCH $targetPkg $b64Query", 3500) == "OK"
+            ) {
+                return
+            }
+        } else {
+            if (sendFastInputRequest("search GOOGLE_SEARCH com.google.android.katniss $b64Query", 3500) == "OK") {
+                return
+            }
+            if (sendFastInputRequest("search GLOBAL_SEARCH com.google.android.katniss $b64Query", 3500) == "OK") {
+                return
+            }
+            val (ytUri, ytPkg) = VoiceSearchPolicy.buildDirectTvSearchUri("youtube", query)
+            if (ytPkg != null && sendFastInputRequest("view $ytPkg $ytUri", 3500) == "OK") {
+                return
+            }
+        }
+
+        mainHandler.post {
+            if (targetPkg != null) {
+                try {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(targetStr)).apply {
+                        setPackage(targetPkg)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(intent)
+                    return@post
+                } catch (_: Exception) {}
+            }
+
+            val katnissIntents = listOf(
+                Intent("com.google.android.googlequicksearchbox.GOOGLE_SEARCH").apply {
+                    setPackage("com.google.android.katniss")
+                    putExtra("query", query)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                },
+                Intent("android.search.action.GLOBAL_SEARCH").apply {
+                    setPackage("com.google.android.katniss")
+                    putExtra("query", query)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-                context.startActivity(intent)
-                return
-            } catch (_: Exception) {}
-        }
-
-        val katnissIntents = listOf(
-            Intent("com.google.android.googlequicksearchbox.GOOGLE_SEARCH").apply {
-                setPackage("com.google.android.katniss")
-                putExtra("query", query)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            },
-            Intent("android.search.action.GLOBAL_SEARCH").apply {
-                setPackage("com.google.android.katniss")
-                putExtra("query", query)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            for (intent in katnissIntents) {
+                try {
+                    context.startActivity(intent)
+                    return@post
+                } catch (_: Exception) {}
             }
-        )
-        for (intent in katnissIntents) {
+
             try {
-                context.startActivity(intent)
-                return
+                val (ytUri, ytPkg) = VoiceSearchPolicy.buildDirectTvSearchUri("youtube", query)
+                val ytIntent = Intent(Intent.ACTION_VIEW, Uri.parse(ytUri)).apply {
+                    setPackage(ytPkg)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(ytIntent)
+                return@post
             } catch (_: Exception) {}
-        }
 
-        // Last-resort fallback: YouTube search deep link or FastInputDaemon typing
-        try {
-            val (ytUri, ytPkg) = VoiceSearchPolicy.buildDirectTvSearchUri("youtube", query)
-            val ytIntent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(ytUri)).apply {
-                setPackage(ytPkg)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            executor.execute {
+                injectRemoteText(query)
+                sendToFastInput("key 66")
             }
-            context.startActivity(ytIntent)
-            return
-        } catch (_: Exception) {}
+        }
+    }
 
-        sendToFastInput("text ${query.replace('\n', ' ')}")
-        sendToFastInput("key 66")
+    private fun closeFastInputLocked() {
+        try { fastReader?.close() } catch (_: Exception) {}
+        try { fastWriter?.close() } catch (_: Exception) {}
+        try { fastSocket?.close() } catch (_: Exception) {}
+        fastSocket = null
+        fastReader = null
+        fastWriter = null
+    }
+
+    private fun ensureFastInputLocked(): Pair<java.io.BufferedReader, PrintWriter> {
+        val sock = fastSocket
+        val r = fastReader
+        val w = fastWriter
+        if (sock != null && !sock.isClosed && r != null && w != null) {
+            return r to w
+        }
+        val s = Socket("127.0.0.1", FAST_INPUT_TCP_PORT)
+        s.tcpNoDelay = true
+        s.soTimeout = 1500
+        val reader = s.getInputStream().bufferedReader(Charsets.UTF_8)
+        val writer = PrintWriter(java.io.OutputStreamWriter(s.getOutputStream(), Charsets.UTF_8), true)
+        val banner = reader.readLine() ?: throw IllegalStateException("EOF")
+        if (banner.startsWith("READY_AUTH_REQUIRED")) {
+            writer.println("auth ${security.getOrCreateFastInputToken()}")
+            val authResp = reader.readLine()
+            if (authResp != "OK") {
+                throw SecurityException("FastInputDaemon auth rejected")
+            }
+        }
+        fastSocket = s
+        fastReader = reader
+        fastWriter = writer
+        return reader to writer
+    }
+
+    private fun sendFastInputRequest(command: String, timeoutMs: Int = 3000): String? {
+        synchronized(fastLock) {
+            for (attempt in 0..1) {
+                try {
+                    val (reader, writer) = ensureFastInputLocked()
+                    fastSocket?.soTimeout = timeoutMs
+                    writer.println(command)
+                    if (writer.checkError()) {
+                        throw java.io.IOException("FastInput write error")
+                    }
+                    val line = reader.readLine()
+                    fastSocket?.soTimeout = 1500
+                    if (line != null) {
+                        return line
+                    }
+                } catch (_: Exception) {
+                }
+                closeFastInputLocked()
+            }
+        }
+        return null
     }
 
     private fun sendToFastInput(command: String): Boolean {
         synchronized(fastLock) {
             for (attempt in 0..1) {
                 try {
-                    if (fastSocket == null || fastSocket!!.isClosed || fastWriter == null) {
-                        val s = Socket("127.0.0.1", FAST_INPUT_TCP_PORT)
-                        s.tcpNoDelay = true
-                        s.soTimeout = 1500
-                        val reader = s.getInputStream().bufferedReader()
-                        val writer = PrintWriter(s.getOutputStream(), true)
-                        val banner = reader.readLine() ?: throw IllegalStateException("EOF")
-                        if (banner.startsWith("READY_AUTH_REQUIRED")) {
-                            writer.println("auth ${security.getOrCreateFastInputToken()}")
-                            val authResp = reader.readLine()
-                            if (authResp != "OK") {
-                                throw SecurityException("FastInputDaemon auth rejected")
-                            }
-                        }
-                        fastSocket = s
-                        fastWriter = writer
-                    }
-                    fastWriter!!.println(command)
-                    if (!fastWriter!!.checkError()) {
+                    val (_, writer) = ensureFastInputLocked()
+                    writer.println(command)
+                    if (!writer.checkError()) {
                         return true
                     }
                 } catch (_: Exception) {
                 }
-                try { fastSocket?.close() } catch (_: Exception) {}
-                fastSocket = null
-                fastWriter = null
+                closeFastInputLocked()
             }
         }
         return false

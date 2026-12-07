@@ -33,10 +33,18 @@
         android:name="android.hardware.touchscreen"
         android:required="false" />
 
-    <!-- Android 11+ package visibility for native SpeechRecognizer service -->
+    <!-- Android 11+ package visibility for native SpeechRecognizer service and app launcher intents -->
     <queries>
         <intent>
             <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
         </intent>
     </queries>
 

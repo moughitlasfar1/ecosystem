@@ -49,6 +49,14 @@ object VoiceSearchPolicy {
                 "https://www.youtube.com/results?search_query=$encoded",
                 "com.google.android.youtube.tv"
             )
+            hint.contains("vending") || hint.contains("play") || hint.contains("store") -> Pair(
+                "market://search?q=$encoded",
+                "com.android.vending"
+            )
+            hint.contains("amazonvideo") || hint.contains("prime") -> Pair(
+                "https://app.primevideo.com/search?phrase=$encoded",
+                "com.amazon.amazonvideo.livingroom"
+            )
             hint.contains("spotify") -> Pair(
                 "spotify:search:$encoded",
                 "com.spotify.tv.android"

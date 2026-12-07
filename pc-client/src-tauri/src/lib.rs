@@ -583,12 +583,12 @@ fn control_tv_media(
 }
 
 #[tauri::command]
-fn start_tv_voice_search(
+async fn start_tv_voice_search(
     ctx: State<'_, AppContext>,
     mic_mode: Option<String>,
     language: Option<String>,
-) -> TvVoiceStatus {
-    ctx.service_state.tv_voice.start_session(
+) -> Result<TvVoiceStatus, String> {
+    Ok(ctx.service_state.tv_voice.start_session(
         ctx.device_id.clone(),
         mic_mode,
         language,
@@ -596,7 +596,7 @@ fn start_tv_voice_search(
         true,
         ctx.outbound_tx.clone(),
         ctx.service_state.adb_tx.clone(),
-    )
+    ))
 }
 
 #[tauri::command]

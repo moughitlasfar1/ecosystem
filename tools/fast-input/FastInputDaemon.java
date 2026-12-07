@@ -1,5 +1,8 @@
+import android.content.ClipData;
 import android.hardware.input.InputManager;
+import android.os.IBinder;
 import android.os.SystemClock;
+import android.util.Base64;
 import android.view.InputDevice;
 import android.view.InputEvent;
 import android.view.KeyCharacterMap;
@@ -7,8 +10,10 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.PrintWriter;
 import java.lang.reflect.Method;
@@ -17,6 +22,8 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Persistent zero-latency Android input injector (~2ms per event vs ~2000ms for `input keyevent`).
@@ -175,7 +182,326 @@ public class FastInputDaemon {
         }
     }
 
-    private static void handleLine(String line) {
+    private static boolean isValidPackage(String pkg) {
+        if (pkg == null || pkg.isEmpty() || pkg.length() > 160 || !pkg.contains(".")) {
+            return false;
+        }
+        for (int i = 0; i < pkg.length(); i++) {
+            char c = pkg.charAt(i);
+            boolean ok = (c >= 'A' && c <= 'Z') ||
+                    (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') ||
+                    c == '.' || c == '_';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    private static boolean isAllowedViewUri(String url) {
+        if (url == null || url.isEmpty() || url.length() > 2048) return false;
+        for (int i = 0; i < url.length(); i++) {
+            char c = url.charAt(i);
+            if (Character.isISOControl(c)) return false;
+        }
+        String lower = url.toLowerCase();
+        return lower.startsWith("https://") ||
+                lower.startsWith("http://") ||
+                lower.startsWith("market://") ||
+                lower.startsWith("spotify:") ||
+                lower.startsWith("stremio:") ||
+                lower.startsWith("vnd.youtube:");
+    }
+
+    private static String mapSearchAction(String key) {
+        if ("MEDIA_PLAY_FROM_SEARCH".equals(key)) {
+            return "android.media.action.MEDIA_PLAY_FROM_SEARCH";
+        }
+        if ("GOOGLE_SEARCH".equals(key)) {
+            return "com.google.android.googlequicksearchbox.GOOGLE_SEARCH";
+        }
+        if ("GLOBAL_SEARCH".equals(key)) {
+            return "android.search.action.GLOBAL_SEARCH";
+        }
+        if ("SEARCH".equals(key)) {
+            return "android.intent.action.SEARCH";
+        }
+        return null;
+    }
+
+    private static final class CmdResult {
+        final int exitCode;
+        final String output;
+        CmdResult(int exitCode, String output) {
+            this.exitCode = exitCode;
+            this.output = output;
+        }
+    }
+
+    private static CmdResult runArgv(String... argv) {
+        Process proc = null;
+        try {
+            ProcessBuilder pb = new ProcessBuilder(argv);
+            pb.redirectErrorStream(true);
+            proc = pb.start();
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int total = 0;
+            try (InputStream is = proc.getInputStream()) {
+                int n;
+                while ((n = is.read(buf)) != -1) {
+                    if (total < 512 * 1024) {
+                        int keep = Math.min(n, 512 * 1024 - total);
+                        baos.write(buf, 0, keep);
+                        total += keep;
+                    }
+                }
+            }
+            int code = proc.waitFor();
+            return new CmdResult(code, new String(baos.toByteArray(), StandardCharsets.UTF_8));
+        } catch (Throwable t) {
+            return new CmdResult(-1, t.toString());
+        } finally {
+            if (proc != null) {
+                try { proc.destroy(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static boolean handleLaunchCommand(String pkg) {
+        if (!isValidPackage(pkg)) return false;
+        CmdResult r1 = runArgv("monkey", "-p", pkg, "-c", "android.intent.category.LEANBACK_LAUNCHER", "1");
+        if (r1.exitCode == 0) return true;
+        CmdResult r2 = runArgv("monkey", "-p", pkg, "1");
+        return r2.exitCode == 0;
+    }
+
+    private static boolean handleViewCommand(String pkg, String url) {
+        if (!isValidPackage(pkg) || !isAllowedViewUri(url)) return false;
+        CmdResult res = runArgv("am", "start", "-a", "android.intent.action.VIEW", "-d", url, "-p", pkg);
+        return res.exitCode == 0 && !res.output.contains("Error: Activity") && !res.output.contains("Error:");
+    }
+
+    private static boolean handleSearchCommand(String actionKey, String pkg, String b64Query) {
+        String intentAction = mapSearchAction(actionKey);
+        if (intentAction == null || !isValidPackage(pkg) || b64Query == null || b64Query.isEmpty()) {
+            return false;
+        }
+        String query;
+        try {
+            byte[] decoded = Base64.decode(b64Query, Base64.DEFAULT);
+            String raw = new String(decoded, StandardCharsets.UTF_8);
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < raw.length(); i++) {
+                char c = raw.charAt(i);
+                sb.append(Character.isISOControl(c) ? ' ' : c);
+            }
+            query = sb.toString().trim();
+        } catch (Throwable t) {
+            return false;
+        }
+        if (query.isEmpty()) return false;
+        CmdResult res = runArgv("am", "start", "-a", intentAction, "--es", "query", query, "-p", pkg);
+        return res.exitCode == 0 && !res.output.contains("Error: Activity") && !res.output.contains("Error:");
+    }
+
+    private static final Pattern FOCUS_PKG_PATTERN = Pattern.compile("([A-Za-z0-9._]+)\\/");
+
+    private static String handleQueryFocus() {
+        String pkg = "none";
+        CmdResult win = runArgv("dumpsys", "window");
+        if (win.output != null) {
+            String[] lines = win.output.split("\n");
+            for (String l : lines) {
+                if (l.contains("mCurrentFocus=") || l.contains("mFocusedApp=")) {
+                    Matcher m = FOCUS_PKG_PATTERN.matcher(l);
+                    if (m.find()) {
+                        String candidate = m.group(1);
+                        if (isValidPackage(candidate)) {
+                            pkg = candidate;
+                            if (l.contains("mCurrentFocus=")) break;
+                        }
+                    }
+                }
+            }
+        }
+        String inputShown = "0";
+        CmdResult ime = runArgv("dumpsys", "input_method");
+        if (ime.output != null && ime.output.contains("mInputShown=true")) {
+            inputShown = "1";
+        }
+        return "FOCUS " + pkg + " " + inputShown;
+    }
+
+    private static String handleQueryMedia() {
+        StringBuilder compact = new StringBuilder();
+        CmdResult mediaRes = runArgv("dumpsys", "media_session");
+        if (mediaRes.output != null) {
+            boolean inStack = false;
+            for (String raw : mediaRes.output.split("\n")) {
+                String trimmed = raw.trim();
+                if (trimmed.startsWith("Sessions Stack")) {
+                    inStack = true;
+                    compact.append(raw).append('\n');
+                    continue;
+                }
+                if (!inStack) continue;
+                if (!raw.isEmpty() && !raw.startsWith(" ") && !raw.startsWith("\t")) {
+                    break;
+                }
+                if (trimmed.startsWith("package=") ||
+                        trimmed.startsWith("active=") ||
+                        trimmed.startsWith("state=PlaybackState") ||
+                        trimmed.startsWith("metadata:") ||
+                        trimmed.startsWith("Sessions Stack")) {
+                    compact.append(raw).append('\n');
+                }
+            }
+        }
+        compact.append("===ECOSYSTEM_AUDIO===\n");
+        CmdResult audioRes = runArgv("dumpsys", "audio");
+        if (audioRes.output != null) {
+            boolean inMusic = false;
+            int count = 0;
+            for (String raw : audioRes.output.split("\n")) {
+                if (raw.contains("STREAM_MUSIC:")) {
+                    inMusic = true;
+                }
+                if (inMusic) {
+                    compact.append(raw).append('\n');
+                    count++;
+                    if (count >= 12) break;
+                }
+            }
+        }
+        String b64 = Base64.encodeToString(
+                compact.toString().getBytes(StandardCharsets.UTF_8),
+                Base64.NO_WRAP
+        );
+        return "MEDIA " + b64;
+    }
+
+    private static Object clipboardService;
+    private static Method getPrimaryClipMethod;
+    private static Method setPrimaryClipMethod;
+
+    private static synchronized boolean initClipboard() {
+        if (clipboardService != null) return true;
+        try {
+            Class<?> smCls = Class.forName("android.os.ServiceManager");
+            Method getService = smCls.getMethod("getService", String.class);
+            IBinder binder = (IBinder) getService.invoke(null, "clipboard");
+            if (binder == null) return false;
+            Class<?> stubCls = Class.forName("android.content.IClipboard$Stub");
+            Method asInterface = stubCls.getMethod("asInterface", IBinder.class);
+            clipboardService = asInterface.invoke(null, binder);
+            return clipboardService != null;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static Object[] buildClipboardArgs(Method m, ClipData clipToSet) {
+        Class<?>[] params = m.getParameterTypes();
+        Object[] args = new Object[params.length];
+        boolean usedString = false;
+        for (int i = 0; i < params.length; i++) {
+            Class<?> p = params[i];
+            if (p == ClipData.class) {
+                if (clipToSet == null) return null;
+                args[i] = clipToSet;
+            } else if (p == String.class) {
+                args[i] = usedString ? null : "com.android.shell";
+                usedString = true;
+            } else if (p == int.class || p == Integer.class) {
+                args[i] = 0;
+            } else if (p == boolean.class || p == Boolean.class) {
+                args[i] = false;
+            } else {
+                return null;
+            }
+        }
+        return args;
+    }
+
+    private static synchronized String handleClipGet() {
+        if (!initClipboard()) return "CLIP ";
+        Method cached = getPrimaryClipMethod;
+        if (cached != null) {
+            try {
+                Object[] args = buildClipboardArgs(cached, null);
+                if (args != null) {
+                    ClipData clip = (ClipData) cached.invoke(clipboardService, args);
+                    return encodeClipDataReply(clip);
+                }
+            } catch (Throwable ignored) {
+                getPrimaryClipMethod = null;
+            }
+        }
+        for (Method m : clipboardService.getClass().getMethods()) {
+            if (!"getPrimaryClip".equals(m.getName()) || m.getReturnType() != ClipData.class) {
+                continue;
+            }
+            Object[] args = buildClipboardArgs(m, null);
+            if (args == null) continue;
+            try {
+                ClipData clip = (ClipData) m.invoke(clipboardService, args);
+                getPrimaryClipMethod = m;
+                return encodeClipDataReply(clip);
+            } catch (Throwable ignored) {
+            }
+        }
+        return "CLIP ";
+    }
+
+    private static String encodeClipDataReply(ClipData clip) {
+        if (clip == null || clip.getItemCount() <= 0) return "CLIP ";
+        ClipData.Item item = clip.getItemAt(0);
+        CharSequence cs = item != null ? item.getText() : null;
+        if (cs == null || cs.length() == 0) return "CLIP ";
+        String s = cs.toString();
+        if (s.length() > 262144) s = s.substring(0, 262144);
+        byte[] utf8 = s.getBytes(StandardCharsets.UTF_8);
+        return "CLIP " + Base64.encodeToString(utf8, Base64.NO_WRAP);
+    }
+
+    private static synchronized boolean handleClipSet(String b64) {
+        if (b64 == null || b64.isEmpty() || !initClipboard()) return false;
+        String text;
+        try {
+            byte[] decoded = Base64.decode(b64, Base64.DEFAULT);
+            text = new String(decoded, StandardCharsets.UTF_8);
+        } catch (Throwable t) {
+            return false;
+        }
+        if (text.isEmpty()) return false;
+        ClipData clip = ClipData.newPlainText("EcosystemSync", text);
+        Method cached = setPrimaryClipMethod;
+        if (cached != null) {
+            try {
+                Object[] args = buildClipboardArgs(cached, clip);
+                if (args != null) {
+                    cached.invoke(clipboardService, args);
+                    return true;
+                }
+            } catch (Throwable ignored) {
+                setPrimaryClipMethod = null;
+            }
+        }
+        for (Method m : clipboardService.getClass().getMethods()) {
+            if (!"setPrimaryClip".equals(m.getName())) continue;
+            Object[] args = buildClipboardArgs(m, clip);
+            if (args == null) continue;
+            try {
+                m.invoke(clipboardService, args);
+                setPrimaryClipMethod = m;
+                return true;
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    private static void handleLine(String line, PrintWriter replyWriter) {
         if (line == null || line.isEmpty()) return;
         try {
             if (line.startsWith("key ")) {
@@ -196,9 +522,35 @@ public class FastInputDaemon {
                 }
             } else if (line.startsWith("text ")) {
                 sendText(line.substring(5));
+            } else if (line.startsWith("launch ")) {
+                boolean ok = handleLaunchCommand(line.substring(7).trim());
+                if (replyWriter != null) replyWriter.println(ok ? "OK" : "ERR");
+            } else if (line.startsWith("view ")) {
+                String[] p = line.substring(5).trim().split("\\s+", 2);
+                boolean ok = p.length == 2 && handleViewCommand(p[0], p[1]);
+                if (replyWriter != null) replyWriter.println(ok ? "OK" : "ERR");
+            } else if (line.startsWith("search ")) {
+                String[] p = line.substring(7).trim().split("\\s+", 3);
+                boolean ok = p.length == 3 && handleSearchCommand(p[0], p[1], p[2]);
+                if (replyWriter != null) replyWriter.println(ok ? "OK" : "ERR");
+            } else if ("query_focus".equals(line.trim())) {
+                String out = handleQueryFocus();
+                if (replyWriter != null) replyWriter.println(out);
+            } else if ("query_media".equals(line.trim())) {
+                String out = handleQueryMedia();
+                if (replyWriter != null) replyWriter.println(out);
+            } else if ("clip_get".equals(line.trim())) {
+                String out = handleClipGet();
+                if (replyWriter != null) replyWriter.println(out);
+            } else if (line.startsWith("clip_set ")) {
+                boolean ok = handleClipSet(line.substring(9).trim());
+                if (replyWriter != null) replyWriter.println(ok ? "OK" : "ERR");
             }
         } catch (Throwable t) {
             System.err.println("cmd error: " + t);
+            if (replyWriter != null && (line.startsWith("launch ") || line.startsWith("view ") || line.startsWith("search ") || line.startsWith("clip_set "))) {
+                replyWriter.println("ERR");
+            }
         }
     }
 
@@ -250,7 +602,7 @@ public class FastInputDaemon {
 
                     String line;
                     while ((line = br.readLine()) != null) {
-                        handleLine(line);
+                        handleLine(line, pw);
                     }
                 } catch (Throwable ignored) {
                 }
@@ -279,7 +631,7 @@ public class FastInputDaemon {
         BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
         String line;
         while ((line = reader.readLine()) != null) {
-            handleLine(line);
+            handleLine(line, null);
         }
     }
 }

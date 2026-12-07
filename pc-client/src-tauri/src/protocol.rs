@@ -130,7 +130,11 @@ pub enum EcosystemEvent {
     },
 
     #[serde(rename = "text_input")]
-    TextInput { text: String },
+    TextInput {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+    },
 
     #[serde(rename = "clipboard_sync")]
     ClipboardSync {

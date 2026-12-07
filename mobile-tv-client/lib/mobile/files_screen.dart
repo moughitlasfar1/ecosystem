@@ -112,11 +112,13 @@ class _FilesScreenState extends State<FilesScreen> {
       final path = picked['path'] as String?;
       if (path == null || path.isEmpty) return;
 
-      setState(() => _bannerMsg = 'Encrypting & streaming ${picked['filename']}...');
+      final displayName = picked['filename'] as String?;
+      setState(() => _bannerMsg = 'Encrypting & streaming ${displayName ?? path}...');
       final job = await svc.sendFile(
         controlWs: ws,
         peer: peer,
         file: File(path),
+        displayName: displayName,
       );
       if (job.status == TransferJobStatus.completed) {
         await widget.platformBridge.deleteCachedShareFile(path);

@@ -70,11 +70,15 @@ class TransferService {
     required EcosystemWsClient controlWs,
     required DiscoveredPeer peer,
     required File file,
+    String? displayName,
   }) async {
     final size = await file.length();
-    final name = file.uri.pathSegments.isNotEmpty
-        ? file.uri.pathSegments.last
-        : 'file.bin';
+    final trimmedDisplay = displayName?.trim();
+    final name = (trimmedDisplay != null && trimmedDisplay.isNotEmpty)
+        ? trimmedDisplay
+        : (file.uri.pathSegments.isNotEmpty
+            ? file.uri.pathSegments.last
+            : 'file.bin');
     final job = TransferJob(
       transferId: _uuid.v4(),
       filePath: file.path,
@@ -174,10 +178,14 @@ class TransferService {
         ),
       );
 
-      final offset = await offerCompleter.future.timeout(
-        const Duration(seconds: 50),
-      );
-      await sub.cancel();
+      final int offset;
+      try {
+        offset = await offerCompleter.future.timeout(
+          const Duration(seconds: 50),
+        );
+      } finally {
+        await sub.cancel();
+      }
 
       job.bytesTransferred = offset;
       job.status = TransferJobStatus.active;
@@ -204,14 +212,27 @@ class TransferService {
 
     final iterator = StreamIterator(ws.stream);
     try {
-      // Read beacon + auth_challenge
-      if (!await iterator.moveNext()) throw StateError('Bulk socket closed early');
-      if (!await iterator.moveNext()) throw StateError('Missing auth_challenge');
-      final chMsg = EcosystemMessage.fromJson(
-        jsonDecode(iterator.current as String) as Map<String, dynamic>,
-      );
-      if (chMsg.type != 'auth_challenge') {
-        throw StateError('Expected auth_challenge, got ${chMsg.type}');
+      // Read until auth_challenge (skipping discovery_beacon)
+      EcosystemMessage? chMsg;
+      for (var i = 0; i < 6; i++) {
+        if (!await iterator.moveNext()) {
+          throw StateError('Bulk socket closed before auth_challenge');
+        }
+        final raw = iterator.current;
+        if (raw is! String) continue;
+        final candidate = EcosystemMessage.fromJson(
+          jsonDecode(raw) as Map<String, dynamic>,
+        );
+        if (candidate.type == 'auth_challenge') {
+          chMsg = candidate;
+          break;
+        }
+        if (candidate.type == 'error') {
+          throw StateError('${candidate.fields['code']}: ${candidate.fields['message']}');
+        }
+      }
+      if (chMsg == null) {
+        throw StateError('Missing auth_challenge on bulk socket');
       }
 
       final srvNonce = base64Decode(chMsg.fields['nonce'] as String);
@@ -241,9 +262,10 @@ class TransferService {
         throw StateError('Bulk server identity key mismatch');
       }
 
+      const bulkCaps = ['files.v2'];
       final cliHelloHash = await SecureChannelDart.helloCapsHash(
         ProtocolVersion.current,
-        kDefaultClientCaps,
+        bulkCaps,
       );
       final (sec, cliEphB64, cliNonceB64) =
           await SecureChannelDart.establishClientChannel(
@@ -261,7 +283,7 @@ class TransferService {
           ephemeralPubkey: cliEphB64,
           clientNonce: cliNonceB64,
           proto: ProtocolVersion.current,
-          caps: kDefaultClientCaps,
+          caps: bulkCaps,
         ).encode(),
       );
 
@@ -276,18 +298,66 @@ class TransferService {
         );
       }
 
-      Future<EcosystemMessage> recvEnc() async {
-        if (!await iterator.moveNext()) {
-          throw StateError('Bulk socket closed while awaiting reply');
+      const ignoredPushTypes = <String>{
+        'media_state',
+        'trust_circle_sync',
+        'theme_sync',
+        'clipboard_sync',
+        'device_telemetry',
+        'transfer_progress',
+        'notification_mirror',
+        'handoff_activity',
+        'discovery_beacon',
+      };
+
+      Future<EcosystemMessage> recvEncryptedUntil(
+        Set<String> expectedTypes, {
+        String? transferId,
+      }) async {
+        final deadline = DateTime.now().add(const Duration(seconds: 45));
+        while (DateTime.now().isBefore(deadline)) {
+          final remaining = deadline.difference(DateTime.now());
+          final hasNext = await iterator.moveNext().timeout(remaining);
+          if (!hasNext) {
+            throw StateError('Bulk socket closed while awaiting $expectedTypes');
+          }
+          final rawFrame = iterator.current;
+          if (rawFrame is! String) continue;
+          final outer = EcosystemMessage.fromJson(
+            jsonDecode(rawFrame) as Map<String, dynamic>,
+          );
+          if (outer.type != 'encrypted_frame') {
+            if (outer.type == 'error') {
+              throw StateError('${outer.fields['code']}: ${outer.fields['message']}');
+            }
+            continue;
+          }
+          final pt = await sec.decryptText(
+            (outer.fields['counter'] as num).toInt(),
+            outer.fields['ciphertext'] as String,
+          );
+          final msg = EcosystemMessage.fromJson(jsonDecode(pt) as Map<String, dynamic>);
+          if (expectedTypes.contains(msg.type)) {
+            if (transferId != null &&
+                msg.fields['transfer_id'] != null &&
+                msg.fields['transfer_id'] != transferId) {
+              continue;
+            }
+            return msg;
+          }
+          if (msg.type == 'transfer_reject') {
+            throw StateError(
+              (msg.fields['reason'] as String?) ?? 'Bulk transfer rejected',
+            );
+          }
+          if (msg.type == 'error') {
+            throw StateError('${msg.fields['code']}: ${msg.fields['message']}');
+          }
+          if (ignoredPushTypes.contains(msg.type)) {
+            continue;
+          }
         }
-        final outer = EcosystemMessage.fromJson(
-          jsonDecode(iterator.current as String) as Map<String, dynamic>,
-        );
-        final pt = await sec.decryptText(
-          (outer.fields['counter'] as num).toInt(),
-          outer.fields['ciphertext'] as String,
-        );
-        return EcosystemMessage.fromJson(jsonDecode(pt) as Map<String, dynamic>);
+        throw TimeoutException('Timed out awaiting $expectedTypes on bulk socket');
       }
 
       // Mutual auth
@@ -295,7 +365,7 @@ class TransferService {
       await sendEnc(
         EcosystemMessage.authResponse(deviceId: deviceId, signature: sig),
       );
-      final authRes = await recvEnc();
+      final authRes = await recvEncryptedUntil({'auth_result'});
       if (authRes.type != 'auth_result' || authRes.fields['authenticated'] != true) {
         throw StateError('Bulk authentication failed');
       }
@@ -309,7 +379,10 @@ class TransferService {
           offset: offset,
         ),
       );
-      final openReply = await recvEnc();
+      final openReply = await recvEncryptedUntil(
+        {'transfer_accept'},
+        transferId: job.transferId,
+      );
       if (openReply.type != 'transfer_accept') {
         throw StateError('Bulk open rejected: ${openReply.fields}');
       }
@@ -367,7 +440,10 @@ class TransferService {
             sha256: shaHex,
           ),
         );
-        final doneReply = await recvEnc();
+        final doneReply = await recvEncryptedUntil(
+          {'transfer_done'},
+          transferId: job.transferId,
+        );
         if (doneReply.type == 'transfer_done') {
           job.status = TransferJobStatus.completed;
           job.bytesTransferred = job.totalBytes;

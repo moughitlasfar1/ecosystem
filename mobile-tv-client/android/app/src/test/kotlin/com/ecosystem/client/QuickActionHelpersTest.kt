@@ -28,8 +28,35 @@ class QuickActionHelpersTest {
             sha256Hex = "abcd1234"
         )
         assertTrue(raw.contains("\"type\":\"clipboard_sync\""))
+        assertTrue(raw.contains("\"mime_type\":\"text/plain\""))
         assertTrue(raw.contains("\"payload\":\"hello\\tworld\""))
         assertTrue(raw.contains("\"content_hash\":\"abcd1234\""))
+    }
+
+    @Test
+    fun buildClipboardPayload_reStampsDeviceIdAndMimeTypeForRelay() {
+        val textRelay = QuickActionHelpers.buildClipboardPayload(
+            deviceId = "phone-relay-1",
+            timestampMs = 1700000002000L,
+            text = "relayed\"quote\nline",
+            sha256Hex = "deadbeef",
+            mimeType = "text/plain"
+        )
+        assertTrue(textRelay.contains("\"device_id\":\"phone-relay-1\""))
+        assertTrue(textRelay.contains("\"mime_type\":\"text/plain\""))
+        assertTrue(textRelay.contains("\"payload\":\"relayed\\\"quote\\nline\""))
+
+        val imageRelay = QuickActionHelpers.buildClipboardPayload(
+            deviceId = "phone-relay-1",
+            timestampMs = 1700000003000L,
+            text = "iVBORw0KGgo=",
+            sha256Hex = "cafe1234",
+            mimeType = "image/png"
+        )
+        assertTrue(imageRelay.contains("\"device_id\":\"phone-relay-1\""))
+        assertTrue(imageRelay.contains("\"mime_type\":\"image/png\""))
+        assertTrue(imageRelay.contains("\"payload\":\"iVBORw0KGgo=\""))
+        assertTrue(imageRelay.contains("\"content_hash\":\"cafe1234\""))
     }
 
     @Test

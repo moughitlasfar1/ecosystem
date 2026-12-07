@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ashpd::desktop::remote_desktop::{DeviceType, RemoteDesktop};
@@ -10,6 +11,50 @@ use ashpd::desktop::PersistMode;
 use reis::ei;
 use reis::handshake::HandshakeResp;
 use reis::PendingRequestResult;
+
+const RESTORE_TOKEN_FILE: &str = "wayland_restore_token";
+
+fn restore_token_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("ecosystem-pc").join(RESTORE_TOKEN_FILE))
+}
+
+fn load_restore_token_from(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn save_restore_token_to(path: &Path, token: &str) -> Result<(), String> {
+    let clean = token.trim();
+    if clean.is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create portal config dir: {}", e))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    std::fs::write(path, format!("{}\n", clean))
+        .map_err(|e| format!("Failed to persist Wayland restore token: {}", e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Failed to tighten permissions on restore token: {}", e))?;
+    }
+    Ok(())
+}
 
 // Linux evdev button codes (/usr/include/linux/input-event-codes.h)
 pub const BTN_LEFT: u32 = 0x110;
@@ -132,6 +177,29 @@ impl WaylandEiDriver {
     }
 
     async fn open_portal_eis_stream() -> Result<UnixStream, String> {
+        let token_path = restore_token_path();
+        let saved_token = token_path.as_deref().and_then(load_restore_token_from);
+
+        match Self::open_portal_eis_stream_once(saved_token.as_deref(), token_path.as_deref()).await {
+            Ok(stream) => Ok(stream),
+            Err(first_err) if saved_token.is_some() => {
+                if let Some(ref p) = token_path {
+                    let _ = std::fs::remove_file(p);
+                }
+                eprintln!(
+                    "[Ecosystem][WaylandEI] Saved portal restore token failed ({}); requesting fresh approval",
+                    first_err
+                );
+                Self::open_portal_eis_stream_once(None, token_path.as_deref()).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn open_portal_eis_stream_once(
+        restore_token: Option<&str>,
+        token_path: Option<&Path>,
+    ) -> Result<UnixStream, String> {
         let proxy = RemoteDesktop::new()
             .await
             .map_err(|e| format!("RemoteDesktop portal unavailable: {}", e))?;
@@ -143,15 +211,33 @@ impl WaylandEiDriver {
             .select_devices(
                 &session,
                 DeviceType::Pointer | DeviceType::Keyboard,
-                None,
+                restore_token,
                 PersistMode::ExplicitlyRevoked,
             )
             .await
             .map_err(|e| format!("select_devices failed: {}", e))?;
-        proxy
+        let response = proxy
             .start(&session, None)
             .await
             .map_err(|e| format!("portal start/approval failed: {}", e))?;
+        let selected = response
+            .response()
+            .map_err(|e| format!("portal start response failed: {}", e))?;
+        if let Some(new_token) = selected.restore_token().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(p) = token_path {
+                if let Err(err) = save_restore_token_to(p, new_token) {
+                    eprintln!("[Ecosystem][WaylandEI] {}", err);
+                } else {
+                    println!(
+                        "[Ecosystem][WaylandEI] Saved persistent KDE/Wayland remote-control restore token"
+                    );
+                }
+            }
+        } else {
+            println!(
+                "[Ecosystem][WaylandEI] Portal approved session without a restore_token (enable 'Allow restoring on future sessions' in KDE dialog to persist across restarts)"
+            );
+        }
         let fd = proxy
             .connect_to_eis(&session)
             .await
@@ -474,4 +560,35 @@ fn char_to_evdev(c: char) -> Option<(u32, bool)> {
         '`' => (41, false), '~' => (41, true),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn restore_token_roundtrip_and_permissions() {
+        let dir = std::env::temp_dir().join(format!(
+            "ecosystem_wayland_token_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let token_path = dir.join("ecosystem-pc").join(RESTORE_TOKEN_FILE);
+        assert_eq!(load_restore_token_from(&token_path), None);
+
+        save_restore_token_to(&token_path, "  kde-token-abc123  ").expect("save token");
+        assert_eq!(
+            load_restore_token_from(&token_path).as_deref(),
+            Some("kde-token-abc123")
+        );
+
+        let mode = std::fs::metadata(&token_path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

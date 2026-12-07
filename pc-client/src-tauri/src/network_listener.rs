@@ -870,6 +870,8 @@ struct ConnectionAuth {
     counted_connected: bool,
     skip_circle_syncs: usize,
     skip_theme_syncs: usize,
+    skip_clipboard_syncs: usize,
+    skip_text_inputs: usize,
     session_token: Option<String>,
     pre_auth_permit: Option<OwnedSemaphorePermit>,
     bulk_upload: Option<ActiveBulkUpload>,
@@ -903,6 +905,8 @@ impl ConnectionAuth {
                 counted_connected: false,
                 skip_circle_syncs: 0,
                 skip_theme_syncs: 0,
+                skip_clipboard_syncs: 0,
+                skip_text_inputs: 0,
                 session_token: None,
                 pre_auth_permit,
                 bulk_upload: None,
@@ -1760,7 +1764,7 @@ async fn handle_connection(
                                                 ws_write.send(Message::Text(wrapped)).await?;
                                             }
                                         }
-                                        if push_media_snapshot {
+                                        if push_media_snapshot && auth.has_cap("media_control") {
                                             let ch = auth.channel.as_mut().unwrap();
                                             if let Some(pc_info) = state.current_media() {
                                                 let env = WireEnvelope::new(
@@ -1859,28 +1863,58 @@ async fn handle_connection(
                             break;
                         }
                         if let Ok(serialized) = outbound {
-                            let allow = if serialized.contains("\"clipboard_sync\"") {
-                                state
-                                    .pairing
-                                    .peer_permissions(authed_id)
-                                    .map(|p| p.clipboard)
-                                    .unwrap_or(false)
-                            } else if serialized.contains("\"trust_circle_sync\"") {
-                                if auth.skip_circle_syncs > 0 {
-                                    auth.skip_circle_syncs -= 1;
-                                    false
-                                } else {
-                                    auth.has_cap("trust_circle")
-                                }
-                            } else if serialized.contains("\"theme_sync\"") {
-                                if auth.skip_theme_syncs > 0 {
-                                    auth.skip_theme_syncs -= 1;
-                                    false
-                                } else {
-                                    true
-                                }
+                            let is_bulk_only = !auth.negotiated_caps.is_empty()
+                                && auth.negotiated_caps.iter().all(|c| c == "files.v2");
+                            let msg_type = serde_json::from_str::<serde_json::Value>(&serialized)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("type")
+                                        .and_then(|t| t.as_str())
+                                        .map(|s| s.to_string())
+                                });
+                            let allow = if is_bulk_only {
+                                false
                             } else {
-                                true
+                                match msg_type.as_deref() {
+                                    Some("clipboard_sync") => {
+                                        if auth.skip_clipboard_syncs > 0 {
+                                            auth.skip_clipboard_syncs -= 1;
+                                            false
+                                        } else {
+                                            state
+                                                .pairing
+                                                .peer_permissions(authed_id)
+                                                .map(|p| p.clipboard)
+                                                .unwrap_or(false)
+                                        }
+                                    }
+                                    Some("trust_circle_sync") => {
+                                        if auth.skip_circle_syncs > 0 {
+                                            auth.skip_circle_syncs -= 1;
+                                            false
+                                        } else {
+                                            auth.has_cap("trust_circle")
+                                        }
+                                    }
+                                    Some("theme_sync") => {
+                                        if auth.skip_theme_syncs > 0 {
+                                            auth.skip_theme_syncs -= 1;
+                                            false
+                                        } else {
+                                            auth.has_cap("theme_sync") || auth.has_cap("input")
+                                        }
+                                    }
+                                    Some("media_state") => auth.has_cap("media_control"),
+                                    Some("text_input") => {
+                                        if auth.skip_text_inputs > 0 {
+                                            auth.skip_text_inputs -= 1;
+                                            false
+                                        } else {
+                                            auth.has_cap("input")
+                                        }
+                                    }
+                                    _ => true,
+                                }
                             };
                             if allow {
                                 if let Some(ch) = auth.channel.as_mut() {
@@ -2423,8 +2457,21 @@ async fn process_envelope_async(
                     let _ = state.input_tx.send(InputCommand::MouseScroll { dx, dy });
                 }
 
-                EcosystemEvent::TextInput { text } => {
-                    let _ = state.input_tx.send(InputCommand::TextInput { text });
+                EcosystemEvent::TextInput { text, target } => {
+                    if target.as_deref() == Some("tv") {
+                        if text.is_ascii()
+                            && tv_adb_bridge::find_serial_for_target(DeviceTarget::Tv).is_some()
+                        {
+                            let _ = state.adb_tx.send(DeviceCommand::Text {
+                                target: DeviceTarget::Tv,
+                                text,
+                            });
+                        } else if state.outbound_tx.send(raw_json.to_string()).is_ok() {
+                            auth.skip_text_inputs += 1;
+                        }
+                    } else {
+                        let _ = state.input_tx.send(InputCommand::TextInput { text });
+                    }
                 }
 
                 EcosystemEvent::ClipboardSync {
@@ -2448,6 +2495,9 @@ async fn process_envelope_async(
                         &payload,
                         Some(&computed_hash),
                     );
+                    if state.outbound_tx.send(raw_json.to_string()).is_ok() {
+                        auth.skip_clipboard_syncs += 1;
+                    }
                 }
 
                 EcosystemEvent::KeyAction { key, long_press } => {
@@ -2466,7 +2516,10 @@ async fn process_envelope_async(
                             };
                             let _ = state.adb_tx.send(cmd);
                         }
-                        if key.starts_with("Volume") || key.starts_with("Media") {
+                        if key.starts_with("Volume")
+                            || key.starts_with("Media")
+                            || key == "DpadCenter"
+                        {
                             state.tv_media_refresh.notify_one();
                         }
                         let _ = state.outbound_tx.send(raw_json.to_string());
@@ -2481,6 +2534,7 @@ async fn process_envelope_async(
                         target: DeviceTarget::Tv,
                         package_name,
                     });
+                    state.tv_media_refresh.notify_one();
                     let _ = state.outbound_tx.send(raw_json.to_string());
                 }
 
@@ -3017,6 +3071,23 @@ async fn process_envelope_async(
                         require_prompt,
                     ) {
                         Ok((offset, Some(rx))) => {
+                            let peer_label = state.pairing.peer_display_name(&source_device_id);
+                            let display_name = crate::transfer::sanitize_filename(&name);
+                            println!(
+                                "[Ecosystem][Transfer] Prompting user on PC for '{}' ({} bytes) from {}",
+                                display_name, size, peer_label
+                            );
+                            let _notify_guard = if state.native_notify {
+                                Some(desktop_notify::notify_transfer_offer(
+                                    transfer_id.clone(),
+                                    peer_label,
+                                    display_name,
+                                    size,
+                                    Arc::clone(&state.transfers),
+                                ))
+                            } else {
+                                None
+                            };
                             let approved = matches!(
                                 tokio::time::timeout(Duration::from_secs(45), rx).await,
                                 Ok(Ok(true))
@@ -4217,6 +4288,375 @@ mod tests {
         assert_eq!(stored.seed, 4287737380);
         assert_eq!(stored.mode, "dark");
         assert_eq!(stored.source_device_id, "phone-th");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bulk_file_transfer_succeeds_while_media_state_active() {
+        let (state, _input_rx, _adb_rx, dir) = test_state();
+        state.pairing.set_require_confirmation(false);
+        if let Ok(mut guard) = state.current_media.lock() {
+            *guard = Some(MediaStateInfo {
+                player: "firefox".into(),
+                status: "playing".into(),
+                title: "Active Video".into(),
+                artist: Some("Channel".into()),
+                album: None,
+                volume: Some(0.8),
+                muted: Some(false),
+                can_next: true,
+                can_prev: true,
+            });
+        }
+        if let Ok(mut guard) = state.tv_media.lock() {
+            *guard = Some(TvMediaStateInfo {
+                target: "tv".into(),
+                player: "YouTube".into(),
+                package_name: Some("com.google.android.youtube.tv".into()),
+                status: "paused".into(),
+                title: "TV Video".into(),
+                artist: None,
+                album: None,
+                volume: Some(0.3),
+                volume_index: Some(30),
+                volume_max: Some(100),
+                muted: false,
+                position_ms: Some(1000),
+                can_next: true,
+                can_prev: true,
+            });
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            loop {
+                if let Ok((stream, peer_addr)) = listener.accept().await {
+                    let st = Arc::clone(&server_state);
+                    tokio::spawn(async move {
+                        let _ = handle_connection(stream, peer_addr, st, None).await;
+                    });
+                }
+            }
+        });
+
+        let pin = state.pairing.enable_pairing_mode(120);
+        let client_key = SigningKey::generate(&mut OsRng);
+        let pub_b64 = BASE64.encode(client_key.verifying_key().to_bytes());
+        let (mut ctrl_ws, _) = connect_async(format!("ws://{}/", addr)).await.unwrap();
+        let mut ctrl_ch = client_handshake_v11(
+            &mut ctrl_ws,
+            "phone-media-xfer",
+            vec!["input".into(), "files.v2".into(), "media_control".into()],
+        )
+        .await;
+        let pair_req = WireEnvelope::new(
+            "phone-media-xfer",
+            EcosystemEvent::PairRequest {
+                pin,
+                device_name: "Pixel".into(),
+                device_type: "phone".into(),
+                public_key: pub_b64,
+                signature: BASE64.encode(client_key.sign(ctrl_ch.channel_binding()).to_bytes()),
+            },
+        );
+        send_enc(&mut ctrl_ws, &mut ctrl_ch, &pair_req).await;
+        let pair_resp = recv_enc(&mut ctrl_ws, &mut ctrl_ch).await;
+        assert!(matches!(
+            pair_resp.event,
+            EcosystemEvent::PairResponse { accepted: true, .. }
+        ));
+
+        // Control socket negotiated media_control, so it receives the 2 initial MediaState snapshots.
+        let m1 = recv_enc(&mut ctrl_ws, &mut ctrl_ch).await;
+        let m2 = recv_enc(&mut ctrl_ws, &mut ctrl_ch).await;
+        assert!(matches!(m1.event, EcosystemEvent::MediaState { .. }));
+        assert!(matches!(m2.event, EcosystemEvent::MediaState { .. }));
+
+        let payload: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 199) as u8).collect();
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        let offer = WireEnvelope::new(
+            "phone-media-xfer",
+            EcosystemEvent::TransferOffer {
+                transfer_id: "tx-media-race".into(),
+                name: "shot.png".into(),
+                size: payload.len() as u64,
+                chunk_size: 256 * 1024,
+                direction: "upload".into(),
+            },
+        );
+        send_enc(&mut ctrl_ws, &mut ctrl_ch, &offer).await;
+        let accept = recv_enc(&mut ctrl_ws, &mut ctrl_ch).await;
+        assert!(matches!(
+            accept.event,
+            EcosystemEvent::TransferAccept { offset: 0, .. }
+        ));
+
+        let (mut bulk, _) = connect_async(format!("ws://{}/", addr)).await.unwrap();
+        let mut bch =
+            client_handshake_v11(&mut bulk, "phone-media-xfer", vec!["files.v2".into()]).await;
+        let auth_env = WireEnvelope::new(
+            "phone-media-xfer",
+            EcosystemEvent::AuthResponse {
+                signature: BASE64.encode(client_key.sign(bch.channel_binding()).to_bytes()),
+                device_cert: None,
+            },
+        );
+        send_enc(&mut bulk, &mut bch, &auth_env).await;
+        let auth_res = recv_enc(&mut bulk, &mut bch).await;
+        assert!(matches!(
+            auth_res.event,
+            EcosystemEvent::AuthResult { authenticated: true, .. }
+        ));
+
+        // Simulate concurrent outbound MediaState broadcast while bulk socket is idle before TransferOpen.
+        let media_push = WireEnvelope::new(
+            state.device_id.clone(),
+            EcosystemEvent::MediaState {
+                player: "firefox".into(),
+                status: "playing".into(),
+                title: "Concurrent Broadcast".into(),
+                artist: None,
+                album: None,
+                volume: Some(0.8),
+                can_next: Some(true),
+                can_prev: Some(true),
+                target: Some("pc".into()),
+                package_name: None,
+                position_ms: None,
+                muted: Some(false),
+            },
+        );
+        let _ = state
+            .outbound_tx
+            .send(serde_json::to_string(&media_push).unwrap());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Immediately open upload on bulk socket: must receive TransferAccept, NOT MediaState
+        let open_env = WireEnvelope::new(
+            "phone-media-xfer",
+            EcosystemEvent::TransferOpen {
+                transfer_id: "tx-media-race".into(),
+                direction: "upload".into(),
+                offset: 0,
+            },
+        );
+        send_enc(&mut bulk, &mut bch, &open_env).await;
+        let open_reply = recv_enc(&mut bulk, &mut bch).await;
+        assert!(
+            matches!(
+                open_reply.event,
+                EcosystemEvent::TransferAccept { offset: 0, .. }
+            ),
+            "bulk socket should receive TransferAccept directly, got {:?}",
+            open_reply.event
+        );
+
+        let (c, ct) = bch.seal_bytes(&payload).unwrap();
+        let mut bin = Vec::with_capacity(4 + ct.len());
+        bin.extend_from_slice(&(c as u32).to_be_bytes());
+        bin.extend_from_slice(&ct);
+        bulk.send(Message::Binary(bin)).await.unwrap();
+
+        let done_env = WireEnvelope::new(
+            "phone-media-xfer",
+            EcosystemEvent::TransferDone {
+                transfer_id: "tx-media-race".into(),
+                total_bytes: payload.len() as u64,
+                sha256: expected_sha.clone(),
+            },
+        );
+        send_enc(&mut bulk, &mut bch, &done_env).await;
+        let done_reply = recv_enc(&mut bulk, &mut bch).await;
+        assert!(matches!(
+            done_reply.event,
+            EcosystemEvent::TransferDone { ref sha256, .. } if sha256 == &expected_sha
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn clipboard_sync_relays_between_peers_without_echo() {
+        let (state, _input_rx, _adb_rx, dir) = test_state();
+        state.pairing.set_require_confirmation(false);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            loop {
+                if let Ok((stream, peer_addr)) = listener.accept().await {
+                    let st = Arc::clone(&server_state);
+                    tokio::spawn(async move {
+                        let _ = handle_connection(stream, peer_addr, st, None).await;
+                    });
+                }
+            }
+        });
+
+        let pin = state.pairing.enable_pairing_mode(120);
+        let (mut ws_phone, mut ch_phone, _) =
+            pair_test_peer(addr, "phone-clip", "Pixel", "phone", &pin).await;
+        let pin2 = state.pairing.enable_pairing_mode(120);
+        let (mut ws_tv, mut ch_tv, _) = pair_test_peer(addr, "tv-clip", "TV", "tv", &pin2).await;
+
+        let mut env = WireEnvelope::new(
+            "phone-clip",
+            EcosystemEvent::ClipboardSync {
+                mime_type: "text/plain".to_string(),
+                payload: "three-way mesh text".to_string(),
+                content_hash: None,
+            },
+        );
+        env.seq = Some(88);
+        send_enc(&mut ws_phone, &mut ch_phone, &env).await;
+
+        let ack = recv_enc(&mut ws_phone, &mut ch_phone).await;
+        assert!(matches!(
+            ack.event,
+            EcosystemEvent::Ack { ack_seq: 88, ref status, .. } if status == "ok"
+        ));
+
+        let phone_echo =
+            tokio::time::timeout(Duration::from_millis(120), ws_phone.next()).await;
+        assert!(phone_echo.is_err(), "clipboard_sync should not echo to sender");
+
+        let relayed = recv_enc(&mut ws_tv, &mut ch_tv).await;
+        match relayed.event {
+            EcosystemEvent::ClipboardSync { payload, .. } => {
+                assert_eq!(payload, "three-way mesh text");
+            }
+            other => panic!("expected relayed ClipboardSync, got {:?}", other),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn incoming_transfer_offer_waits_for_consent_and_accepts_or_rejects() {
+        let (state, _input_rx, _adb_rx, dir) = test_state();
+        state.pairing.set_require_confirmation(false);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            loop {
+                if let Ok((stream, peer_addr)) = listener.accept().await {
+                    let st = Arc::clone(&server_state);
+                    tokio::spawn(async move {
+                        let _ = handle_connection(stream, peer_addr, st, None).await;
+                    });
+                }
+            }
+        });
+
+        let pin = state.pairing.enable_pairing_mode(120);
+        let client_key = SigningKey::generate(&mut OsRng);
+        let pub_b64 = BASE64.encode(client_key.verifying_key().to_bytes());
+        let (mut ws, _) = connect_async(format!("ws://{}/", addr)).await.unwrap();
+        let mut ch = client_handshake_v11(
+            &mut ws,
+            "phone-consent",
+            vec!["input".into(), "files.v2".into()],
+        )
+        .await;
+        let pair_req = WireEnvelope::new(
+            "phone-consent",
+            EcosystemEvent::PairRequest {
+                pin,
+                device_name: "Pixel Consent".into(),
+                device_type: "phone".into(),
+                public_key: pub_b64,
+                signature: BASE64.encode(client_key.sign(ch.channel_binding()).to_bytes()),
+            },
+        );
+        send_enc(&mut ws, &mut ch, &pair_req).await;
+        let pair_resp = recv_enc(&mut ws, &mut ch).await;
+        assert!(matches!(
+            pair_resp.event,
+            EcosystemEvent::PairResponse { accepted: true, .. }
+        ));
+        assert_eq!(
+            state.pairing.peer_display_name("phone-consent"),
+            "Pixel Consent"
+        );
+
+        // Enable confirmation so FileConsentMode::Ask waits for user Accept/Reject
+        state.pairing.set_require_confirmation(true);
+
+        // 1) Accepted transfer offer
+        let offer_accept = WireEnvelope::new(
+            "phone-consent",
+            EcosystemEvent::TransferOffer {
+                transfer_id: "tx-consent-accept".into(),
+                name: "photo.jpg".into(),
+                size: 1024,
+                chunk_size: 256 * 1024,
+                direction: "upload".into(),
+            },
+        );
+        send_enc(&mut ws, &mut ch, &offer_accept).await;
+
+        let mut found = false;
+        for _ in 0..40 {
+            if state
+                .transfers
+                .list_pending_prompts()
+                .iter()
+                .any(|p| p.transfer_id == "tx-consent-accept")
+            {
+                found = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(found, "pending consent prompt should appear");
+        assert!(state.transfers.resolve_consent("tx-consent-accept", true));
+
+        let accept_reply = recv_enc(&mut ws, &mut ch).await;
+        assert!(matches!(
+            accept_reply.event,
+            EcosystemEvent::TransferAccept { ref transfer_id, offset: 0 }
+                if transfer_id == "tx-consent-accept"
+        ));
+
+        // 2) Rejected transfer offer
+        let offer_reject = WireEnvelope::new(
+            "phone-consent",
+            EcosystemEvent::TransferOffer {
+                transfer_id: "tx-consent-reject".into(),
+                name: "secret.zip".into(),
+                size: 2048,
+                chunk_size: 256 * 1024,
+                direction: "upload".into(),
+            },
+        );
+        send_enc(&mut ws, &mut ch, &offer_reject).await;
+
+        let mut found_rej = false;
+        for _ in 0..40 {
+            if state
+                .transfers
+                .list_pending_prompts()
+                .iter()
+                .any(|p| p.transfer_id == "tx-consent-reject")
+            {
+                found_rej = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(found_rej, "second pending consent prompt should appear");
+        assert!(state.transfers.resolve_consent("tx-consent-reject", false));
+
+        let reject_reply = recv_enc(&mut ws, &mut ch).await;
+        assert!(matches!(
+            reject_reply.event,
+            EcosystemEvent::TransferReject { ref transfer_id, .. }
+                if transfer_id == "tx-consent-reject"
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

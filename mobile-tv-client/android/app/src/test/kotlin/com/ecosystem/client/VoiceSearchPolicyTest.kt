@@ -36,6 +36,14 @@ class VoiceSearchPolicyTest {
         assertEquals("com.spotify.tv.android", sp.second)
         assertEquals("spotify:search:daft%20punk", sp.first)
 
+        val play = VoiceSearchPolicy.buildDirectTvSearchUri("com.android.vending", "vlc player")
+        assertEquals("com.android.vending", play.second)
+        assertEquals("market://search?q=vlc%20player", play.first)
+
+        val prime = VoiceSearchPolicy.buildDirectTvSearchUri("prime", "reacher")
+        assertEquals("com.amazon.amazonvideo.livingroom", prime.second)
+        assertEquals("https://app.primevideo.com/search?phrase=reacher", prime.first)
+
         val fallback = VoiceSearchPolicy.buildDirectTvSearchUri(null, "  nature\n4k  ")
         assertNull(fallback.second)
         assertEquals("nature 4k", fallback.first)
