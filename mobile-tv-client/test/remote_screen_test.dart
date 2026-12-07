@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:ecosystem_mobile_tv_client/core/protocol.dart';
 import 'package:ecosystem_mobile_tv_client/core/ws_client.dart';
 import 'package:ecosystem_mobile_tv_client/mobile/remote_screen.dart';
+import 'package:ecosystem_mobile_tv_client/mobile/touchpad_screen.dart';
 
 class _FakeWsClient extends EcosystemWsClient {
   final List<EcosystemMessage> sent = [];
@@ -375,5 +376,117 @@ void main() {
     expect(ws.sent.last.fields['action'], 'submit');
     expect(ws.sent.last.fields['query'], 'stremio');
     expect(ws.sent.last.fields['app_hint'], 'playstore');
+  });
+
+  testWidgets(
+      'RemoteScreen Mouse mode emits TV mouse_move, mouse_click, and mouse_hide',
+      (tester) async {
+    final ws = _FakeWsClient();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: RemoteScreen(
+            deviceId: 'phone-test',
+            wsClient: ws,
+            target: 'tv',
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.byKey(const Key('remote_mode_dpad')), findsOneWidget);
+    expect(find.byKey(const Key('remote_mode_mouse')), findsOneWidget);
+
+    await tester.ensureVisible(find.byKey(const Key('remote_mode_mouse')));
+    await tester.tap(find.byKey(const Key('remote_mode_mouse')));
+    await tester.pump();
+
+    expect(find.byKey(const Key('remote_mouse_pad')), findsOneWidget);
+    expect(find.byKey(const Key('remote_mouse_left')), findsOneWidget);
+    expect(find.byKey(const Key('remote_mouse_right')), findsOneWidget);
+
+    await tester.ensureVisible(find.byKey(const Key('remote_mouse_pad')));
+    await tester.drag(
+      find.byKey(const Key('remote_mouse_pad')),
+      const Offset(24, -12),
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+
+    final moves = ws.sent.where((m) => m.type == 'mouse_move').toList();
+    expect(moves, isNotEmpty);
+    expect(moves.first.fields['target'], 'tv');
+
+    await tester.ensureVisible(find.byKey(const Key('remote_mouse_right')));
+    await tester.tap(find.byKey(const Key('remote_mouse_right')));
+    await tester.pump();
+
+    expect(ws.sent.last.type, 'mouse_click');
+    expect(ws.sent.last.fields['button'], 'right');
+    expect(ws.sent.last.fields['state'], 'click');
+    expect(ws.sent.last.fields['target'], 'tv');
+
+    await tester.ensureVisible(find.byKey(const Key('remote_mouse_hide')));
+    await tester.tap(find.byKey(const Key('remote_mouse_hide')));
+    await tester.pump();
+
+    expect(ws.sent.last.type, 'remote_pointer');
+    expect(ws.sent.last.fields['action'], 'mouse_hide');
+    expect(ws.sent.last.fields['target'], 'tv');
+  });
+
+  testWidgets(
+      'TouchpadScreen PC | TV toggle routes mouse_move, mouse_click, and scroll to TV',
+      (tester) async {
+    final pcWs = _FakeWsClient();
+    final tvWs = _FakeWsClient();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 390,
+            height: 700,
+            child: TouchpadScreen(
+              deviceId: 'phone-test',
+              wsClient: pcWs,
+              tvWsClient: tvWs,
+              pcConnected: true,
+              tvConnected: true,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    // Default PC target sends to pcWs with no target field
+    await tester.tap(find.text('Left'));
+    await tester.pump();
+    expect(pcWs.sent.length, 1);
+    expect(pcWs.sent.first.type, 'mouse_click');
+    expect(pcWs.sent.first.fields['target'], isNull);
+    expect(tvWs.sent, isEmpty);
+
+    // Switch to TV target
+    await tester.tap(find.byKey(const Key('touchpad_target_tv')));
+    await tester.pump();
+    expect(find.text('TV Mouse'), findsOneWidget);
+    expect(find.text('Right · Back'), findsOneWidget);
+
+    await tester.drag(find.text('TV Mouse'), const Offset(30, 15));
+    await tester.pump(const Duration(milliseconds: 50));
+
+    final tvMoves = tvWs.sent.where((m) => m.type == 'mouse_move').toList();
+    expect(tvMoves, isNotEmpty);
+    expect(tvMoves.first.fields['target'], 'tv');
+
+    await tester.tap(find.text('Right · Back'));
+    await tester.pump();
+    expect(tvWs.sent.last.type, 'mouse_click');
+    expect(tvWs.sent.last.fields['button'], 'right');
+    expect(tvWs.sent.last.fields['target'], 'tv');
+    expect(pcWs.sent.length, 1);
   });
 }

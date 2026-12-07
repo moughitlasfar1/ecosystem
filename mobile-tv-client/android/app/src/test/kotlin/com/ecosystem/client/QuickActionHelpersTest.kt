@@ -1,6 +1,8 @@
 package com.ecosystem.client
 
+import android.content.Intent
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -67,5 +69,61 @@ class QuickActionHelpersTest {
         assertEquals("send_clipboard", QuickActionHelpers.normalizeLaunchAction("send_clipboard"))
         assertNull(QuickActionHelpers.normalizeLaunchAction("rm -rf"))
         assertNull(QuickActionHelpers.normalizeLaunchAction(null))
+    }
+
+    @Test
+    fun buildMousePayloads_validateClampAndFormatJson() {
+        val move = QuickActionHelpers.buildMouseMovePayload(
+            deviceId = "phone-1",
+            timestampMs = 1700000010000L,
+            dx = 9999f,
+            dy = -12.5f,
+            target = "tv"
+        )!!
+        assertTrue(move.contains("\"type\":\"mouse_move\""))
+        assertTrue(move.contains("\"dx\":2000.00"))
+        assertTrue(move.contains("\"dy\":-12.50"))
+        assertTrue(move.contains("\"target\":\"tv\""))
+        assertNull(QuickActionHelpers.buildMouseMovePayload("phone-1", 1L, Float.NaN, 1f))
+
+        val click = QuickActionHelpers.buildMouseClickPayload(
+            deviceId = "phone-1",
+            timestampMs = 1700000010001L,
+            button = "RIGHT",
+            state = "down",
+            target = "tv"
+        )!!
+        assertTrue(click.contains("\"type\":\"mouse_click\""))
+        assertTrue(click.contains("\"button\":\"right\""))
+        assertTrue(click.contains("\"state\":\"down\""))
+        assertNull(QuickActionHelpers.buildMouseClickPayload("phone-1", 1L, "bad", "click"))
+        assertNull(QuickActionHelpers.buildMouseClickPayload("phone-1", 1L, "left", "bad"))
+
+        val scroll = QuickActionHelpers.buildMouseScrollPayload(
+            deviceId = "phone-1",
+            timestampMs = 1700000010002L,
+            dx = 0f,
+            dy = -999f,
+            target = "tv"
+        )!!
+        assertTrue(scroll.contains("\"type\":\"mouse_scroll\""))
+        assertTrue(scroll.contains("\"dy\":-500.00"))
+        assertNull(QuickActionHelpers.buildMouseScrollPayload("phone-1", 1L, 0f, Float.POSITIVE_INFINITY))
+
+        val hide = QuickActionHelpers.buildMouseHidePayload("phone-1", 1700000010003L, "tv")
+        assertTrue(hide.contains("\"type\":\"remote_pointer\""))
+        assertTrue(hide.contains("\"action\":\"mouse_hide\""))
+        assertTrue(hide.contains("\"target\":\"tv\""))
+    }
+
+    @Test
+    fun bootReceiver_handlesBootUnlockAndPackageReplaceActions() {
+        assertTrue(BootReceiver.shouldHandleBootAction(Intent.ACTION_BOOT_COMPLETED))
+        assertTrue(BootReceiver.shouldHandleBootAction(Intent.ACTION_LOCKED_BOOT_COMPLETED))
+        assertTrue(BootReceiver.shouldHandleBootAction(Intent.ACTION_USER_UNLOCKED))
+        assertTrue(BootReceiver.shouldHandleBootAction(Intent.ACTION_MY_PACKAGE_REPLACED))
+        assertTrue(BootReceiver.shouldHandleBootAction("android.intent.action.QUICKBOOT_POWERON"))
+        assertFalse(BootReceiver.shouldHandleBootAction("android.intent.action.VIEW"))
+        assertFalse(BootReceiver.shouldHandleBootAction(null))
     }
 }

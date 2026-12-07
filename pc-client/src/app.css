@@ -86,3 +86,14 @@ button {
 button:active:not(:disabled) {
   transform: scale(0.96);
 }
+
+html.tv-mouse-overlay-root,
+html.tv-mouse-overlay-root body,
+html.tv-mouse-overlay-root #app {
+  background: transparent !important;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  width: 100%;
+  height: 100%;
+}

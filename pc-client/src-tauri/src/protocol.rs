@@ -117,16 +117,28 @@ pub struct WireEnvelope {
 #[serde(tag = "type")]
 pub enum EcosystemEvent {
     #[serde(rename = "mouse_move")]
-    MouseMove { dx: f32, dy: f32 },
+    MouseMove {
+        dx: f32,
+        dy: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+    },
 
     #[serde(rename = "mouse_click")]
-    MouseClick { button: String, state: String },
+    MouseClick {
+        button: String,
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+    },
 
     #[serde(rename = "mouse_scroll")]
     MouseScroll {
         #[serde(default)]
         dx: f32,
         dy: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
     },
 
     #[serde(rename = "text_input")]

@@ -152,6 +152,8 @@ class LocalPeerServer(
     )
 
     private val executor = Executors.newCachedThreadPool()
+    @Volatile
+    private var mouseExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val activeClients = CopyOnWriteArrayList<ActiveClient>()
     private var volumeObserver: ContentObserver? = null
@@ -165,6 +167,7 @@ class LocalPeerServer(
 
     private var nsdManager: NsdManager? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
+    private val mdnsLock = Any()
 
     private val fastLock = Any()
     private var fastSocket: Socket? = null
@@ -180,6 +183,9 @@ class LocalPeerServer(
     fun start() {
         if (running) return
         running = true
+        if (mouseExecutor.isShutdown) {
+            mouseExecutor = Executors.newSingleThreadExecutor()
+        }
         persistFastInputTokenFile()
         executor.execute { runWsServer() }
         registerMdns()
@@ -193,6 +199,7 @@ class LocalPeerServer(
         unregisterMdns()
         tvMediaPollerThread?.interrupt()
         tvMediaPollerThread = null
+        mouseExecutor.shutdownNow()
         try { wsServerSocket?.close() } catch (_: Exception) {}
         synchronized(fastLock) {
             closeFastInputLocked()
@@ -410,38 +417,51 @@ class LocalPeerServer(
         FastInputClient.ensureTokenFiles(context, security)
     }
 
+    fun reregisterMdns() {
+        synchronized(mdnsLock) {
+            if (!running) return
+            unregisterMdns()
+            registerMdns()
+        }
+    }
+
     private fun registerMdns() {
-        try {
-            val mgr = context.getSystemService(Context.NSD_SERVICE) as NsdManager
-            nsdManager = mgr
-            val serviceInfo = NsdServiceInfo().apply {
-                serviceName = Build.MODEL.ifBlank { "Ecosystem-TV" }
-                serviceType = "_ecosystem._tcp."
-                port = WS_PORT
-                setAttribute("device_id", deviceId)
-                setAttribute("device_type", deviceType)
-                setAttribute("fingerprint", security.fingerprint())
-                setAttribute("proto", "1.1")
-                setAttribute("protocol", "2")
+        synchronized(mdnsLock) {
+            try {
+                if (registrationListener != null) return
+                val mgr = context.getSystemService(Context.NSD_SERVICE) as NsdManager
+                nsdManager = mgr
+                val serviceInfo = NsdServiceInfo().apply {
+                    serviceName = Build.MODEL.ifBlank { "Ecosystem-TV" }
+                    serviceType = "_ecosystem._tcp."
+                    port = WS_PORT
+                    setAttribute("device_id", deviceId)
+                    setAttribute("device_type", deviceType)
+                    setAttribute("fingerprint", security.fingerprint())
+                    setAttribute("proto", "1.1")
+                    setAttribute("protocol", "2")
+                }
+                val listener = object : NsdManager.RegistrationListener {
+                    override fun onServiceRegistered(info: NsdServiceInfo?) {}
+                    override fun onRegistrationFailed(info: NsdServiceInfo?, errorCode: Int) {}
+                    override fun onServiceUnregistered(info: NsdServiceInfo?) {}
+                    override fun onUnregistrationFailed(info: NsdServiceInfo?, errorCode: Int) {}
+                }
+                registrationListener = listener
+                mgr.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, listener)
+            } catch (_: Exception) {
             }
-            val listener = object : NsdManager.RegistrationListener {
-                override fun onServiceRegistered(info: NsdServiceInfo?) {}
-                override fun onRegistrationFailed(info: NsdServiceInfo?, errorCode: Int) {}
-                override fun onServiceUnregistered(info: NsdServiceInfo?) {}
-                override fun onUnregistrationFailed(info: NsdServiceInfo?, errorCode: Int) {}
-            }
-            registrationListener = listener
-            mgr.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, listener)
-        } catch (_: Exception) {
         }
     }
 
     private fun unregisterMdns() {
-        try {
-            registrationListener?.let { nsdManager?.unregisterService(it) }
-        } catch (_: Exception) {
+        synchronized(mdnsLock) {
+            try {
+                registrationListener?.let { nsdManager?.unregisterService(it) }
+            } catch (_: Exception) {
+            }
+            registrationListener = null
         }
-        registrationListener = null
     }
 
     private fun runWsServer() {
@@ -504,7 +524,7 @@ class LocalPeerServer(
                 .put("ip", getLocalIpv4())
                 .put("port", WS_PORT)
                 .put("fingerprint", security.fingerprint())
-                .put("app_version", "1.7.3")
+                .put("app_version", "1.7.5")
                 .toString()
             writeWsText(output, beacon)
 
@@ -522,7 +542,7 @@ class LocalPeerServer(
                 .put("server_signature", srvSig)
                 .put("proto", JSONObject().put("major", 1).put("minor", 1))
                 .put("caps", JSONArray(defaultTvCaps))
-                .put("app_version", "1.7.3")
+                .put("app_version", "1.7.5")
             security.myCertificateJson(deviceId)?.let { challengeJson.put("device_cert", it) }
             val challenge = challengeJson.toString()
             writeWsText(output, challenge)
@@ -916,6 +936,41 @@ class LocalPeerServer(
                 val longPress = obj.optBoolean("long_press", false)
                 if (key.isNotEmpty()) {
                     dispatchTvKey(key, longPress)
+                    forwardToFlutter(raw)
+                }
+            }
+
+            "mouse_move" -> {
+                val dx = obj.optDouble("dx", 0.0)
+                val dy = obj.optDouble("dy", 0.0)
+                val cmd = FastInputClient.formatMouseMoveCommand(dx, dy)
+                if (cmd != null) {
+                    mouseExecutor.execute { sendToFastInput(cmd) }
+                }
+            }
+
+            "mouse_click" -> {
+                val button = obj.optString("button", "left")
+                val btnState = obj.optString("state", "click")
+                val cmd = FastInputClient.formatMouseClickCommand(button, btnState)
+                if (cmd != null) {
+                    mouseExecutor.execute { sendToFastInput(cmd) }
+                }
+            }
+
+            "mouse_scroll" -> {
+                val dx = obj.optDouble("dx", 0.0)
+                val dy = obj.optDouble("dy", 0.0)
+                val cmd = FastInputClient.formatMouseScrollCommand(dx, dy)
+                if (cmd != null) {
+                    mouseExecutor.execute { sendToFastInput(cmd) }
+                }
+            }
+
+            "remote_pointer" -> {
+                if (obj.optString("action", "") == "mouse_hide") {
+                    mouseExecutor.execute { sendToFastInput("mouse_hide") }
+                } else {
                     forwardToFlutter(raw)
                 }
             }

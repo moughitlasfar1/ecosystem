@@ -41,6 +41,35 @@ class FastInputClient(private val context: Context) {
             return "clip_set $b64"
         }
 
+        @JvmStatic
+        fun formatMouseMoveCommand(dx: Double, dy: Double): String? {
+            if (!dx.isFinite() || !dy.isFinite()) return null
+            val cx = dx.coerceIn(-2000.0, 2000.0)
+            val cy = dy.coerceIn(-2000.0, 2000.0)
+            return String.format(java.util.Locale.US, "mouse_move %.2f %.2f", cx, cy)
+        }
+
+        @JvmStatic
+        fun formatMouseClickCommand(button: String?, state: String?): String? {
+            val cleanButton = when (button?.trim()?.lowercase()) {
+                "left", "right", "middle" -> button.trim().lowercase()
+                else -> return null
+            }
+            val cleanState = when (state?.trim()?.lowercase()) {
+                "click", "down", "up" -> state.trim().lowercase()
+                else -> return null
+            }
+            return "mouse_click $cleanButton $cleanState"
+        }
+
+        @JvmStatic
+        fun formatMouseScrollCommand(dx: Double, dy: Double): String? {
+            if (!dx.isFinite() || !dy.isFinite()) return null
+            val cx = dx.coerceIn(-500.0, 500.0)
+            val cy = dy.coerceIn(-500.0, 500.0)
+            return String.format(java.util.Locale.US, "mouse_scroll %.2f %.2f", cx, cy)
+        }
+
         fun ensureTokenFiles(context: Context, securityStore: DeviceSecurityStore? = null): String {
             val sec = securityStore ?: DeviceSecurityStore(context)
             val token = sec.getOrCreateFastInputToken()

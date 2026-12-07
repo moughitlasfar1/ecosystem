@@ -169,6 +169,21 @@ class _RemoteScreenState extends State<RemoteScreen> {
   final TextEditingController _kbCtrl = TextEditingController();
   final FocusNode _kbFocus = FocusNode();
 
+  bool _mouseMode = false;
+  bool _mousePadTouching = false;
+  bool _mouseLeftDragLocked = false;
+  static const double _mouseSensitivity = 1.8;
+  final Map<int, Offset> _mousePointers = {};
+  int _mouseMaxFingers = 0;
+  DateTime? _mouseGestureStart;
+  double _mouseTotalTravel = 0;
+  int? _mouseScrollPointer;
+  double _pendingMouseDx = 0;
+  double _pendingMouseDy = 0;
+  double _pendingMouseScrollDx = 0;
+  double _pendingMouseScrollDy = 0;
+  Timer? _mouseFlushTimer;
+
   @override
   void initState() {
     super.initState();
@@ -182,6 +197,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
   @override
   void dispose() {
     _longPressBadgeTimer?.cancel();
+    _mouseFlushTimer?.cancel();
     _voiceSub?.cancel();
     _voiceQueryCtrl.dispose();
     _kbCtrl.dispose();
@@ -686,6 +702,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
     final cs = Theme.of(context).colorScheme;
 
     return SingleChildScrollView(
+      physics: _mousePadTouching ? const NeverScrollableScrollPhysics() : null,
       padding: const EdgeInsets.only(bottom: 8),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -824,24 +841,32 @@ class _RemoteScreenState extends State<RemoteScreen> {
 
           const SizedBox(height: 16),
 
-          // Symmetrical Dual Pill Deck: Left VOL Pill | Center D-Pad | Right CH Pill (TV only)
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final dpadSize = constraints.maxWidth < 330 ? 172.0 : 188.0;
-              return Row(
-                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                crossAxisAlignment: CrossAxisAlignment.center,
-                children: [
-                  _buildVolumePill(cs),
-                  _buildExpressiveDpad(cs, size: dpadSize),
-                  if (_target == 'tv')
-                    _buildChannelPill(cs)
-                  else
-                    const SizedBox(width: 58),
-                ],
-              );
-            },
-          ),
+          if (_target == 'tv') ...[
+            _buildDeckModeBar(cs),
+            const SizedBox(height: 12),
+          ],
+
+          if (_target == 'tv' && _mouseMode)
+            _buildTvMouseDeck(cs)
+          else
+            // Symmetrical Dual Pill Deck: Left VOL Pill | Center D-Pad | Right CH Pill (TV only)
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final dpadSize = constraints.maxWidth < 330 ? 172.0 : 188.0;
+                return Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    _buildVolumePill(cs),
+                    _buildExpressiveDpad(cs, size: dpadSize),
+                    if (_target == 'tv')
+                      _buildChannelPill(cs)
+                    else
+                      const SizedBox(width: 58),
+                  ],
+                );
+              },
+            ),
 
           const SizedBox(height: 8),
           Center(
@@ -2032,6 +2057,472 @@ class _RemoteScreenState extends State<RemoteScreen> {
       ),
     );
   }
+
+  void _scheduleMouseFlush() {
+    if (_mouseFlushTimer != null) return;
+    _flushMouseDeltas();
+    _mouseFlushTimer = Timer(const Duration(milliseconds: 8), () {
+      _mouseFlushTimer = null;
+      _flushMouseDeltas();
+    });
+  }
+
+  void _flushMouseDeltas() {
+    if (_pendingMouseDx.abs() > 0.05 || _pendingMouseDy.abs() > 0.05) {
+      widget.wsClient.send(
+        EcosystemMessage.mouseMove(
+          widget.deviceId,
+          _pendingMouseDx,
+          _pendingMouseDy,
+          target: 'tv',
+        ),
+      );
+      _pendingMouseDx = 0;
+      _pendingMouseDy = 0;
+    }
+    if (_pendingMouseScrollDx.abs() > 0.01 ||
+        _pendingMouseScrollDy.abs() > 0.01) {
+      widget.wsClient.send(
+        EcosystemMessage.mouseScroll(
+          widget.deviceId,
+          _pendingMouseScrollDy,
+          dx: _pendingMouseScrollDx,
+          target: 'tv',
+        ),
+      );
+      _pendingMouseScrollDx = 0;
+      _pendingMouseScrollDy = 0;
+    }
+  }
+
+  void _queueMouseMove(double dx, double dy) {
+    _pendingMouseDx += dx * _mouseSensitivity;
+    _pendingMouseDy += dy * _mouseSensitivity;
+    _scheduleMouseFlush();
+  }
+
+  void _queueMouseScroll(double dx, double dy) {
+    _pendingMouseScrollDx += -dx * 0.25;
+    _pendingMouseScrollDy += -dy * 0.25;
+    _scheduleMouseFlush();
+  }
+
+  void _sendTvMouseClick(String button, {String state = 'click'}) {
+    HapticFeedback.selectionClick();
+    _mouseFlushTimer?.cancel();
+    _mouseFlushTimer = null;
+    _flushMouseDeltas();
+    widget.wsClient.send(
+      EcosystemMessage.mouseClick(
+        widget.deviceId,
+        button: button,
+        state: state,
+        target: 'tv',
+      ),
+    );
+  }
+
+  void _handleRemoteLeftTap() {
+    if (_mouseLeftDragLocked) {
+      _sendTvMouseClick('left', state: 'up');
+      setState(() => _mouseLeftDragLocked = false);
+    } else {
+      _sendTvMouseClick('left');
+    }
+  }
+
+  void _handleRemoteLeftLongPress() {
+    HapticFeedback.heavyImpact();
+    _sendTvMouseClick('left', state: 'down');
+    setState(() => _mouseLeftDragLocked = true);
+  }
+
+  void _hideTvCursor() {
+    HapticFeedback.selectionClick();
+    widget.wsClient.send(
+      EcosystemMessage.remotePointer(
+        deviceId: widget.deviceId,
+        action: 'mouse_hide',
+        target: 'tv',
+      ),
+    );
+  }
+
+  void _onMousePadDown(PointerDownEvent event) {
+    if (_mousePointers.isEmpty) {
+      _mouseGestureStart = DateTime.now();
+      _mouseTotalTravel = 0;
+      _mouseMaxFingers = 0;
+      _mouseScrollPointer = event.pointer;
+      setState(() => _mousePadTouching = true);
+    }
+    _mousePointers[event.pointer] = event.localPosition;
+    if (_mousePointers.length > _mouseMaxFingers) {
+      _mouseMaxFingers = _mousePointers.length;
+    }
+  }
+
+  void _onMousePadMove(PointerMoveEvent event) {
+    final prev = _mousePointers[event.pointer];
+    _mousePointers[event.pointer] = event.localPosition;
+    if (prev == null) return;
+    final delta = event.localPosition - prev;
+    _mouseTotalTravel += delta.distance;
+
+    if (_mousePointers.length >= 2) {
+      _mouseScrollPointer ??= event.pointer;
+      if (!_mousePointers.containsKey(_mouseScrollPointer)) {
+        _mouseScrollPointer = event.pointer;
+      }
+      if (event.pointer == _mouseScrollPointer) {
+        _queueMouseScroll(delta.dx, delta.dy);
+      }
+    } else if (_mousePointers.length == 1 && _mouseMaxFingers == 1) {
+      _queueMouseMove(delta.dx, delta.dy);
+    }
+  }
+
+  void _onMousePadUpOrCancel(int pointer, {required bool cancelled}) {
+    _mousePointers.remove(pointer);
+    if (_mouseScrollPointer == pointer) {
+      _mouseScrollPointer =
+          _mousePointers.isNotEmpty ? _mousePointers.keys.first : null;
+    }
+    if (_mousePointers.isEmpty) {
+      setState(() => _mousePadTouching = false);
+      _mouseFlushTimer?.cancel();
+      _mouseFlushTimer = null;
+      _flushMouseDeltas();
+      final start = _mouseGestureStart;
+      final elapsedMs =
+          start != null ? DateTime.now().difference(start).inMilliseconds : 999;
+
+      if (!cancelled && _mouseTotalTravel < 12.0 && elapsedMs < 240) {
+        if (_mouseMaxFingers >= 3) {
+          _sendTvMouseClick('middle');
+        } else if (_mouseMaxFingers == 2) {
+          _sendTvMouseClick('right');
+        } else if (_mouseMaxFingers == 1) {
+          _handleRemoteLeftTap();
+        }
+      }
+      _mouseGestureStart = null;
+      _mouseTotalTravel = 0;
+      _mouseMaxFingers = 0;
+      _mouseScrollPointer = null;
+    }
+  }
+
+  Widget _buildDeckModeBar(ColorScheme cs) {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        Container(
+          padding: const EdgeInsets.all(3),
+          decoration: BoxDecoration(
+            color: cs.elevatedControl,
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(color: cs.cardBorder),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _deckModeChip(
+                key: const Key('remote_mode_dpad'),
+                icon: Icons.gamepad_rounded,
+                label: 'D-Pad',
+                selected: !_mouseMode,
+                cs: cs,
+                onTap: () {
+                  HapticFeedback.selectionClick();
+                  setState(() => _mouseMode = false);
+                },
+              ),
+              _deckModeChip(
+                key: const Key('remote_mode_mouse'),
+                icon: Icons.mouse_rounded,
+                label: 'Mouse',
+                selected: _mouseMode,
+                cs: cs,
+                onTap: () {
+                  HapticFeedback.selectionClick();
+                  setState(() => _mouseMode = true);
+                },
+              ),
+            ],
+          ),
+        ),
+        if (_mouseMode) ...[
+          const SizedBox(width: 8),
+          ActionChip(
+            key: const Key('remote_mouse_hide'),
+            avatar: Icon(
+              Icons.visibility_off_outlined,
+              size: 16,
+              color: cs.primary,
+            ),
+            label: Text(
+              'Hide',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w800,
+                color: cs.onSurface,
+              ),
+            ),
+            backgroundColor: cs.elevatedControl,
+            side: BorderSide(color: cs.cardBorder),
+            shape: const StadiumBorder(),
+            onPressed: _hideTvCursor,
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _deckModeChip({
+    required Key key,
+    required IconData icon,
+    required String label,
+    required bool selected,
+    required ColorScheme cs,
+    required VoidCallback onTap,
+  }) {
+    return Material(
+      key: key,
+      color: selected ? cs.primary : Colors.transparent,
+      borderRadius: BorderRadius.circular(999),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(999),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                icon,
+                size: 15,
+                color: selected ? cs.onPrimary : cs.onSurfaceVariant,
+              ),
+              const SizedBox(width: 6),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w900,
+                  color: selected ? cs.onPrimary : cs.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTvMouseDeck(ColorScheme cs) {
+    return Column(
+      children: [
+        AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          height: 196,
+          width: double.infinity,
+          decoration: BoxDecoration(
+            color: cs.cardSurface,
+            borderRadius: BorderRadius.circular(28),
+            border: Border.all(
+              color: _mousePadTouching ? cs.primary : cs.cardBorder,
+              width: _mousePadTouching ? 1.6 : 1.0,
+            ),
+            boxShadow: [
+              BoxShadow(
+                color: cs.primary
+                    .withValues(alpha: _mousePadTouching ? 0.14 : 0.06),
+                blurRadius: _mousePadTouching ? 20 : 12,
+                offset: const Offset(0, 6),
+              ),
+            ],
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(28),
+            child: Stack(
+              children: [
+                Positioned.fill(
+                  child: Listener(
+                    key: const Key('remote_mouse_pad'),
+                    behavior: HitTestBehavior.opaque,
+                    onPointerDown: _onMousePadDown,
+                    onPointerMove: _onMousePadMove,
+                    onPointerUp: (e) =>
+                        _onMousePadUpOrCancel(e.pointer, cancelled: false),
+                    onPointerCancel: (e) =>
+                        _onMousePadUpOrCancel(e.pointer, cancelled: true),
+                    child: Stack(
+                      children: [
+                        Positioned.fill(
+                          child: CustomPaint(
+                            painter: _RemoteDotGridPainter(
+                              color: cs.outlineVariant,
+                            ),
+                          ),
+                        ),
+                        Center(
+                          child: AnimatedOpacity(
+                            duration: const Duration(milliseconds: 160),
+                            opacity: _mousePadTouching ? 0.25 : 1.0,
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.mouse_rounded,
+                                  size: 28,
+                                  color: cs.primary,
+                                ),
+                                const SizedBox(height: 6),
+                                Text(
+                                  'TV Mouse',
+                                  style: TextStyle(
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.w900,
+                                    color: cs.onSurface,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  'Tap = Click · 2 Fingers = Scroll & Right',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    color: cs.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                Positioned(
+                  right: 10,
+                  top: 16,
+                  bottom: 16,
+                  width: 22,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onVerticalDragStart: (_) {
+                      HapticFeedback.selectionClick();
+                      setState(() => _mousePadTouching = true);
+                    },
+                    onVerticalDragUpdate: (d) =>
+                        _queueMouseScroll(0, d.delta.dy * 1.45),
+                    onVerticalDragEnd: (_) {
+                      _mouseFlushTimer?.cancel();
+                      _mouseFlushTimer = null;
+                      _flushMouseDeltas();
+                      setState(() => _mousePadTouching = false);
+                    },
+                    onVerticalDragCancel: () =>
+                        setState(() => _mousePadTouching = false),
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: cs.primaryContainer.withValues(alpha: 0.7),
+                        borderRadius: BorderRadius.circular(11),
+                      ),
+                      child: Center(
+                        child: Container(
+                          width: 4,
+                          height: 44,
+                          decoration: BoxDecoration(
+                            color: cs.primary,
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(
+              child: FilledButton(
+                key: const Key('remote_mouse_left'),
+                style: FilledButton.styleFrom(
+                  backgroundColor: cs.primary,
+                  foregroundColor: cs.onPrimary,
+                  padding: const EdgeInsets.symmetric(vertical: 14),
+                  shape: const RoundedRectangleBorder(
+                    borderRadius: BorderRadius.only(
+                      topLeft: Radius.circular(28),
+                      bottomLeft: Radius.circular(28),
+                      topRight: Radius.circular(10),
+                      bottomRight: Radius.circular(10),
+                    ),
+                  ),
+                ),
+                onPressed: _handleRemoteLeftTap,
+                onLongPress: _handleRemoteLeftLongPress,
+                child: Text(
+                  _mouseLeftDragLocked ? 'Drag (Tap Drop)' : 'Left Click',
+                  style: const TextStyle(fontWeight: FontWeight.w900),
+                ),
+              ),
+            ),
+            const SizedBox(width: 4),
+            Expanded(
+              child: FilledButton(
+                key: const Key('remote_mouse_right'),
+                style: FilledButton.styleFrom(
+                  backgroundColor: cs.primaryContainer,
+                  foregroundColor: cs.onPrimaryContainer,
+                  padding: const EdgeInsets.symmetric(vertical: 14),
+                  shape: const RoundedRectangleBorder(
+                    borderRadius: BorderRadius.only(
+                      topLeft: Radius.circular(10),
+                      bottomLeft: Radius.circular(10),
+                      topRight: Radius.circular(28),
+                      bottomRight: Radius.circular(28),
+                    ),
+                  ),
+                ),
+                onPressed: () => _sendTvMouseClick('right'),
+                onLongPress: () => _sendTvMouseClick('middle'),
+                child: const Text(
+                  'Right · Back',
+                  style: TextStyle(fontWeight: FontWeight.w900),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+class _RemoteDotGridPainter extends CustomPainter {
+  final Color color;
+  const _RemoteDotGridPainter({required this.color});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()..color = color;
+    const step = 22.0;
+    for (double x = 14.0; x < size.width - 10; x += step) {
+      for (double y = 14.0; y < size.height - 10; y += step) {
+        canvas.drawCircle(Offset(x, y), 1.4, paint);
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _RemoteDotGridPainter old) => old.color != color;
 }
 
 /// Fires immediately on pointer down, then repeats steadily while held until release.

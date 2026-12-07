@@ -13,9 +13,11 @@ import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.PrintWriter;
+import java.io.RandomAccessFile;
 import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.ServerSocket;
@@ -42,6 +44,11 @@ import java.util.regex.Pattern;
  *     longpress <keycode>
  *     tap <x> <y>
  *     swipe <x1> <y1> <x2> <y2> <duration_ms>
+ *     mouse_move <dx> <dy>
+ *     mouse_click <left|right|middle> <click|down|up>
+ *     mouse_scroll <dx> <dy>
+ *     mouse_hide
+ *     mouse_status
  *     text <raw_text>
  */
 public class FastInputDaemon {
@@ -180,6 +187,339 @@ public class FastInputDaemon {
                 inject(e);
             }
         }
+    }
+
+    // --- Native Linux /dev/uhid Virtual Mouse (Hardware OS Cursor with Fallback) ---
+
+    private static final int UHID_DESTROY = 1;
+    private static final int UHID_CREATE2 = 11;
+    private static final int UHID_INPUT2 = 12;
+    private static final int BUS_VIRTUAL = 0x06;
+    private static final int UHID_CREATE2_SIZE = 4376;
+
+    // 7-byte HID Mouse report: [buttons(1), dx(i16 LE), dy(i16 LE), vWheel(i8), hPan(i8)]
+    private static final byte[] MOUSE_REPORT_DESC = new byte[] {
+            0x05, 0x01,              // Usage Page (Generic Desktop)
+            0x09, 0x02,              // Usage (Mouse)
+            (byte) 0xA1, 0x01,       // Collection (Application)
+            0x09, 0x01,              //   Usage (Pointer)
+            (byte) 0xA1, 0x00,       //   Collection (Physical)
+            0x05, 0x09,              //     Usage Page (Button)
+            0x19, 0x01,              //     Usage Minimum (1)
+            0x29, 0x05,              //     Usage Maximum (5)
+            0x15, 0x00,              //     Logical Minimum (0)
+            0x25, 0x01,              //     Logical Maximum (1)
+            (byte) 0x95, 0x05,       //     Report Count (5)
+            0x75, 0x01,              //     Report Size (1)
+            (byte) 0x81, 0x02,       //     Input (Data, Var, Abs)
+            (byte) 0x95, 0x01,       //     Report Count (1)
+            0x75, 0x03,              //     Report Size (3)
+            (byte) 0x81, 0x01,       //     Input (Const, Array, Abs)
+            0x05, 0x01,              //     Usage Page (Generic Desktop)
+            0x09, 0x30,              //     Usage (X)
+            0x09, 0x31,              //     Usage (Y)
+            0x16, 0x01, (byte) 0x80, //     Logical Minimum (-32767)
+            0x26, (byte) 0xFF, 0x7F, //     Logical Maximum (32767)
+            0x75, 0x10,              //     Report Size (16)
+            (byte) 0x95, 0x02,       //     Report Count (2)
+            (byte) 0x81, 0x06,       //     Input (Data, Var, Rel)
+            0x09, 0x38,              //     Usage (Wheel)
+            0x15, (byte) 0x81,       //     Logical Minimum (-127)
+            0x25, 0x7F,              //     Logical Maximum (127)
+            0x75, 0x08,              //     Report Size (8)
+            (byte) 0x95, 0x01,       //     Report Count (1)
+            (byte) 0x81, 0x06,       //     Input (Data, Var, Rel)
+            0x05, 0x0C,              //     Usage Page (Consumer)
+            0x0A, 0x38, 0x02,        //     Usage (AC Pan)
+            0x15, (byte) 0x81,       //     Logical Minimum (-127)
+            0x25, 0x7F,              //     Logical Maximum (127)
+            0x75, 0x08,              //     Report Size (8)
+            (byte) 0x95, 0x01,       //     Report Count (1)
+            (byte) 0x81, 0x06,       //     Input (Data, Var, Rel)
+            (byte) 0xC0,             //   End Collection (Physical)
+            (byte) 0xC0              // End Collection (Application)
+    };
+
+    private static RandomAccessFile uhidRaf;
+    private static FileOutputStream uhidOut;
+    private static boolean uhidReady = false;
+    private static boolean fallbackMouseActive = false;
+    private static boolean uhidHookRegistered = false;
+    private static int mouseButtonsMask = 0;
+    private static float accMouseDx = 0f;
+    private static float accMouseDy = 0f;
+    private static float accScrollDx = 0f;
+    private static float accScrollDy = 0f;
+    private static float fallbackX = 960f;
+    private static float fallbackY = 540f;
+    private static long fallbackDownTime = 0L;
+
+    private static void putLe16(byte[] buf, int off, int val) {
+        buf[off] = (byte) (val & 0xFF);
+        buf[off + 1] = (byte) ((val >> 8) & 0xFF);
+    }
+
+    private static void putLe32(byte[] buf, int off, int val) {
+        buf[off] = (byte) (val & 0xFF);
+        buf[off + 1] = (byte) ((val >> 8) & 0xFF);
+        buf[off + 2] = (byte) ((val >> 16) & 0xFF);
+        buf[off + 3] = (byte) ((val >> 24) & 0xFF);
+    }
+
+    private static void putAsciiFixed(byte[] buf, int off, int maxLen, String s) {
+        byte[] bytes = s.getBytes(StandardCharsets.US_ASCII);
+        int copyLen = Math.min(bytes.length, maxLen - 1);
+        System.arraycopy(bytes, 0, buf, off, copyLen);
+    }
+
+    private static synchronized void registerUhidShutdownHook() {
+        if (uhidHookRegistered) return;
+        uhidHookRegistered = true;
+        try {
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                try {
+                    hideMouse();
+                } catch (Throwable ignored) {
+                }
+            }));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static synchronized boolean ensureMouseReady() {
+        if (uhidReady && uhidOut != null) return true;
+        if (fallbackMouseActive) return false;
+        registerUhidShutdownHook();
+        try {
+            final RandomAccessFile raf = new RandomAccessFile("/dev/uhid", "rw");
+            final FileOutputStream out = new FileOutputStream(raf.getFD());
+            final FileInputStream in = new FileInputStream(raf.getFD());
+
+            byte[] create = new byte[UHID_CREATE2_SIZE];
+            putLe32(create, 0, UHID_CREATE2);
+            putAsciiFixed(create, 4, 128, "Ecosystem Virtual Mouse");
+            putAsciiFixed(create, 132, 64, "ecosystem/uhid/mouse");
+            putAsciiFixed(create, 196, 64, "ecosystem-mouse");
+            putLe16(create, 260, MOUSE_REPORT_DESC.length);
+            putLe16(create, 262, BUS_VIRTUAL);
+            putLe32(create, 264, 0x18d1);
+            putLe32(create, 268, 0x4ee7);
+            putLe32(create, 272, 1);
+            putLe32(create, 276, 0);
+            System.arraycopy(MOUSE_REPORT_DESC, 0, create, 280, MOUSE_REPORT_DESC.length);
+
+            out.write(create);
+            out.flush();
+
+            Thread drainThread = new Thread(() -> {
+                byte[] ev = new byte[UHID_CREATE2_SIZE];
+                try {
+                    while (in.read(ev) >= 0) {
+                        // Drain kernel UHID_START / UHID_OPEN / output events so fd never stalls.
+                    }
+                } catch (Throwable ignored) {
+                }
+            });
+            drainThread.setDaemon(true);
+            drainThread.setName("EcosystemUhidDrain");
+            drainThread.start();
+
+            uhidRaf = raf;
+            uhidOut = out;
+            uhidReady = true;
+            try {
+                Thread.sleep(180);
+            } catch (InterruptedException ignored) {
+            }
+            return true;
+        } catch (Throwable t) {
+            System.err.println("uhid init failed, falling back to SOURCE_MOUSE: " + t);
+            fallbackMouseActive = true;
+            return false;
+        }
+    }
+
+    private static synchronized void writeUhidReport(int buttons, int dx, int dy, int vWheel, int hPan) {
+        if (!uhidReady || uhidOut == null) return;
+        byte[] pkt = new byte[13];
+        putLe32(pkt, 0, UHID_INPUT2);
+        putLe16(pkt, 4, 7);
+        pkt[6] = (byte) (buttons & 0x1F);
+        putLe16(pkt, 7, dx);
+        putLe16(pkt, 9, dy);
+        pkt[11] = (byte) (vWheel & 0xFF);
+        pkt[12] = (byte) (hPan & 0xFF);
+        try {
+            uhidOut.write(pkt);
+            uhidOut.flush();
+        } catch (Throwable t) {
+            System.err.println("uhid write error, resetting device: " + t);
+            hideMouse();
+            fallbackMouseActive = true;
+        }
+    }
+
+    private static void injectFallbackMouse(int action, int buttonState, float x, float y, float hScroll, float vScroll) {
+        long now = SystemClock.uptimeMillis();
+        if (action == MotionEvent.ACTION_DOWN) {
+            fallbackDownTime = now;
+        }
+        long downTime = (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_UP)
+                ? (fallbackDownTime > 0 ? fallbackDownTime : now)
+                : now;
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[] { new MotionEvent.PointerProperties() };
+        props[0].id = 0;
+        props[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[] { new MotionEvent.PointerCoords() };
+        coords[0].x = x;
+        coords[0].y = y;
+        coords[0].pressure = (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE) ? 1f : 0f;
+        coords[0].size = 1f;
+        coords[0].setAxisValue(MotionEvent.AXIS_HSCROLL, hScroll);
+        coords[0].setAxisValue(MotionEvent.AXIS_VSCROLL, vScroll);
+        MotionEvent ev = MotionEvent.obtain(
+                downTime,
+                now,
+                action,
+                1,
+                props,
+                coords,
+                0,
+                buttonState,
+                1f,
+                1f,
+                -1,
+                0,
+                InputDevice.SOURCE_MOUSE,
+                0
+        );
+        inject(ev);
+        ev.recycle();
+    }
+
+    private static int clampInt(int v, int min, int max) {
+        return Math.max(min, Math.min(max, v));
+    }
+
+    private static int mapMouseButtonMask(String button) {
+        if ("right".equals(button)) return 0x02;
+        if ("middle".equals(button)) return 0x04;
+        return 0x01;
+    }
+
+    private static synchronized void sendMouseMove(float dx, float dy) {
+        if (!Float.isFinite(dx) || !Float.isFinite(dy)) return;
+        dx = Math.max(-2000f, Math.min(2000f, dx));
+        dy = Math.max(-2000f, Math.min(2000f, dy));
+        if (ensureMouseReady()) {
+            accMouseDx += dx;
+            accMouseDy += dy;
+            int ix = (int) accMouseDx;
+            int iy = (int) accMouseDy;
+            if (ix == 0 && iy == 0) return;
+            accMouseDx -= ix;
+            accMouseDy -= iy;
+            ix = clampInt(ix, -32767, 32767);
+            iy = clampInt(iy, -32767, 32767);
+            writeUhidReport(mouseButtonsMask, ix, iy, 0, 0);
+        } else {
+            fallbackX = Math.max(0f, Math.min(1920f, fallbackX + dx));
+            fallbackY = Math.max(0f, Math.min(1080f, fallbackY + dy));
+            int action = (mouseButtonsMask & 0x01) != 0 ? MotionEvent.ACTION_MOVE : MotionEvent.ACTION_HOVER_MOVE;
+            injectFallbackMouse(action, mouseButtonsMask, fallbackX, fallbackY, 0f, 0f);
+        }
+    }
+
+    private static synchronized void sendMouseClick(String button, String state) {
+        int mask = mapMouseButtonMask(button);
+        if (ensureMouseReady()) {
+            if ("down".equals(state)) {
+                mouseButtonsMask |= mask;
+                writeUhidReport(mouseButtonsMask, 0, 0, 0, 0);
+            } else if ("up".equals(state)) {
+                mouseButtonsMask &= ~mask;
+                writeUhidReport(mouseButtonsMask, 0, 0, 0, 0);
+            } else {
+                mouseButtonsMask |= mask;
+                writeUhidReport(mouseButtonsMask, 0, 0, 0, 0);
+                try {
+                    Thread.sleep(25);
+                } catch (InterruptedException ignored) {
+                }
+                mouseButtonsMask &= ~mask;
+                writeUhidReport(mouseButtonsMask, 0, 0, 0, 0);
+            }
+        } else {
+            if ("down".equals(state)) {
+                mouseButtonsMask |= mask;
+                injectFallbackMouse(MotionEvent.ACTION_DOWN, mouseButtonsMask, fallbackX, fallbackY, 0f, 0f);
+            } else if ("up".equals(state)) {
+                mouseButtonsMask &= ~mask;
+                injectFallbackMouse(MotionEvent.ACTION_UP, mouseButtonsMask, fallbackX, fallbackY, 0f, 0f);
+            } else {
+                mouseButtonsMask |= mask;
+                injectFallbackMouse(MotionEvent.ACTION_DOWN, mouseButtonsMask, fallbackX, fallbackY, 0f, 0f);
+                try {
+                    Thread.sleep(25);
+                } catch (InterruptedException ignored) {
+                }
+                mouseButtonsMask &= ~mask;
+                injectFallbackMouse(MotionEvent.ACTION_UP, mouseButtonsMask, fallbackX, fallbackY, 0f, 0f);
+            }
+        }
+    }
+
+    private static synchronized void sendMouseScroll(float dx, float dy) {
+        if (!Float.isFinite(dx) || !Float.isFinite(dy)) return;
+        dx = Math.max(-500f, Math.min(500f, dx));
+        dy = Math.max(-500f, Math.min(500f, dy));
+        if (ensureMouseReady()) {
+            // Invert vertical axis: browser/Wayland positive dy = scroll down, HID negative Wheel = scroll down.
+            accScrollDx += dx;
+            accScrollDy += -dy;
+            int hPan = clampInt((int) accScrollDx, -127, 127);
+            int vWheel = clampInt((int) accScrollDy, -127, 127);
+            if (hPan == 0 && vWheel == 0) return;
+            accScrollDx -= hPan;
+            accScrollDy -= vWheel;
+            writeUhidReport(mouseButtonsMask, 0, 0, vWheel, hPan);
+        } else {
+            injectFallbackMouse(MotionEvent.ACTION_SCROLL, mouseButtonsMask, fallbackX, fallbackY, dx, -dy);
+        }
+    }
+
+    private static synchronized void hideMouse() {
+        if (mouseButtonsMask != 0 && uhidReady && uhidOut != null) {
+            writeUhidReport(0, 0, 0, 0, 0);
+        }
+        mouseButtonsMask = 0;
+        accMouseDx = 0f;
+        accMouseDy = 0f;
+        accScrollDx = 0f;
+        accScrollDy = 0f;
+        fallbackMouseActive = false;
+        if (uhidOut != null) {
+            try {
+                byte[] destroy = new byte[4];
+                putLe32(destroy, 0, UHID_DESTROY);
+                uhidOut.write(destroy);
+                uhidOut.flush();
+            } catch (Throwable ignored) {
+            }
+            try { uhidOut.close(); } catch (Throwable ignored) {}
+            uhidOut = null;
+        }
+        if (uhidRaf != null) {
+            try { uhidRaf.close(); } catch (Throwable ignored) {}
+            uhidRaf = null;
+        }
+        uhidReady = false;
+    }
+
+    private static synchronized String getMouseStatus() {
+        if (uhidReady) return "MOUSE uhid";
+        if (fallbackMouseActive) return "MOUSE fallback";
+        return "MOUSE idle";
     }
 
     private static boolean isValidPackage(String pkg) {
@@ -520,6 +860,27 @@ public class FastInputDaemon {
                             Float.parseFloat(p[2]), Float.parseFloat(p[3]),
                             Integer.parseInt(p[4]));
                 }
+            } else if (line.startsWith("mouse_move ")) {
+                String[] p = line.substring(11).trim().split("\\s+");
+                if (p.length >= 2) {
+                    sendMouseMove(Float.parseFloat(p[0]), Float.parseFloat(p[1]));
+                }
+            } else if (line.startsWith("mouse_click ")) {
+                String[] p = line.substring(12).trim().split("\\s+");
+                if (p.length >= 2) {
+                    sendMouseClick(p[0], p[1]);
+                }
+            } else if (line.startsWith("mouse_scroll ")) {
+                String[] p = line.substring(13).trim().split("\\s+");
+                if (p.length >= 2) {
+                    sendMouseScroll(Float.parseFloat(p[0]), Float.parseFloat(p[1]));
+                }
+            } else if ("mouse_hide".equals(line.trim())) {
+                hideMouse();
+                if (replyWriter != null) replyWriter.println("OK");
+            } else if ("mouse_status".equals(line.trim())) {
+                String out = getMouseStatus();
+                if (replyWriter != null) replyWriter.println(out);
             } else if (line.startsWith("text ")) {
                 sendText(line.substring(5));
             } else if (line.startsWith("launch ")) {

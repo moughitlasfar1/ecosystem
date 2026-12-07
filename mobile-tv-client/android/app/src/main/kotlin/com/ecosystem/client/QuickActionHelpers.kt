@@ -94,6 +94,91 @@ object QuickActionHelpers {
             "\"muted\":$muted,\"target\":\"tv\",\"can_next\":false,\"can_prev\":false}"
     }
 
+    fun buildMouseMovePayload(
+        deviceId: String,
+        timestampMs: Long,
+        dx: Float,
+        dy: Float,
+        target: String? = null
+    ): String? {
+        if (!dx.isFinite() || !dy.isFinite()) return null
+        val cx = dx.coerceIn(-2000f, 2000f)
+        val cy = dy.coerceIn(-2000f, 2000f)
+        val sb = StringBuilder()
+        sb.append("{\"type\":\"mouse_move\",\"device_id\":\"").append(escapeJson(deviceId)).append('"')
+        sb.append(",\"timestamp\":").append(timestampMs)
+        sb.append(",\"dx\":").append(String.format(java.util.Locale.US, "%.2f", cx))
+        sb.append(",\"dy\":").append(String.format(java.util.Locale.US, "%.2f", cy))
+        if (!target.isNullOrBlank()) {
+            sb.append(",\"target\":\"").append(escapeJson(target)).append('"')
+        }
+        sb.append('}')
+        return sb.toString()
+    }
+
+    fun buildMouseClickPayload(
+        deviceId: String,
+        timestampMs: Long,
+        button: String,
+        state: String = "click",
+        target: String? = null
+    ): String? {
+        val cleanBtn = when (button.trim().lowercase()) {
+            "left" -> "left"
+            "right" -> "right"
+            "middle" -> "middle"
+            else -> return null
+        }
+        val cleanState = when (state.trim().lowercase()) {
+            "click" -> "click"
+            "down" -> "down"
+            "up" -> "up"
+            else -> return null
+        }
+        val sb = StringBuilder()
+        sb.append("{\"type\":\"mouse_click\",\"device_id\":\"").append(escapeJson(deviceId)).append('"')
+        sb.append(",\"timestamp\":").append(timestampMs)
+        sb.append(",\"button\":\"").append(cleanBtn).append('"')
+        sb.append(",\"state\":\"").append(cleanState).append('"')
+        if (!target.isNullOrBlank()) {
+            sb.append(",\"target\":\"").append(escapeJson(target)).append('"')
+        }
+        sb.append('}')
+        return sb.toString()
+    }
+
+    fun buildMouseScrollPayload(
+        deviceId: String,
+        timestampMs: Long,
+        dx: Float,
+        dy: Float,
+        target: String? = null
+    ): String? {
+        if (!dx.isFinite() || !dy.isFinite()) return null
+        val cx = dx.coerceIn(-500f, 500f)
+        val cy = dy.coerceIn(-500f, 500f)
+        val sb = StringBuilder()
+        sb.append("{\"type\":\"mouse_scroll\",\"device_id\":\"").append(escapeJson(deviceId)).append('"')
+        sb.append(",\"timestamp\":").append(timestampMs)
+        sb.append(",\"dx\":").append(String.format(java.util.Locale.US, "%.2f", cx))
+        sb.append(",\"dy\":").append(String.format(java.util.Locale.US, "%.2f", cy))
+        if (!target.isNullOrBlank()) {
+            sb.append(",\"target\":\"").append(escapeJson(target)).append('"')
+        }
+        sb.append('}')
+        return sb.toString()
+    }
+
+    fun buildMouseHidePayload(
+        deviceId: String,
+        timestampMs: Long,
+        target: String = "tv"
+    ): String {
+        val cleanTarget = if (target == "pc") "pc" else "tv"
+        return "{\"type\":\"remote_pointer\",\"device_id\":\"${escapeJson(deviceId)}\"," +
+            "\"timestamp\":$timestampMs,\"action\":\"mouse_hide\",\"target\":\"$cleanTarget\"}"
+    }
+
     fun normalizeLaunchAction(raw: String?): String? {
         val cleaned = raw?.trim()?.lowercase() ?: return null
         return if (cleaned in VALID_ACTIONS) cleaned else null

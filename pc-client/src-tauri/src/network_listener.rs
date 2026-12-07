@@ -872,6 +872,7 @@ struct ConnectionAuth {
     skip_theme_syncs: usize,
     skip_clipboard_syncs: usize,
     skip_text_inputs: usize,
+    skip_mouse_inputs: usize,
     session_token: Option<String>,
     pre_auth_permit: Option<OwnedSemaphorePermit>,
     bulk_upload: Option<ActiveBulkUpload>,
@@ -907,6 +908,7 @@ impl ConnectionAuth {
                 skip_theme_syncs: 0,
                 skip_clipboard_syncs: 0,
                 skip_text_inputs: 0,
+                skip_mouse_inputs: 0,
                 session_token: None,
                 pre_auth_permit,
                 bulk_upload: None,
@@ -1913,6 +1915,16 @@ async fn handle_connection(
                                             auth.has_cap("input")
                                         }
                                     }
+                                    Some("mouse_move")
+                                    | Some("mouse_click")
+                                    | Some("mouse_scroll") => {
+                                        if auth.skip_mouse_inputs > 0 {
+                                            auth.skip_mouse_inputs -= 1;
+                                            false
+                                        } else {
+                                            auth.has_cap("input")
+                                        }
+                                    }
                                     _ => true,
                                 }
                             };
@@ -1957,6 +1969,26 @@ async fn handle_connection(
     }
 
     loop_result
+}
+
+fn route_mouse_with_adb(
+    state: &ServiceState,
+    auth: &mut ConnectionAuth,
+    target: Option<&str>,
+    raw_json: &str,
+    tv_adb_connected: bool,
+    pc_cmd: InputCommand,
+    tv_cmd: DeviceCommand,
+) {
+    if target == Some("tv") {
+        if tv_adb_connected {
+            let _ = state.adb_tx.send(tv_cmd);
+        } else if state.outbound_tx.send(raw_json.to_string()).is_ok() {
+            auth.skip_mouse_inputs += 1;
+        }
+    } else {
+        let _ = state.input_tx.send(pc_cmd);
+    }
 }
 
 async fn process_envelope_async(
@@ -2439,22 +2471,59 @@ async fn process_envelope_async(
             }
 
             match other_event {
-                EcosystemEvent::MouseMove { dx, dy } => {
-                    let _ = state.input_tx.send(InputCommand::MouseMove { dx, dy });
+                EcosystemEvent::MouseMove { dx, dy, target } => {
+                    route_mouse_with_adb(
+                        state,
+                        auth,
+                        target.as_deref(),
+                        raw_json,
+                        tv_adb_bridge::find_serial_for_target(DeviceTarget::Tv).is_some(),
+                        InputCommand::MouseMove { dx, dy },
+                        DeviceCommand::MouseMove {
+                            target: DeviceTarget::Tv,
+                            dx,
+                            dy,
+                        },
+                    );
                 }
 
                 EcosystemEvent::MouseClick {
                     button,
                     state: btn_state,
+                    target,
                 } => {
-                    let _ = state.input_tx.send(InputCommand::MouseClick {
-                        button,
-                        state: btn_state,
-                    });
+                    route_mouse_with_adb(
+                        state,
+                        auth,
+                        target.as_deref(),
+                        raw_json,
+                        tv_adb_bridge::find_serial_for_target(DeviceTarget::Tv).is_some(),
+                        InputCommand::MouseClick {
+                            button: button.clone(),
+                            state: btn_state.clone(),
+                        },
+                        DeviceCommand::MouseClick {
+                            target: DeviceTarget::Tv,
+                            button,
+                            state: btn_state,
+                        },
+                    );
                 }
 
-                EcosystemEvent::MouseScroll { dx, dy } => {
-                    let _ = state.input_tx.send(InputCommand::MouseScroll { dx, dy });
+                EcosystemEvent::MouseScroll { dx, dy, target } => {
+                    route_mouse_with_adb(
+                        state,
+                        auth,
+                        target.as_deref(),
+                        raw_json,
+                        tv_adb_bridge::find_serial_for_target(DeviceTarget::Tv).is_some(),
+                        InputCommand::MouseScroll { dx, dy },
+                        DeviceCommand::MouseScroll {
+                            target: DeviceTarget::Tv,
+                            dx,
+                            dy,
+                        },
+                    );
                 }
 
                 EcosystemEvent::TextInput { text, target } => {
@@ -2988,6 +3057,20 @@ async fn process_envelope_async(
                             }
                             let _ = state.outbound_tx.send(raw_json.to_string());
                         }
+                    } else {
+                        let _ = state.outbound_tx.send(raw_json.to_string());
+                    }
+                }
+
+                EcosystemEvent::RemotePointer {
+                    ref action,
+                    ref target,
+                    ..
+                } if action == "mouse_hide" && target == "tv" => {
+                    if tv_adb_bridge::find_serial_for_target(DeviceTarget::Tv).is_some() {
+                        let _ = state.adb_tx.send(DeviceCommand::MouseHide {
+                            target: DeviceTarget::Tv,
+                        });
                     } else {
                         let _ = state.outbound_tx.send(raw_json.to_string());
                     }
@@ -4657,6 +4740,78 @@ mod tests {
             EcosystemEvent::TransferReject { ref transfer_id, .. }
                 if transfer_id == "tx-consent-reject"
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn routes_mouse_events_by_target_and_tv_adb_availability() {
+        let (state, mut input_rx, mut adb_rx, dir) = test_state();
+        let mut outbound_rx = state.outbound_tx.subscribe();
+        let (mut auth, _, _) = ConnectionAuth::new("127.0.0.1".to_string(), None);
+
+        // 1. target = "tv" with ADB connected -> goes to adb_tx only
+        route_mouse_with_adb(
+            &state,
+            &mut auth,
+            Some("tv"),
+            "{\"type\":\"mouse_move\",\"dx\":10,\"dy\":5,\"target\":\"tv\"}",
+            true,
+            InputCommand::MouseMove { dx: 10.0, dy: 5.0 },
+            DeviceCommand::MouseMove {
+                target: DeviceTarget::Tv,
+                dx: 10.0,
+                dy: 5.0,
+            },
+        );
+        assert!(matches!(
+            adb_rx.try_recv(),
+            Ok(DeviceCommand::MouseMove { target: DeviceTarget::Tv, .. })
+        ));
+        assert!(input_rx.try_recv().is_err());
+        assert_eq!(auth.skip_mouse_inputs, 0);
+
+        // 2. target = "tv" without ADB -> broadcasts over outbound_tx & increments skip_mouse_inputs
+        let raw_tv = "{\"type\":\"mouse_click\",\"button\":\"right\",\"state\":\"click\",\"target\":\"tv\"}";
+        route_mouse_with_adb(
+            &state,
+            &mut auth,
+            Some("tv"),
+            raw_tv,
+            false,
+            InputCommand::MouseClick {
+                button: "right".to_string(),
+                state: "click".to_string(),
+            },
+            DeviceCommand::MouseClick {
+                target: DeviceTarget::Tv,
+                button: "right".to_string(),
+                state: "click".to_string(),
+            },
+        );
+        assert_eq!(outbound_rx.try_recv().unwrap(), raw_tv);
+        assert!(input_rx.try_recv().is_err());
+        assert_eq!(auth.skip_mouse_inputs, 1);
+
+        // 3. target = None / "pc" -> goes to PC input_tx
+        route_mouse_with_adb(
+            &state,
+            &mut auth,
+            None,
+            "{\"type\":\"mouse_scroll\",\"dx\":0,\"dy\":-2}",
+            true,
+            InputCommand::MouseScroll { dx: 0.0, dy: -2.0 },
+            DeviceCommand::MouseScroll {
+                target: DeviceTarget::Tv,
+                dx: 0.0,
+                dy: -2.0,
+            },
+        );
+        assert!(matches!(
+            input_rx.try_recv(),
+            Ok(InputCommand::MouseScroll { .. })
+        ));
+        assert!(adb_rx.try_recv().is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

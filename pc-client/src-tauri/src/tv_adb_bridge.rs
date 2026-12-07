@@ -2,9 +2,11 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, Notify};
 
 use crate::pairing::PairingManager;
@@ -51,31 +53,277 @@ pub enum DeviceCommand {
         y2: i32,
         duration_ms: u32,
     },
+    MouseMove {
+        target: DeviceTarget,
+        dx: f32,
+        dy: f32,
+    },
+    MouseClick {
+        target: DeviceTarget,
+        button: String,
+        state: String,
+    },
+    MouseScroll {
+        target: DeviceTarget,
+        dx: f32,
+        dy: f32,
+    },
+    MouseHide {
+        target: DeviceTarget,
+    },
     ExpandNotifications { target: DeviceTarget },
+}
+
+pub fn format_mouse_move_command(dx: f32, dy: f32) -> Option<String> {
+    if !dx.is_finite() || !dy.is_finite() {
+        return None;
+    }
+    Some(format!(
+        "mouse_move {:.2} {:.2}\n",
+        dx.clamp(-2000.0, 2000.0),
+        dy.clamp(-2000.0, 2000.0)
+    ))
+}
+
+pub fn format_mouse_click_command(button: &str, state: &str) -> Option<String> {
+    let clean_button = match button.trim().to_ascii_lowercase().as_str() {
+        "left" => "left",
+        "right" => "right",
+        "middle" => "middle",
+        _ => return None,
+    };
+    let clean_state = match state.trim().to_ascii_lowercase().as_str() {
+        "click" => "click",
+        "down" => "down",
+        "up" => "up",
+        _ => return None,
+    };
+    Some(format!("mouse_click {} {}\n", clean_button, clean_state))
+}
+
+pub fn format_mouse_scroll_command(dx: f32, dy: f32) -> Option<String> {
+    if !dx.is_finite() || !dy.is_finite() {
+        return None;
+    }
+    Some(format!(
+        "mouse_scroll {:.2} {:.2}\n",
+        dx.clamp(-500.0, 500.0),
+        dy.clamp(-500.0, 500.0)
+    ))
 }
 
 pub type TvCommand = DeviceCommand;
 
 static CACHED_DEVICES: OnceLock<Arc<RwLock<Vec<AdbDeviceInfo>>>> = OnceLock::new();
+static KNOWN_ADB_HOSTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+pub fn is_valid_tcp_adb_endpoint(serial: &str) -> bool {
+    let trimmed = serial.trim();
+    let Some((host, port_str)) = trimmed.split_once(':') else {
+        return false;
+    };
+    if port_str.contains(':') {
+        return false;
+    }
+    let Ok(ip) = host.parse::<Ipv4Addr>() else {
+        return false;
+    };
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+        return false;
+    }
+    matches!(port_str.parse::<u16>(), Ok(p) if p > 0)
+}
+
+fn known_adb_hosts_path() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .map(|h| h.join(".config"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("ecosystem-pc").join("adb_known_hosts.json")
+}
+
+pub fn load_known_adb_hosts_from(path: &Path) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<Vec<String>>(&raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in parsed {
+        let trimmed = item.trim().to_string();
+        if is_valid_tcp_adb_endpoint(&trimmed) && !out.contains(&trimmed) {
+            out.push(trimmed);
+        }
+    }
+    out
+}
+
+pub fn save_known_adb_hosts_to(path: &Path, hosts: &[String]) {
+    let mut clean = Vec::new();
+    for h in hosts {
+        let trimmed = h.trim().to_string();
+        if is_valid_tcp_adb_endpoint(&trimmed) && !clean.contains(&trimmed) {
+            clean.push(trimmed);
+        }
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&clean) {
+        if std::fs::write(path, json).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(path) {
+                    let mut perms = meta.permissions();
+                    perms.set_mode(0o600);
+                    let _ = std::fs::set_permissions(path, perms);
+                }
+            }
+        }
+    }
+}
+
+fn known_adb_hosts_store() -> &'static Mutex<Vec<String>> {
+    KNOWN_ADB_HOSTS.get_or_init(|| Mutex::new(load_known_adb_hosts_from(&known_adb_hosts_path())))
+}
+
+pub fn record_known_adb_host(serial: &str) {
+    let trimmed = serial.trim();
+    if !is_valid_tcp_adb_endpoint(trimmed) {
+        return;
+    }
+    let store = known_adb_hosts_store();
+    if let Ok(mut guard) = store.lock() {
+        if !guard.iter().any(|h| h == trimmed) {
+            guard.push(trimmed.to_string());
+            save_known_adb_hosts_to(&known_adb_hosts_path(), &guard);
+            println!("[Ecosystem][ADB] Persisted TV TCP ADB host: {}", trimmed);
+        }
+    }
+}
+
+fn snapshot_known_adb_hosts() -> Vec<String> {
+    known_adb_hosts_store()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+fn try_adb_connect_blocking(host: &str) -> bool {
+    let Ok(mut child) = Command::new("adb")
+        .args(["connect", host])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+
+    for _ in 0..35 {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let mut stdout_str = String::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = std::io::Read::read_to_string(&mut out, &mut stdout_str);
+                }
+                let lower = stdout_str.to_lowercase();
+                return lower.contains("connected to") || lower.contains("already connected");
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
+}
+
+fn reconnect_missing_tv_adb(
+    current_devices: &[AdbDeviceInfo],
+    last_attempt: &mut HashMap<String, Instant>,
+) -> bool {
+    if current_devices.iter().any(|d| d.target == "tv") {
+        return false;
+    }
+    let now = Instant::now();
+    let mut connected_any = false;
+    for host in snapshot_known_adb_hosts() {
+        let due = last_attempt
+            .get(&host)
+            .map(|t| now.duration_since(*t) >= Duration::from_secs(20))
+            .unwrap_or(true);
+        if !due {
+            continue;
+        }
+        last_attempt.insert(host.clone(), now);
+        if try_adb_connect_blocking(&host) {
+            println!("[Ecosystem][ADB] Auto-reconnected TV ADB at {}", host);
+            connected_any = true;
+            break;
+        }
+    }
+    connected_any
+}
+
+fn spawn_tv_mdns_browser() {
+    let _ = std::thread::Builder::new()
+        .name("ecosystem-tv-mdns-browser".to_string())
+        .spawn(|| {
+            let Ok(daemon) = mdns_sd::ServiceDaemon::new() else {
+                return;
+            };
+            let Ok(rx) = daemon.browse(crate::discovery::SERVICE_TYPE) else {
+                let _ = daemon.shutdown();
+                return;
+            };
+            while let Ok(event) = rx.recv() {
+                if let mdns_sd::ServiceEvent::ServiceResolved(info) = event {
+                    if info.get_property_val_str("device_type") == Some("tv") {
+                        for ip in info.get_addresses_v4() {
+                            if !ip.is_loopback() && !ip.is_unspecified() {
+                                record_known_adb_host(&format!("{}:5555", ip));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+}
 
 fn device_cache() -> &'static Arc<RwLock<Vec<AdbDeviceInfo>>> {
     CACHED_DEVICES.get_or_init(|| {
-        let initial = query_adb_devices_blocking();
+        spawn_tv_mdns_browser();
+        let mut initial = query_adb_devices_blocking();
+        let mut last_reconnect_attempt: HashMap<String, Instant> = HashMap::new();
+        if reconnect_missing_tv_adb(&initial, &mut last_reconnect_attempt) {
+            initial = query_adb_devices_blocking();
+        }
         let initial_serials: Vec<String> = initial.iter().map(|d| d.serial.clone()).collect();
         let cache = Arc::new(RwLock::new(initial));
         let bg = Arc::clone(&cache);
         let _ = std::thread::Builder::new()
             .name("ecosystem-adb-poller".to_string())
             .spawn(move || {
-                let mut last_tcp_check: HashMap<String, std::time::Instant> = HashMap::new();
+                let mut last_tcp_check: HashMap<String, Instant> = HashMap::new();
                 for serial in initial_serials {
-                    last_tcp_check.insert(serial.clone(), std::time::Instant::now());
+                    last_tcp_check.insert(serial.clone(), Instant::now());
                     ensure_device_tcp_fast_input(&serial);
                 }
                 loop {
                     std::thread::sleep(Duration::from_secs(6));
-                    let next = query_adb_devices_blocking();
-                    let now = std::time::Instant::now();
+                    let mut next = query_adb_devices_blocking();
+                    if reconnect_missing_tv_adb(&next, &mut last_reconnect_attempt) {
+                        next = query_adb_devices_blocking();
+                    }
+                    let now = Instant::now();
                     for dev in &next {
                         let due = last_tcp_check
                             .get(&dev.serial)
@@ -257,6 +505,31 @@ pub fn spawn_tv_adb_bridge() -> mpsc::UnboundedSender<DeviceCommand> {
                                 target,
                                 format!("swipe {} {} {} {} {}\n", x1, y1, x2, y2, duration_ms),
                             ),
+                            DeviceCommand::MouseMove { target, dx, dy } => {
+                                let Some(line) = format_mouse_move_command(dx, dy) else {
+                                    continue;
+                                };
+                                (target, line)
+                            }
+                            DeviceCommand::MouseClick {
+                                target,
+                                button,
+                                state,
+                            } => {
+                                let Some(line) = format_mouse_click_command(&button, &state) else {
+                                    continue;
+                                };
+                                (target, line)
+                            }
+                            DeviceCommand::MouseScroll { target, dx, dy } => {
+                                let Some(line) = format_mouse_scroll_command(dx, dy) else {
+                                    continue;
+                                };
+                                (target, line)
+                            }
+                            DeviceCommand::MouseHide { target } => {
+                                (target, "mouse_hide\n".to_string())
+                            }
                             DeviceCommand::Text { target, text } => {
                                 let clean = text.replace(['\r', '\n'], " ");
                                 if clean.is_empty() {
@@ -382,6 +655,9 @@ fn query_adb_devices_blocking() -> Vec<AdbDeviceInfo> {
             .replace('_', " ");
 
         let target = classify_adb_target(serial, &model);
+        if target == "tv" && is_valid_tcp_adb_endpoint(serial) {
+            record_known_adb_host(serial);
+        }
         let (width, height) = if target == "tv" {
             (1920, 1080)
         } else {
@@ -1437,6 +1713,66 @@ AudioPlaybackMonitor:
         assert_eq!(
             classify_adb_target("192.168.1.245:5555", "Infiniton 4K Android TV"),
             "tv"
+        );
+    }
+
+    #[test]
+    fn mouse_command_formatters_clamp_and_validate() {
+        assert_eq!(
+            format_mouse_move_command(12.5, -4.25).as_deref(),
+            Some("mouse_move 12.50 -4.25\n")
+        );
+        assert_eq!(
+            format_mouse_move_command(9999.0, -9999.0).as_deref(),
+            Some("mouse_move 2000.00 -2000.00\n")
+        );
+        assert_eq!(format_mouse_move_command(f32::NAN, 1.0), None);
+        assert_eq!(
+            format_mouse_click_command("RIGHT", "down").as_deref(),
+            Some("mouse_click right down\n")
+        );
+        assert_eq!(format_mouse_click_command("bad;btn", "click"), None);
+        assert_eq!(format_mouse_click_command("left", "bad"), None);
+        assert_eq!(
+            format_mouse_scroll_command(-999.0, 999.0).as_deref(),
+            Some("mouse_scroll -500.00 500.00\n")
+        );
+        assert_eq!(format_mouse_scroll_command(0.0, f32::INFINITY), None);
+    }
+
+    #[test]
+    fn tcp_adb_endpoint_validation_and_persistence_work() {
+        assert!(is_valid_tcp_adb_endpoint("192.168.1.245:5555"));
+        assert!(!is_valid_tcp_adb_endpoint("127.0.0.1:5555"));
+        assert!(!is_valid_tcp_adb_endpoint("0.0.0.0:5555"));
+        assert!(!is_valid_tcp_adb_endpoint(
+            "adb-48091FDAS00776-2iTftk._adb-tls-connect._tcp"
+        ));
+        assert!(!is_valid_tcp_adb_endpoint("192.168.1.245:0"));
+        assert!(!is_valid_tcp_adb_endpoint("192.168.1.245:5555;rm -rf"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "eco_adb_hosts_test_{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        save_known_adb_hosts_to(
+            &tmp,
+            &[
+                "192.168.1.245:5555".to_string(),
+                "192.168.1.245:5555".to_string(),
+                "invalid-serial".to_string(),
+                "192.168.1.246:5555".to_string(),
+            ],
+        );
+        let loaded = load_known_adb_hosts_from(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(
+            loaded,
+            vec![
+                "192.168.1.245:5555".to_string(),
+                "192.168.1.246:5555".to_string()
+            ]
         );
     }
 }

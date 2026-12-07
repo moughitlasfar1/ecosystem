@@ -79,10 +79,24 @@
   let ucTarget = $state<'phone' | 'tv'>('phone');
   let ucEdge = $state<'right' | 'left'>('right');
   let ucPointerLocked = $state(false);
+  let ucOsPointerLocked = $state(false);
   let ucCursorX = $state(0.5);
   let ucCursorY = $state(0.5);
   let ucDragStart: { x: number; y: number; clientX: number; clientY: number } | null = null;
   let ucLastMoveMs = 0;
+
+  let tvMouseActive = $state(false);
+  let tvMousePointerLocked = $state(false);
+  let tvMouseSensitivity = $state(1.5);
+  let tvMousePadEl: HTMLElement | null = $state(null);
+  let tvMouseLastX: number | null = null;
+  let tvMouseLastY: number | null = null;
+  let tvMousePendingDx = 0;
+  let tvMousePendingDy = 0;
+  let tvMouseFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  const tvMouseHeldButtons = new Set<'left' | 'right' | 'middle'>();
+  let ucLastClientX: number | null = null;
+  let ucLastClientY: number | null = null;
   let dragHovering = $state(false);
   let droppedPaths = $state<string[]>([]);
   let ringingTarget = $state<'phone' | 'tv' | null>(null);
@@ -653,6 +667,24 @@
       run: () => {
         activeTarget = 'tv';
         activeTab = 'control';
+      },
+    },
+    {
+      id: 'tv_mouse',
+      title: tvMouseActive ? 'Stop TV Mouse (PC Mouse)' : 'Control TV Cursor with PC Mouse',
+      subtitle: 'Capture your PC mouse & wheel to drive a real mouse cursor on Android TV (Ctrl+Shift+M)',
+      keywords: 'tv mouse pc cursor pointer wheel click uhid android tv',
+      badge: 'Control',
+      run: () => {
+        if (tvMouseActive) {
+          return releaseTvMouse();
+        }
+        activeTarget = 'tv';
+        activeTab = 'control';
+        setTimeout(() => {
+          const pad = (tvMousePadEl ?? document.querySelector('.tv-mouse-pad')) as HTMLElement | null;
+          engageTvMouse(pad ?? undefined);
+        }, 40);
       },
     },
     {
@@ -1387,9 +1419,182 @@
     }
   }
 
+  function requestPointerLockSafe(el?: HTMLElement | null) {
+    if (!el) return;
+    try {
+      const res = el.requestPointerLock?.() as unknown as Promise<void> | undefined;
+      if (res && typeof res.catch === 'function') {
+        res.catch(() => {});
+      }
+    } catch {
+      // Fallback relative tracking handles environments without pointer lock
+    }
+  }
+
+  function mapPcMouseButton(btn: number): 'left' | 'right' | 'middle' {
+    if (btn === 2) return 'right';
+    if (btn === 1) return 'middle';
+    return 'left';
+  }
+
+  function flushTvMouseDeltas() {
+    if (Math.abs(tvMousePendingDx) > 0.05 || Math.abs(tvMousePendingDy) > 0.05) {
+      const dx = tvMousePendingDx;
+      const dy = tvMousePendingDy;
+      tvMousePendingDx = 0;
+      tvMousePendingDy = 0;
+      invoke('send_device_mouse_move', { target: 'tv', dx, dy }).catch(() => {});
+    }
+  }
+
+  function queueTvMouseDelta(dx: number, dy: number) {
+    tvMousePendingDx += dx * tvMouseSensitivity;
+    tvMousePendingDy += dy * tvMouseSensitivity;
+    if (tvMouseFlushTimer !== null) return;
+    flushTvMouseDeltas();
+    tvMouseFlushTimer = setTimeout(() => {
+      tvMouseFlushTimer = null;
+      flushTvMouseDeltas();
+    }, 8);
+  }
+
+  function releaseHeldTvButtons() {
+    for (const btn of Array.from(tvMouseHeldButtons)) {
+      tvMouseHeldButtons.delete(btn);
+      invoke('send_device_mouse_click', { target: 'tv', button: btn, state: 'up' }).catch(() => {});
+    }
+  }
+
+  function engageTvMouse(el?: HTMLElement) {
+    const pad = el ?? tvMousePadEl;
+    tvMouseActive = true;
+    tvMouseLastX = null;
+    tvMouseLastY = null;
+    pad?.focus();
+    requestPointerLockSafe(pad);
+  }
+
+  function releaseTvMouse() {
+    if (tvMouseFlushTimer !== null) {
+      clearTimeout(tvMouseFlushTimer);
+      tvMouseFlushTimer = null;
+    }
+    flushTvMouseDeltas();
+    releaseHeldTvButtons();
+    if (tvMousePadEl && document.pointerLockElement === tvMousePadEl) {
+      try {
+        document.exitPointerLock?.();
+      } catch {
+        // Ignore if not locked
+      }
+    }
+    tvMouseActive = false;
+    tvMousePointerLocked = false;
+    tvMouseLastX = null;
+    tvMouseLastY = null;
+  }
+
+  async function hideTvMouse() {
+    await invoke('hide_device_mouse', { target: 'tv' }).catch(() => {});
+  }
+
+  function onTvMouseMove(e: MouseEvent) {
+    if (!tvMouseActive) return;
+    let dx = 0;
+    let dy = 0;
+    if (tvMousePointerLocked) {
+      dx = e.movementX;
+      dy = e.movementY;
+    } else {
+      if (tvMouseLastX !== null && tvMouseLastY !== null) {
+        dx = e.clientX - tvMouseLastX;
+        dy = e.clientY - tvMouseLastY;
+      }
+      tvMouseLastX = e.clientX;
+      tvMouseLastY = e.clientY;
+    }
+    if (dx !== 0 || dy !== 0) {
+      queueTvMouseDelta(dx, dy);
+    }
+  }
+
+  function onTvMouseDown(e: MouseEvent) {
+    const el = e.currentTarget as HTMLElement;
+    if (!tvMouseActive) {
+      tvMouseLastX = e.clientX;
+      tvMouseLastY = e.clientY;
+      engageTvMouse(el);
+      return;
+    }
+    e.preventDefault();
+    el.focus();
+    const button = mapPcMouseButton(e.button);
+    tvMouseHeldButtons.add(button);
+    flushTvMouseDeltas();
+    invoke('send_device_mouse_click', { target: 'tv', button, state: 'down' }).catch(() => {});
+  }
+
+  function onTvMouseUp(e: MouseEvent) {
+    if (!tvMouseActive) return;
+    const button = mapPcMouseButton(e.button);
+    if (!tvMouseHeldButtons.has(button)) return;
+    tvMouseHeldButtons.delete(button);
+    flushTvMouseDeltas();
+    invoke('send_device_mouse_click', { target: 'tv', button, state: 'up' }).catch(() => {});
+  }
+
+  function onTvMouseWheel(e: WheelEvent) {
+    if (!tvMouseActive) return;
+    e.preventDefault();
+    const scale = e.deltaMode === 1 ? 1.0 : 1 / 40;
+    const dx = e.deltaX * scale;
+    const dy = e.deltaY * scale;
+    if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) {
+      invoke('send_device_mouse_scroll', { target: 'tv', dx, dy }).catch(() => {});
+    }
+  }
+
+  async function forwardCapturedKey(e: KeyboardEvent, target: 'phone' | 'tv'): Promise<boolean> {
+    if (e.key === 'Escape') {
+      return false;
+    }
+    e.preventDefault();
+    if (e.key === 'ArrowUp') {
+      await invoke('send_device_key', { target, key: 'DpadUp' });
+    } else if (e.key === 'ArrowDown') {
+      await invoke('send_device_key', { target, key: 'DpadDown' });
+    } else if (e.key === 'ArrowLeft') {
+      await invoke('send_device_key', { target, key: 'DpadLeft' });
+    } else if (e.key === 'ArrowRight') {
+      await invoke('send_device_key', { target, key: 'DpadRight' });
+    } else if (e.key === 'Enter') {
+      await invoke('send_device_key', { target, key: target === 'tv' ? 'Return' : 'DpadCenter' });
+    } else if (e.key === 'Backspace') {
+      await invoke('send_device_key', { target, key: target === 'tv' ? 'Backspace' : 'Back' });
+    } else if (e.key === 'Home') {
+      await invoke('send_device_key', { target, key: 'Home' });
+    } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      await invoke('send_device_text', { target, text: e.key });
+    }
+    return true;
+  }
+
+  async function onTvMouseKeyDown(e: KeyboardEvent) {
+    if (!tvMouseActive) return;
+    const cont = await forwardCapturedKey(e, 'tv');
+    if (!cont) {
+      releaseTvMouse();
+    }
+  }
+
   async function engageUniversalControl(el?: HTMLElement) {
     ucPointerLocked = true;
+    ucLastClientX = null;
+    ucLastClientY = null;
     el?.focus();
+    if (ucTarget === 'tv') {
+      requestPointerLockSafe(el);
+    }
     await invoke('set_universal_control', { active: true, target: ucTarget, edge: ucEdge });
     await invoke('universal_control_set_pos', { x: ucCursorX, y: ucCursorY });
     await refreshStatus();
@@ -1398,6 +1603,14 @@
   async function releaseUniversalControl() {
     ucPointerLocked = false;
     ucDragStart = null;
+    ucLastClientX = null;
+    ucLastClientY = null;
+    releaseHeldTvButtons();
+    if (document.pointerLockElement?.classList.contains('uc-pad')) {
+      try {
+        document.exitPointerLock?.();
+      } catch {}
+    }
     await invoke('set_universal_control', { active: false, target: ucTarget, edge: ucEdge });
     await refreshStatus();
   }
@@ -1415,6 +1628,26 @@
     const { x, y } = mapUcCoords(e);
     ucCursorX = x;
     ucCursorY = y;
+    if (ucTarget === 'tv') {
+      const locked = !!document.pointerLockElement?.classList.contains('uc-pad');
+      let dx = 0;
+      let dy = 0;
+      if (locked) {
+        dx = e.movementX;
+        dy = e.movementY;
+      } else {
+        if (ucLastClientX !== null && ucLastClientY !== null) {
+          dx = e.clientX - ucLastClientX;
+          dy = e.clientY - ucLastClientY;
+        }
+        ucLastClientX = e.clientX;
+        ucLastClientY = e.clientY;
+      }
+      if (dx !== 0 || dy !== 0) {
+        queueTvMouseDelta(dx, dy);
+      }
+      return;
+    }
     const now = performance.now();
     if (now - ucLastMoveMs < 16) return; // 60 Hz smooth throttle
     ucLastMoveMs = now;
@@ -1427,11 +1660,20 @@
       const { x, y } = mapUcCoords(e);
       ucCursorX = x;
       ucCursorY = y;
+      ucLastClientX = e.clientX;
+      ucLastClientY = e.clientY;
       await engageUniversalControl(el);
       return;
     }
     e.preventDefault();
     el.focus();
+    if (ucTarget === 'tv') {
+      const button = mapPcMouseButton(e.button);
+      tvMouseHeldButtons.add(button);
+      flushTvMouseDeltas();
+      await invoke('send_device_mouse_click', { target: 'tv', button, state: 'down' });
+      return;
+    }
     if (e.button === 2) {
       await invoke('send_device_key', { target: ucTarget, key: 'Back' });
       return;
@@ -1444,7 +1686,17 @@
   }
 
   async function onUcMouseUp(e: MouseEvent) {
-    if (!ucPointerLocked || !ucDragStart) return;
+    if (!ucPointerLocked) return;
+    if (ucTarget === 'tv') {
+      const button = mapPcMouseButton(e.button);
+      if (tvMouseHeldButtons.has(button)) {
+        tvMouseHeldButtons.delete(button);
+        flushTvMouseDeltas();
+        await invoke('send_device_mouse_click', { target: 'tv', button, state: 'up' });
+      }
+      return;
+    }
+    if (!ucDragStart) return;
     const start = ucDragStart;
     ucDragStart = null;
     const { x, y } = mapUcCoords(e);
@@ -1452,8 +1704,8 @@
     ucCursorY = y;
     const dist = Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY);
     const dev = adbTargets.find((d) => d.target === ucTarget);
-    const w = dev?.width ?? (ucTarget === 'tv' ? 1920 : 1080);
-    const h = dev?.height ?? (ucTarget === 'tv' ? 1080 : 2400);
+    const w = dev?.width ?? 1080;
+    const h = dev?.height ?? 2400;
     if (dist < 12) {
       await invoke('universal_control_set_pos', { x, y });
       await invoke('universal_control_click', { width: w, height: h });
@@ -1473,9 +1725,18 @@
   async function onUcWheel(e: WheelEvent) {
     if (!ucPointerLocked) return;
     e.preventDefault();
+    if (ucTarget === 'tv') {
+      const scale = e.deltaMode === 1 ? 1.0 : 1 / 40;
+      const dx = e.deltaX * scale;
+      const dy = e.deltaY * scale;
+      if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) {
+        await invoke('send_device_mouse_scroll', { target: 'tv', dx, dy });
+      }
+      return;
+    }
     const dev = adbTargets.find((d) => d.target === ucTarget);
-    const w = dev?.width ?? (ucTarget === 'tv' ? 1920 : 1080);
-    const h = dev?.height ?? (ucTarget === 'tv' ? 1080 : 2400);
+    const w = dev?.width ?? 1080;
+    const h = dev?.height ?? 2400;
     const dy = e.deltaY > 0 ? -0.18 : 0.18;
     const y2 = Math.max(0.05, Math.min(0.95, ucCursorY + dy));
     await invoke('universal_control_swipe', {
@@ -1491,19 +1752,9 @@
 
   async function onUcKeyDown(e: KeyboardEvent) {
     if (!ucPointerLocked) return;
-    if (e.key === 'Escape') {
+    const cont = await forwardCapturedKey(e, ucTarget);
+    if (!cont) {
       await releaseUniversalControl();
-      return;
-    }
-    e.preventDefault();
-    if (e.key === 'Enter') {
-      await invoke('send_device_key', { target: ucTarget, key: 'DpadCenter' });
-    } else if (e.key === 'Backspace') {
-      await invoke('send_device_key', { target: ucTarget, key: 'Back' });
-    } else if (e.key === 'Home') {
-      await invoke('send_device_key', { target: ucTarget, key: 'Home' });
-    } else if (e.key.length === 1) {
-      await invoke('send_device_text', { target: ucTarget, text: e.key });
     }
   }
 
@@ -1749,6 +2000,15 @@
           return;
         }
       }
+      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'm') {
+        e.preventDefault();
+        if (tvMouseActive) {
+          releaseTvMouse();
+        } else {
+          invoke('toggle_tv_mouse_overlay').catch(() => {});
+        }
+        return;
+      }
       if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'u') {
         e.preventDefault();
         if (ucPointerLocked) {
@@ -1766,10 +2026,32 @@
         }
       }
     };
+    const onPointerLockChange = () => {
+      const lockEl = document.pointerLockElement;
+      const nowLocked = !!tvMousePadEl && lockEl === tvMousePadEl;
+      if (tvMousePointerLocked && !nowLocked && tvMouseActive) {
+        releaseTvMouse();
+      } else {
+        tvMousePointerLocked = nowLocked;
+      }
+      const nowUcLocked = !!lockEl && lockEl.classList.contains('uc-pad');
+      if (ucOsPointerLocked && !nowUcLocked && ucPointerLocked) {
+        releaseUniversalControl();
+      }
+      ucOsPointerLocked = nowUcLocked;
+    };
+    const onWindowBlur = () => {
+      clearAllHoldTimers();
+      releaseHeldTvButtons();
+      if (tvMouseActive) {
+        releaseTvMouse();
+      }
+    };
     window.addEventListener('keydown', onGlobalKey);
     window.addEventListener('pointerup', clearAllHoldTimers);
     window.addEventListener('pointercancel', clearAllHoldTimers);
-    window.addEventListener('blur', clearAllHoldTimers);
+    window.addEventListener('blur', onWindowBlur);
+    document.addEventListener('pointerlockchange', onPointerLockChange);
     let unlistenDrop: (() => void) | null = null;
     getCurrentWebview()
       .onDragDropEvent((event) => {
@@ -1802,7 +2084,8 @@
       window.removeEventListener('keydown', onGlobalKey);
       window.removeEventListener('pointerup', clearAllHoldTimers);
       window.removeEventListener('pointercancel', clearAllHoldTimers);
-      window.removeEventListener('blur', clearAllHoldTimers);
+      window.removeEventListener('blur', onWindowBlur);
+      document.removeEventListener('pointerlockchange', onPointerLockChange);
       if (unlistenDrop) unlistenDrop();
     };
   });
@@ -2800,7 +3083,17 @@
         <div class="surface-card">
           <div class="card-top">
             <h3>{activeTarget === 'tv' ? (tvDevice()?.model ?? 'Android TV') : (phoneDevice()?.model ?? 'Pixel Phone')}</h3>
-            <button class="btn-primary-sm" onclick={openMirror}>60fps Live Mirror</button>
+            <div class="pill-row">
+              {#if activeTarget === 'tv'}
+                <button
+                  class={tvMouseActive ? 'btn-coral-sm' : 'btn-soft'}
+                  onclick={() => (tvMouseActive ? releaseTvMouse() : engageTvMouse())}
+                >
+                  {tvMouseActive ? 'Stop PC Mouse' : '🖱️ PC Mouse'}
+                </button>
+              {/if}
+              <button class="btn-primary-sm" onclick={openMirror}>60fps Live Mirror</button>
+            </div>
           </div>
 
           <div class="dpad-cluster">
@@ -2957,6 +3250,67 @@
         </div>
 
         <div class="right-col">
+          {#if activeTarget === 'tv'}
+            <div class="surface-card">
+              <div class="card-top">
+                <h3>TV Mouse · Use PC Mouse</h3>
+                <span class="device-badge badge-indigo">
+                  {tvMouseActive ? (tvMousePointerLocked ? 'Pointer Locked · Esc' : 'Live Capture · Esc') : 'Ctrl+Shift+M'}
+                </span>
+              </div>
+              <div class="pill-row" style="align-items: center; margin-top: 6px;">
+                {#if tvMouseActive}
+                  <button class="btn-coral-sm" onclick={releaseTvMouse}>Stop (Esc)</button>
+                {:else}
+                  <button class="btn-primary-sm" onclick={() => engageTvMouse()}>Use PC Mouse</button>
+                {/if}
+                <button
+                  class="btn-soft"
+                  onclick={() => invoke('toggle_tv_mouse_overlay').catch(() => {})}
+                  title="Global background shortcut: Ctrl+Shift+M"
+                >
+                  Overlay (Ctrl+Shift+M)
+                </button>
+                <button class="btn-soft" onclick={hideTvMouse}>Hide Cursor</button>
+                <label class="file-meta" style="display:flex; align-items:center; gap:6px; margin-left:auto;">
+                  <span>Speed {tvMouseSensitivity.toFixed(1)}×</span>
+                  <input
+                    class="tv-vol-slider"
+                    style="width: 84px;"
+                    type="range"
+                    min="0.6"
+                    max="3.5"
+                    step="0.1"
+                    bind:value={tvMouseSensitivity}
+                  />
+                </label>
+              </div>
+              <!-- svelte-ignore a11y_no_noninteractive_tabindex a11y_no_noninteractive_element_interactions -->
+              <div
+                bind:this={tvMousePadEl}
+                class="uc-pad tv-mouse-pad"
+                class:locked={tvMouseActive}
+                tabindex="0"
+                role="application"
+                aria-label="PC Mouse to Android TV Cursor Pad"
+                onmousemove={onTvMouseMove}
+                onmousedown={onTvMouseDown}
+                onmouseup={onTvMouseUp}
+                onwheel={onTvMouseWheel}
+                oncontextmenu={(e) => e.preventDefault()}
+                onkeydown={onTvMouseKeyDown}
+              >
+                {#if tvMouseActive}
+                  <strong>Driving Live TV Cursor</strong>
+                  <span>Move PC Mouse = TV Cursor · Left = Click/Drag · Right = Back · Wheel = Scroll · Esc = Stop</span>
+                {:else}
+                  <strong>Click pad or "Use PC Mouse" to drive TV cursor</strong>
+                  <span>Real OS pointer via /dev/uhid · Move, Left Click/Drag, Right Click (Back), Wheel Scroll</span>
+                {/if}
+              </div>
+            </div>
+          {/if}
+
           <div class="surface-card">
             <div class="card-top">
               <h3>Quick Apps</h3>

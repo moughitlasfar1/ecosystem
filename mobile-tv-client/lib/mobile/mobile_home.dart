@@ -597,6 +597,65 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           );
         }
         break;
+      case 'mouse_move':
+        final dx = (ev['dx'] as num?)?.toDouble() ?? 0.0;
+        final dy = (ev['dy'] as num?)?.toDouble() ?? 0.0;
+        final target = (ev['target'] as String?) ?? 'pc';
+        final ws = (target == 'tv' && _tvAuthenticated)
+            ? _tvWs
+            : (_pcAuthenticated ? _pcWs : null);
+        if (ws != null) {
+          ws.send(
+            EcosystemMessage.mouseMove(_deviceId, dx, dy, target: target),
+          );
+        }
+        break;
+      case 'mouse_click':
+        final button = (ev['button'] as String?) ?? 'left';
+        final state = (ev['state'] as String?) ?? 'click';
+        final target = (ev['target'] as String?) ?? 'pc';
+        final ws = (target == 'tv' && _tvAuthenticated)
+            ? _tvWs
+            : (_pcAuthenticated ? _pcWs : null);
+        if (ws != null) {
+          ws.send(
+            EcosystemMessage.mouseClick(
+              _deviceId,
+              button: button,
+              state: state,
+              target: target,
+            ),
+          );
+        }
+        break;
+      case 'mouse_scroll':
+        final dx = (ev['dx'] as num?)?.toDouble() ?? 0.0;
+        final dy = (ev['dy'] as num?)?.toDouble() ?? 0.0;
+        final target = (ev['target'] as String?) ?? 'pc';
+        final ws = (target == 'tv' && _tvAuthenticated)
+            ? _tvWs
+            : (_pcAuthenticated ? _pcWs : null);
+        if (ws != null) {
+          ws.send(
+            EcosystemMessage.mouseScroll(_deviceId, dy, dx: dx, target: target),
+          );
+        }
+        break;
+      case 'mouse_hide':
+        final target = (ev['target'] as String?) ?? 'tv';
+        final ws = (target == 'tv' && _tvAuthenticated)
+            ? _tvWs
+            : (_pcAuthenticated ? _pcWs : null);
+        if (ws != null) {
+          ws.send(
+            EcosystemMessage.remotePointer(
+              deviceId: _deviceId,
+              action: 'mouse_hide',
+              target: target,
+            ),
+          );
+        }
+        break;
       case 'find_pc':
         if (_pcAuthenticated) {
           _pcWs.send(
@@ -2507,6 +2566,9 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                           TouchpadScreen(
                             deviceId: _deviceId,
                             wsClient: _pcWs,
+                            tvWsClient: tvRemoteSocket,
+                            pcConnected: _pcAuthenticated,
+                            tvConnected: _tvAuthenticated || _pcAuthenticated,
                             showKeyboardBar: _keyboardBarOpen,
                             onCloseKeyboard: () =>
                                 setState(() => _keyboardBarOpen = false),

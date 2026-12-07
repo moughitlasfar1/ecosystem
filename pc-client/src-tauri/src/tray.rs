@@ -13,6 +13,13 @@ use crate::AppContext;
 
 pub fn setup_tray(app: &App) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "show", "Open Ecosystem Hub", true, None::<&str>)?;
+    let tv_mouse_item = MenuItem::with_id(
+        app,
+        "toggle_tv_mouse",
+        "Control TV Mouse (Ctrl+Shift+M)",
+        true,
+        None::<&str>,
+    )?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let audio_item = MenuItem::with_id(
         app,
@@ -63,6 +70,7 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
         app,
         &[
             &show_item,
+            &tv_mouse_item,
             &sep1,
             &audio_item,
             &cam_item,
@@ -97,11 +105,10 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
             let ctx = app.state::<AppContext>();
             match event.id.as_ref() {
                 "show" => {
-                    if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.show();
-                        let _ = window.unminimize();
-                        let _ = window.set_focus();
-                    }
+                    crate::show_main_window_internal(app);
+                }
+                "toggle_tv_mouse" => {
+                    crate::toggle_tv_mouse_overlay_internal(app);
                 }
                 "toggle_audio" => {
                     let active = ctx.service_state.audio.status().active;

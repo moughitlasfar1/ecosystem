@@ -13,6 +13,11 @@ import '../core/ws_client.dart';
 class TouchpadScreen extends StatefulWidget {
   final String deviceId;
   final EcosystemWsClient wsClient;
+  final EcosystemWsClient? tvWsClient;
+  final bool pcConnected;
+  final bool tvConnected;
+  final String initialTarget;
+  final ValueChanged<String>? onTargetChanged;
   final bool showKeyboardBar;
   final VoidCallback? onCloseKeyboard;
 
@@ -20,6 +25,11 @@ class TouchpadScreen extends StatefulWidget {
     super.key,
     required this.deviceId,
     required this.wsClient,
+    this.tvWsClient,
+    this.pcConnected = true,
+    this.tvConnected = false,
+    this.initialTarget = 'pc',
+    this.onTargetChanged,
     this.showKeyboardBar = false,
     this.onCloseKeyboard,
   });
@@ -31,11 +41,13 @@ class TouchpadScreen extends StatefulWidget {
 class _TouchpadScreenState extends State<TouchpadScreen> {
   final TextEditingController _textController = TextEditingController();
   final FocusNode _keyboardFocus = FocusNode();
+  late String _target;
   double _sensitivity = 1.8;
   bool _naturalScroll = true;
   bool _showControls = false;
   bool _isTouching = false;
   bool _isDraggingRail = false;
+  bool _leftDragLocked = false;
   double _railThumbFraction = 0.08; // 0.0 (top) .. 1.0 (bottom)
 
   final Map<int, Offset> _pointers = {};
@@ -49,6 +61,49 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
   double _pendingScrollDx = 0;
   double _pendingScrollDy = 0;
   Timer? _flushTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _target = widget.initialTarget == 'tv' ? 'tv' : 'pc';
+  }
+
+  EcosystemWsClient get _activeClient =>
+      _target == 'tv' ? (widget.tvWsClient ?? widget.wsClient) : widget.wsClient;
+
+  String? get _wireTarget => _target == 'tv' ? 'tv' : null;
+
+  void _setTarget(String next) {
+    if (_target == next) return;
+    HapticFeedback.selectionClick();
+    _flushTimer?.cancel();
+    _flushTimer = null;
+    _flushDeltas();
+    if (_leftDragLocked) {
+      _activeClient.send(
+        EcosystemMessage.mouseClick(
+          widget.deviceId,
+          button: 'left',
+          state: 'up',
+          target: _wireTarget,
+        ),
+      );
+      _leftDragLocked = false;
+    }
+    setState(() => _target = next);
+    widget.onTargetChanged?.call(next);
+  }
+
+  void _hideTvCursor() {
+    HapticFeedback.selectionClick();
+    _activeClient.send(
+      EcosystemMessage.remotePointer(
+        deviceId: widget.deviceId,
+        action: 'mouse_hide',
+        target: 'tv',
+      ),
+    );
+  }
 
   @override
   void didUpdateWidget(covariant TouchpadScreen oldWidget) {
@@ -73,22 +128,24 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
 
   void _flushDeltas() {
     if (_pendingMoveDx.abs() > 0.05 || _pendingMoveDy.abs() > 0.05) {
-      widget.wsClient.send(
+      _activeClient.send(
         EcosystemMessage.mouseMove(
           widget.deviceId,
           _pendingMoveDx,
           _pendingMoveDy,
+          target: _wireTarget,
         ),
       );
       _pendingMoveDx = 0;
       _pendingMoveDy = 0;
     }
     if (_pendingScrollDx.abs() > 0.01 || _pendingScrollDy.abs() > 0.01) {
-      widget.wsClient.send(
+      _activeClient.send(
         EcosystemMessage.mouseScroll(
           widget.deviceId,
           _pendingScrollDy,
           dx: _pendingScrollDx,
+          target: _wireTarget,
         ),
       );
       _pendingScrollDx = 0;
@@ -114,21 +171,47 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
     _flushTimer?.cancel();
     _flushTimer = null;
     _flushDeltas();
-    widget.wsClient.send(
-      EcosystemMessage.mouseClick(widget.deviceId, button: button, state: state),
+    _activeClient.send(
+      EcosystemMessage.mouseClick(
+        widget.deviceId,
+        button: button,
+        state: state,
+        target: _wireTarget,
+      ),
     );
+  }
+
+  void _handleLeftTap() {
+    if (_leftDragLocked) {
+      _sendClick('left', state: 'up');
+      setState(() => _leftDragLocked = false);
+    } else {
+      _sendClick('left');
+    }
+  }
+
+  void _handleLeftLongPress() {
+    HapticFeedback.heavyImpact();
+    _sendClick('left', state: 'down');
+    setState(() => _leftDragLocked = true);
   }
 
   void _sendKey(String key) {
     HapticFeedback.lightImpact();
-    widget.wsClient.send(EcosystemMessage.keyAction(widget.deviceId, key));
+    _activeClient.send(EcosystemMessage.keyAction(widget.deviceId, key));
   }
 
   void _submitText() {
     final text = _textController.text;
     if (text.isEmpty) return;
     HapticFeedback.lightImpact();
-    widget.wsClient.send(EcosystemMessage.textInput(widget.deviceId, text));
+    _activeClient.send(
+      EcosystemMessage.textInput(
+        widget.deviceId,
+        text,
+        target: _wireTarget,
+      ),
+    );
     _textController.clear();
   }
 
@@ -188,7 +271,7 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
         } else if (_maxFingersInGesture == 2) {
           _sendClick('right');
         } else if (_maxFingersInGesture == 1) {
-          _sendClick('left');
+          _handleLeftTap();
         }
       }
       _gestureStart = null;
@@ -263,7 +346,7 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
                                     Text(
-                                      'Touchpad',
+                                      _target == 'tv' ? 'TV Mouse' : 'Touchpad',
                                       style: TextStyle(
                                         fontSize: 26,
                                         fontWeight: FontWeight.w900,
@@ -273,9 +356,12 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                                     ),
                                     const SizedBox(height: 4),
                                     Text(
-                                      'Two fingers to scroll',
+                                      _target == 'tv'
+                                          ? 'Tap = Click · Right = Back · 2 fingers = Scroll'
+                                          : 'Two fingers to scroll',
+                                      textAlign: TextAlign.center,
                                       style: TextStyle(
-                                        fontSize: 14,
+                                        fontSize: 13,
                                         fontWeight: FontWeight.w600,
                                         color: cs.onSurfaceVariant,
                                       ),
@@ -290,40 +376,115 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                     ),
                   ),
 
-                  // Subtle top-left Tune trigger for speed / natural scroll
+                  // Subtle top-left Tune trigger + optional TV Hide Cursor button
                   Positioned(
                     top: 16,
                     left: 16,
-                    child: Material(
-                      color: _showControls
-                          ? cs.primary
-                          : cs.surfaceContainerLow,
-                      borderRadius: BorderRadius.circular(18),
-                      child: InkWell(
-                        borderRadius: BorderRadius.circular(18),
-                        onTap: () {
-                          HapticFeedback.selectionClick();
-                          setState(() => _showControls = !_showControls);
-                        },
-                        child: SizedBox(
-                          width: 38,
-                          height: 38,
-                          child: Icon(
-                            _showControls ? Icons.close_rounded : Icons.tune_rounded,
-                            size: 19,
-                            color: _showControls
-                                ? cs.onPrimary
-                                : cs.primary,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Material(
+                          color: _showControls
+                              ? cs.primary
+                              : cs.surfaceContainerLow,
+                          borderRadius: BorderRadius.circular(18),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(18),
+                            onTap: () {
+                              HapticFeedback.selectionClick();
+                              setState(() => _showControls = !_showControls);
+                            },
+                            child: SizedBox(
+                              width: 38,
+                              height: 38,
+                              child: Icon(
+                                _showControls ? Icons.close_rounded : Icons.tune_rounded,
+                                size: 19,
+                                color: _showControls
+                                    ? cs.onPrimary
+                                    : cs.primary,
+                              ),
+                            ),
                           ),
+                        ),
+                        if (_target == 'tv') ...[
+                          const SizedBox(width: 8),
+                          Material(
+                            color: cs.surfaceContainerLow,
+                            borderRadius: BorderRadius.circular(18),
+                            child: InkWell(
+                              key: const Key('touchpad_hide_tv_cursor'),
+                              borderRadius: BorderRadius.circular(18),
+                              onTap: _hideTvCursor,
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 9,
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      Icons.visibility_off_outlined,
+                                      size: 16,
+                                      color: cs.primary,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      'Hide',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w800,
+                                        color: cs.onSurface,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+
+                  if (widget.tvWsClient != null)
+                    Positioned(
+                      top: 16,
+                      right: 16,
+                      child: Container(
+                        padding: const EdgeInsets.all(3),
+                        decoration: BoxDecoration(
+                          color: cs.surfaceContainerLow,
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(color: cs.cardBorder),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            _targetPillButton(
+                              key: const Key('touchpad_target_pc'),
+                              label: 'PC',
+                              selected: _target == 'pc',
+                              cs: cs,
+                              onTap: () => _setTarget('pc'),
+                            ),
+                            _targetPillButton(
+                              key: const Key('touchpad_target_tv'),
+                              label: 'TV',
+                              selected: _target == 'tv',
+                              cs: cs,
+                              onTap: () => _setTarget('tv'),
+                            ),
+                          ],
                         ),
                       ),
                     ),
-                  ),
 
                   // Expressive Right-Edge Scroll Rail
                   Positioned(
                     right: 14,
-                    top: 28,
+                    top: widget.tvWsClient != null ? 68 : 28,
                     bottom: 28,
                     width: 26,
                     child: LayoutBuilder(
@@ -476,7 +637,9 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                               color: cs.onSurface,
                             ),
                             decoration: InputDecoration(
-                              hintText: 'Type on PC...',
+                              hintText: _target == 'tv'
+                                  ? 'Type on Android TV...'
+                                  : 'Type on PC...',
                               hintStyle: TextStyle(color: cs.onSurfaceVariant),
                               border: InputBorder.none,
                               enabledBorder: InputBorder.none,
@@ -530,7 +693,7 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
           children: [
             Expanded(
               child: _ExpressiveClickButton(
-                label: 'Left',
+                label: _leftDragLocked ? 'Drag (Tap to Drop)' : 'Left',
                 background: cs.primary,
                 foreground: cs.onPrimary,
                 borderRadius: const BorderRadius.only(
@@ -539,14 +702,14 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
                   topRight: Radius.circular(12),
                   bottomRight: Radius.circular(12),
                 ),
-                onTap: () => _sendClick('left'),
-                onLongPress: () => _sendClick('left', state: 'down'),
+                onTap: _handleLeftTap,
+                onLongPress: _handleLeftLongPress,
               ),
             ),
             const SizedBox(width: 4),
             Expanded(
               child: _ExpressiveClickButton(
-                label: 'Right',
+                label: _target == 'tv' ? 'Right · Back' : 'Right',
                 background: cs.primaryContainer,
                 foreground: cs.onPrimaryContainer,
                 borderRadius: const BorderRadius.only(
@@ -562,6 +725,35 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
           ],
         ),
       ],
+    );
+  }
+
+  Widget _targetPillButton({
+    required Key key,
+    required String label,
+    required bool selected,
+    required ColorScheme cs,
+    required VoidCallback onTap,
+  }) {
+    return Material(
+      key: key,
+      color: selected ? cs.primary : Colors.transparent,
+      borderRadius: BorderRadius.circular(999),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(999),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w900,
+              color: selected ? cs.onPrimary : cs.onSurfaceVariant,
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

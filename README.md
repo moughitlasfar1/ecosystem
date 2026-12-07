@@ -1,71 +1,136 @@
-# Ecosystem Workspace
+# Ecosystem Workspace (`v1.7.5`)
 
-A unified multi-platform monorepo connecting **PC (Windows/Linux)**, **Android Phone**, and **Android TV** over LAN (`_ecosystem._tcp.local.` + WebSocket port `8900`).
+A unified multi-platform LAN continuity suite connecting **Linux / Windows PC Hub**, **Android Phone**, and **Android TV** over zero-config mDNS (`_ecosystem._tcp.local.`), mutual-auth Ed25519 + X25519 + ChaCha20-Poly1305 AEAD WebSockets (`:8900`), and Bearer-authenticated HTTP media & guest services (`:8901`).
+
+## Key Capabilities
+
+- **Native Android TV Mouse Cursor (`/dev/uhid`):** Real kernel HID virtual mouse (`Ecosystem Virtual Mouse`) on Android TV controlled from both your Phone (`Remote` D-Pad/Mouse deck, `Touchpad` PC/TV toggle, and Android Quick Settings floating remote) and your PC's physical mouse — zero root and zero Accessibility Service.
+- **Global Background `Ctrl+Shift+M` & Headless PC Hub (`pc-client`):**
+  - System-wide `Ctrl+Shift+M` registration via KDE Plasma 6 `org.kde.kglobalaccel` (`ecosystem-tv-mouse.desktop`, with XDG `GlobalShortcuts` portal fallback) toggles a frameless transparent fullscreen TV Mouse capture overlay (`TvMouseOverlay.svelte`) from anywhere without opening the main PC Hub dashboard window.
+  - Single-instance Unix socket IPC (`~/.config/ecosystem-pc/ipc.sock`) handles `--background`, `--toggle-tv-mouse`, and interactive show requests cleanly with tray-only startup on login.
+- **Automatic Reboot & Wi-Fi Recovery:**
+  - PC Hub persists known TV TCP ADB endpoints (`~/.config/ecosystem-pc/adb_known_hosts.json`), watches `_ecosystem._tcp.local.` mDNS announcements for TV IP updates, and automatically restores `adb connect` + `:8905` `FastInputDaemon` after reboots.
+  - Android Phone & TV start `EcosystemClipboardService` (`connectedDevice` foreground service) automatically on `BOOT_COMPLETED`, `USER_UNLOCKED`, and `MY_PACKAGE_REPLACED`, and immediately reconnect / re-advertise mDNS via `ConnectivityManager.NetworkCallback` once Wi-Fi comes online.
+- **3-Device Background Clipboard Sync:** Loop-free bidirectional text & image clipboard sync across PC (`wl-paste`/`wl-copy` Wayland + `arboard`), Android Phone, and Android TV (via shell-privileged `:8905` `FastInputDaemon` without Accessibility Services).
+- **Encrypted File Transfers, Consent Pop-Ups & LAN Casting:** Resumable chunked AEAD file transfers (`files.v2`), critical KDE/FreeDesktop **Accept / Reject** desktop notifications when PC Hub is hidden in the tray, and authenticated HTTP media casting (`:8901/media/:token`).
+- **TV Remote, Keyboard, Voice Search & Bidirectional Now Playing:** Hold-repeat D-Pad keys, native `FLAG_LONG_PRESS`, UTF-8 TV keyboard bar, Closest-Mic TV Voice Search (Phone + PC mic arbiter), direct app launching, and synced Now Playing & volume controls across all 3 devices.
+- **Continuity Studio, Trust Circle & Quick Access:** Continuity Camera/Mic, PipeWire `Ecosystem_Audio` sink, Sidecar display streaming, KDE Wayland `libei` RemoteDesktop (`restore_token` persisted), Notification Mirroring & Quick Reply, Find My Device, time-limited Guest Browser Remote, Dynamic Material You theming, EN / FR / AR (RTL), Home-Screen Widget, Quick Settings Tiles, and KDE KRunner / desktop actions (`ecosystem-send`).
 
 ## Repository Layout
 
 ```text
 ecosystem-workspace/
 ├── AGENTS.md                       # Antigravity workspace rules & invariants
+├── CHANGELOG.md                    # Release changelog (through v1.7.5)
+├── SECURITY.md                     # Cryptographic & permission model summary
+├── THREAT_MODEL.md                 # Security boundaries & threat model
 ├── .agents/rules/                  # Schema-first protocol contract rule
 ├── .antigravity/                   # Agent team delegation & phase workflows
-├── proto/                          # Canonical JSON Schema (Draft 2020-12) contracts
-│   ├── events.json                 # Unified tagged-union wire message schema
-│   ├── discovery.json
-│   ├── input_events.json
-│   ├── clipboard.json
-│   ├── pairing.json
-│   └── cast_intent.json
+├── proto/                          # Canonical JSON Schema (Draft 2020-12) contracts & test vectors
+│   ├── events.json                 # Unified tagged-union wire message schema (47 types)
+│   ├── input_events.json           # Mouse, keyboard, tap, swipe, and remote pointer schemas
+│   ├── transfer.json               # Chunked transfer offer/accept/progress/done schemas
+│   ├── pairing.json                # Mutual-auth Ed25519 + X25519 + PIN schemas
+│   └── test-vectors/               # Shared cross-language crypto & fixture test vectors
 ├── pc-client/                      # Tauri v2 (Rust backend + Svelte/Vite UI)
-│   ├── src-tauri/src/              # mDNS, WebSocket (:8900), enigo, arboard, pairing, axum (:8901), tray
-│   └── src/                        # Desktop Hub UI
-├── mobile-tv-client/               # Unified Flutter app (Android Phone + Android TV)
-│   ├── android/                    # Phone + Leanback manifest, Kotlin ForegroundService clipboard bridge
-│   └── lib/                        # core/ (nsd, ws, Ed25519 pairing), mobile/ (touchpad, remote), tv/ (D-pad, media_kit)
-└── tools/test-harness/             # Zero-dependency Python 3 mock server, validator, benchmark & E2E tests
+│   ├── src-tauri/src/
+│   │   ├── lib.rs                  # Tauri commands, autostart (--background), overlay window control
+│   │   ├── global_shortcut.rs      # Single-instance IPC sock, KDE KGlobalAccel & XDG GlobalShortcuts
+│   │   ├── tv_adb_bridge.rs        # Persistent FastInputDaemon, ADB auto-reconnect, /dev/uhid mouse, TV media
+│   │   ├── network_listener.rs     # Mutual-auth WS (:8900), transfer & input router, tray consent
+│   │   ├── wayland_ei.rs           # XDG RemoteDesktop + libei native Wayland driver & restore_token
+│   │   ├── clipboard_watcher.rs    # Wayland wl-paste/wl-copy & arboard watcher with echo/history guard
+│   │   ├── tv_voice.rs             # Closest-mic TV voice search arbiter & speech offload
+│   │   ├── tray.rs                 # System tray controls (Open Hub, Control TV Mouse, Studio toggles)
+│   │   └── bin/                    # ecosystem_send & ecosystem_headless_server CLIs
+│   └── src/
+│       ├── App.svelte              # PC Hub UI & TV Mouse / Universal Control views
+│       ├── TvMouseOverlay.svelte   # Dedicated fullscreen transparent Ctrl+Shift+M TV mouse capture overlay
+│       └── main.ts                 # Routes ?mode=tv-mouse-overlay vs main Hub UI
+├── mobile-tv-client/               # Unified Flutter + Kotlin app (Android Phone & Android TV)
+│   ├── android/app/src/main/
+│   │   ├── AndroidManifest.xml     # Phone + Leanback + QS Tiles + Widget + BootReceiver
+│   │   └── kotlin/com/ecosystem/client/
+│   │       ├── EcosystemClipboardService.kt  # connectedDevice FGS, mesh client, NetworkCallback, clipboard
+│   │       ├── LocalPeerServer.kt            # Android TV hardened :8900 WS + :8901 HTTP + mDNS server
+│   │       ├── FastInputClient.kt            # Loopback :8905 FastInputDaemon client
+│   │       ├── FloatingRemoteActivity.kt     # Quick Settings mini-remote with D-Pad & Mouse touchpad
+│   │       ├── BootReceiver.kt               # BOOT_COMPLETED / USER_UNLOCKED / MY_PACKAGE_REPLACED starter
+│   │       └── QuickActionHelpers.kt         # Wire JSON formatters & launch action sanitizer
+│   └── lib/                        # Flutter UI & protocol core (mobile/, tv/, core/)
+└── tools/
+    ├── fast-input/                 # FastInputDaemon.java + reproducible fast_input.dex & SHA-256
+    ├── linux/                      # Desktop / helper integration scripts
+    ├── proto_gen.py                # Cross-language protocol parity verifier (Rust/Dart/TS vs proto/)
+    └── test-harness/               # Schema validator, mock server, latency benchmark & E2E tests
 ```
 
-## Quick Verification (Works Immediately with Python 3)
+## Verification Suite
 
 ```bash
-# 1. Validate all /proto JSON schemas and sample messages
+# 1. Verify Dalvik DEX build & SHA-256 integrity
+./tools/fast-input/build_dex.sh --check
+
+# 2. Verify Rust, Dart, and TypeScript types match /proto/*.json
+python3 tools/proto_gen.py --check
+
+# 3. Validate all /proto JSON schemas and sample wire messages
 python3 tools/test-harness/schema_validator.py
 
-# 2. Run the full E2E QA integration suite
+# 4. Run encrypted E2E protocol & latency integration tests
 python3 tools/test-harness/test_e2e.py
 
-# 3. Benchmark WebSocket input event latency
-python3 tools/test-harness/latency_bench.py --count 200
+# 5. Run Rust unit & integration tests
+cd pc-client/src-tauri && cargo test
 
-# 4. Run a standalone mock PC receiver on port 8900 (PIN: 123456)
-python3 tools/test-harness/mock_server.py --port 8900 --pin 123456
+# 6. Run Android JVM unit tests & Kotlin compilation
+cd mobile-tv-client/android && ./gradlew :app:testDebugUnitTest :app:compileDebugKotlin
+
+# 7. Run Flutter unit & widget tests
+cd mobile-tv-client && flutter test
 ```
 
-## Building Native Targets
+## Building & Running Native Targets
 
 ### PC Client (`pc-client/`)
-Prerequisites:
-- Rust & Cargo
-- Node.js & npm (for Svelte/Vite + `@tauri-apps/cli`)
-- Linux native libraries:
-  - **Arch Linux (Wayland/X11)**: `sudo pacman -S --needed base-devel webkit2gtk-4.1 libappindicator-gtk3 libxkbcommon libei nodejs npm` (`enigo` 0.6 uses native Wayland `libei_tokio` + pure-Rust `x11rb`, so `xdotool` is optional)
-  - **Ubuntu/Debian**: `sudo apt-get install -y build-essential pkg-config libglib2.0-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxkbcommon-dev`
 
-Run in development:
+Prerequisites:
+- Rust & Cargo, Node.js & npm
+- Linux packages (Arch): `sudo pacman -S --needed base-devel webkit2gtk-4.1 libappindicator-gtk3 libxkbcommon libei wl-clipboard nodejs npm`
+- Linux packages (Ubuntu/Debian): `sudo apt-get install -y build-essential pkg-config libglib2.0-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxkbcommon-dev wl-clipboard`
+
+Development & release builds:
 ```bash
 cd pc-client
 npm install
+
+# Run in dev mode
 npm run tauri dev
+
+# Build release binary with bundled frontend assets (`custom-protocol`)
+npx tauri build --no-bundle
+
+# Build companion CLI binaries
+cd src-tauri
+cargo build --release --features tauri/custom-protocol --bin ecosystem_headless_server --bin ecosystem_send
 ```
 
-### Mobile & Android TV Client (`mobile-tv-client/`)
-Prerequisites:
-- Flutter SDK (3.22+ / Dart 3.4+) & Android SDK
+Runtime flags (`ecosystem-pc`):
+- `--background`: start silently in the system tray (used for desktop autostart)
+- `--toggle-tv-mouse`: toggle the fullscreen transparent Android TV mouse overlay via single-instance IPC (bound globally on KDE Plasma 6 to `Ctrl+Shift+M`)
 
-Generate remaining Android/Gradle wrapper files if needed and run:
+### Mobile & Android TV Client (`mobile-tv-client/`)
+
+Prerequisites:
+- Flutter SDK (`3.22+` / Dart `3.4+`) & Android SDK
+
 ```bash
 cd mobile-tv-client
-flutter create . --platforms=android
 flutter pub get
+
+# Debug run on attached Phone or Android TV
 flutter run
+
+# Build signed release split APKs (configure local ANDROID_KEYSTORE_* env vars first)
+flutter build apk --release --split-per-abi
 ```

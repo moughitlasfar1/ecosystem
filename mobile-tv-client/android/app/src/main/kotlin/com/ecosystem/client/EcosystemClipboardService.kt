@@ -17,6 +17,8 @@ import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
@@ -230,6 +232,138 @@ class EcosystemClipboardService : Service() {
                     "kind" to "media_control",
                     "action" to action,
                     "volume" to volume?.toDouble(),
+                    "target" to resolvedTarget
+                )
+            )
+        }
+
+        private fun resolveDispatchPeer(
+            svc: EcosystemClipboardService,
+            resolvedTarget: String
+        ): PeerSocketState? {
+            return if (resolvedTarget == "tv") {
+                val directTv = svc.peers["tv"]
+                if (directTv != null && directTv.connected && directTv.authenticated &&
+                    directTv.socket != null && directTv.channel != null
+                ) {
+                    directTv
+                } else {
+                    svc.peers["pc"]
+                }
+            } else {
+                svc.peers["pc"]
+            }
+        }
+
+        private fun sendTargetedControlPayload(
+            context: Context,
+            target: String?,
+            buildPayload: (resolvedTarget: String, deviceId: String, nowMs: Long) -> String?
+        ): Boolean {
+            val resolvedTarget = (target ?: getActiveRemoteTarget(context)).let {
+                if (it == "tv") "tv" else "pc"
+            }
+            val svc = instance ?: return false
+            val peer = resolveDispatchPeer(svc, resolvedTarget) ?: return false
+            val ws = peer.socket ?: return false
+            val ch = peer.channel ?: return false
+            if (!peer.connected || !peer.authenticated) return false
+            val payload = buildPayload(resolvedTarget, currentDeviceId(context), System.currentTimeMillis())
+                ?: return false
+            return svc.sendEncrypted(ws, ch, payload)
+        }
+
+        fun sendMouseMove(
+            context: Context,
+            dx: Float,
+            dy: Float,
+            target: String? = null
+        ): Boolean {
+            val resolvedTarget = (target ?: getActiveRemoteTarget(context)).let {
+                if (it == "tv") "tv" else "pc"
+            }
+            if (sendTargetedControlPayload(context, resolvedTarget) { t, devId, nowMs ->
+                    QuickActionHelpers.buildMouseMovePayload(devId, nowMs, dx, dy, target = t)
+                }
+            ) {
+                return true
+            }
+            return MainActivity.dispatchNativeControlAction(
+                mapOf(
+                    "kind" to "mouse_move",
+                    "dx" to dx.toDouble(),
+                    "dy" to dy.toDouble(),
+                    "target" to resolvedTarget
+                )
+            )
+        }
+
+        fun sendMouseClick(
+            context: Context,
+            button: String,
+            state: String = "click",
+            target: String? = null
+        ): Boolean {
+            val resolvedTarget = (target ?: getActiveRemoteTarget(context)).let {
+                if (it == "tv") "tv" else "pc"
+            }
+            if (sendTargetedControlPayload(context, resolvedTarget) { t, devId, nowMs ->
+                    QuickActionHelpers.buildMouseClickPayload(devId, nowMs, button, state, target = t)
+                }
+            ) {
+                return true
+            }
+            return MainActivity.dispatchNativeControlAction(
+                mapOf(
+                    "kind" to "mouse_click",
+                    "button" to button,
+                    "state" to state,
+                    "target" to resolvedTarget
+                )
+            )
+        }
+
+        fun sendMouseScroll(
+            context: Context,
+            dx: Float,
+            dy: Float,
+            target: String? = null
+        ): Boolean {
+            val resolvedTarget = (target ?: getActiveRemoteTarget(context)).let {
+                if (it == "tv") "tv" else "pc"
+            }
+            if (sendTargetedControlPayload(context, resolvedTarget) { t, devId, nowMs ->
+                    QuickActionHelpers.buildMouseScrollPayload(devId, nowMs, dx, dy, target = t)
+                }
+            ) {
+                return true
+            }
+            return MainActivity.dispatchNativeControlAction(
+                mapOf(
+                    "kind" to "mouse_scroll",
+                    "dx" to dx.toDouble(),
+                    "dy" to dy.toDouble(),
+                    "target" to resolvedTarget
+                )
+            )
+        }
+
+        fun sendMouseHide(
+            context: Context,
+            target: String? = null
+        ): Boolean {
+            val resolvedTarget = (target ?: getActiveRemoteTarget(context)).let {
+                if (it == "tv") "tv" else "pc"
+            }
+            if (sendTargetedControlPayload(context, resolvedTarget) { t, devId, nowMs ->
+                    QuickActionHelpers.buildMouseHidePayload(devId, nowMs, target = t)
+                }
+            ) {
+                return true
+            }
+            return MainActivity.dispatchNativeControlAction(
+                mapOf(
+                    "kind" to "mouse_hide",
                     "target" to resolvedTarget
                 )
             )
@@ -632,6 +766,8 @@ class EcosystemClipboardService : Service() {
     private var multicastLock: WifiManager.MulticastLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var lastNetworkReconnectAtMs: Long = 0L
     private val wakeRenewRunnable = object : Runnable {
         override fun run() {
             val hasActive = peers.values.any { it.connected } || localServer != null
@@ -810,6 +946,7 @@ class EcosystemClipboardService : Service() {
         if (!isRunningOnTv()) {
             connectRole("tv")
         }
+        registerNetworkConnectivityCallback()
         startBackgroundClipboardPoller()
         acquireNetworkLocks()
         mainHandler.postDelayed(wakeRenewRunnable, 8 * 60 * 1000L)
@@ -875,6 +1012,7 @@ class EcosystemClipboardService : Service() {
     }
 
     override fun onDestroy() {
+        unregisterNetworkConnectivityCallback()
         mainHandler.removeCallbacks(wakeRenewRunnable)
         mainHandler.removeCallbacks(telemetryRunnable)
         FindDeviceAlarm.stop(this)
@@ -901,6 +1039,40 @@ class EcosystemClipboardService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun registerNetworkConnectivityCallback() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastNetworkReconnectAtMs < 2_000L) return
+                    lastNetworkReconnectAtMs = now
+                    mainHandler.postDelayed({
+                        acquireNetworkLocks()
+                        reconnectIfDisconnected()
+                        if (isRunningOnTv()) {
+                            localServer?.reregisterMdns()
+                        }
+                    }, 600L)
+                }
+            }
+            networkCallback = cb
+            cm.registerDefaultNetworkCallback(cb)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unregisterNetworkConnectivityCallback() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            cm.unregisterNetworkCallback(cb)
+        } catch (_: Exception) {
+        }
+    }
 
     fun reconnectIfDisconnected() {
         val pcState = peers["pc"]
@@ -1238,7 +1410,7 @@ class EcosystemClipboardService : Service() {
                     .put("client_nonce", CryptoPrimitives.encodeBase64(cliNonce))
                     .put("proto", JSONObject().put("major", 1).put("minor", 1))
                     .put("caps", JSONArray(myCaps))
-                    .put("app_version", "1.7.3")
+                    .put("app_version", "1.7.5")
                     .toString()
                 ws.send(kex)
 

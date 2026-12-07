@@ -11,15 +11,26 @@ import android.os.UserManager
 
 /**
  * Starts `EcosystemClipboardService` (and therefore `LocalPeerServer` on Android TV)
- * automatically on device boot in foreground `connectedDevice` mode.
+ * automatically on device boot, Direct Boot unlock, or app upgrade in foreground `connectedDevice` mode.
  */
 class BootReceiver : BroadcastReceiver() {
+    companion object {
+        private val VALID_BOOT_ACTIONS = setOf(
+            Intent.ACTION_BOOT_COMPLETED,
+            Intent.ACTION_LOCKED_BOOT_COMPLETED,
+            Intent.ACTION_USER_UNLOCKED,
+            Intent.ACTION_MY_PACKAGE_REPLACED,
+            "android.intent.action.QUICKBOOT_POWERON"
+        )
+
+        fun shouldHandleBootAction(action: String?): Boolean {
+            return action != null && action in VALID_BOOT_ACTIONS
+        }
+    }
+
     override fun onReceive(context: Context, intent: Intent?) {
         val action = intent?.action ?: return
-        if (action != Intent.ACTION_BOOT_COMPLETED &&
-            action != Intent.ACTION_LOCKED_BOOT_COMPLETED &&
-            action != "android.intent.action.QUICKBOOT_POWERON"
-        ) {
+        if (!shouldHandleBootAction(action)) {
             return
         }
 

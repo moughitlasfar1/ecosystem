@@ -2,6 +2,21 @@
 
 All notable changes to Ecosystem are documented in this file.
 
+## [1.7.5] - 2026-12-07
+
+### Global Background Shortcut, Zero-Window Autostart & Reliable Reboot Self-Healing
+- **Global Background `Ctrl+Shift+M` TV Mouse Overlay (`global_shortcut.rs`, `TvMouseOverlay.svelte`, `tauri.conf.json`, `tray.rs`, `lib.rs`):** Added system-wide `Ctrl+Shift+M` registration via KDE Plasma 6 `org.kde.kglobalaccel` (`ecosystem-tv-mouse.desktop` + XDG `GlobalShortcuts` portal fallback) and a dedicated frameless transparent fullscreen capture overlay (`tv_mouse_overlay`), allowing you to control Android TV with your PC mouse from anywhere without ever opening the main PC Hub dashboard window.
+- **Single-Instance Unix Socket IPC & Silent Boot (`global_shortcut.rs`, `lib.rs`):** Enforced single-instance startup over `~/.config/ecosystem-pc/ipc.sock` (`--toggle-tv-mouse`, `--background`, `show_main`), added `--background` to `tauri_plugin_autostart`, and added `"Control TV Mouse (Ctrl+Shift+M)"` to the tray menu.
+- **Automatic TV ADB + `:8905` Restore After Reboot (`tv_adb_bridge.rs`):** Persisted known TV TCP ADB endpoints (`~/.config/ecosystem-pc/adb_known_hosts.json`), added a background mDNS `_ecosystem._tcp.local.` TV discovery browser, and automatically run `adb connect` whenever TV ADB drops so `/dev/uhid` mouse and clipboard sync restore themselves after PC or TV reboots.
+- **Android Boot, Package-Replace & Wi-Fi Recovery (`BootReceiver.kt`, `EcosystemClipboardService.kt`, `LocalPeerServer.kt`, `AndroidManifest.xml`):** Added `USER_UNLOCKED` and `MY_PACKAGE_REPLACED` boot triggers, `ConnectivityManager.NetworkCallback` immediate reconnect and TV mDNS re-registration (`reregisterMdns()`) as soon as Wi-Fi connects, and Quick Settings `FloatingRemoteActivity` D-Pad / Mouse touchpad toggle (`activity_floating_remote.xml`).
+
+## [1.7.4] - 2026-12-07
+
+### Native Android TV Mouse Cursor (Phone & PC Mouse)
+- **Native Kernel `/dev/uhid` Virtual Mouse on Android TV (`FastInputDaemon.java`, `LocalPeerServer.kt`, `FastInputClient.kt`):** Added a real HID virtual mouse (`Ecosystem Virtual Mouse`, `0x18d1:0x4ee7`) over `/dev/uhid` (with `SOURCE_MOUSE` fallback), supporting sub-pixel smooth movement, Left/Right/Middle buttons + hold-drag, vertical wheel + horizontal pan scrolling, and `mouse_hide` with zero root and zero Accessibility Service.
+- **Phone → TV Mouse Controls (`remote_screen.dart`, `touchpad_screen.dart`, `mobile_home.dart`):** Added a **D-Pad | Mouse** deck toggle in TV Remote (with dotted trackpad, scroll strip, Left/Right-Back/Hide controls, and drag-lock) plus a **PC | TV** target pill on the Touchpad tab so Phone can drive either PC's mouse or Android TV's cursor seamlessly.
+- **PC Mouse → Android TV Cursor (`tv_adb_bridge.rs`, `network_listener.rs`, `lib.rs`, `App.svelte`):** Added **TV Mouse · Use PC Mouse** in PC Hub's Control → Android TV view (`Ctrl+Shift+M`) and upgraded Universal Control's TV target to route PC mouse movement (with Pointer Lock + relative fallback), clicks/drag, scroll wheel, and cursor hide over ~2ms ADB `FastInputDaemon` (or encrypted WebSocket when ADB is absent).
+
 ## [1.7.3] - 2026-12-07
 
 ### Transfer Consent Pop-Ups, 3-Device Background Clipboard & Stability

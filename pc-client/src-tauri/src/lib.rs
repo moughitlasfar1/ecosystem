@@ -4,6 +4,7 @@ pub mod clipboard_watcher;
 pub mod desktop_notify;
 pub mod discovery;
 pub mod doctor;
+pub mod global_shortcut;
 pub mod guest_remote;
 pub mod media_server;
 pub mod mic_bridge;
@@ -24,10 +25,11 @@ pub mod wayland_ei;
 pub mod windows_bridge;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde::Serialize;
-use tauri::State;
+use tauri::{Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 use tokio::sync::broadcast;
 
@@ -1110,6 +1112,105 @@ fn send_device_tap(ctx: State<'_, AppContext>, target: String, x: i32, y: i32) {
         .send(DeviceCommand::Tap { target: dev, x, y });
 }
 
+fn dispatch_device_mouse(
+    ctx: &AppContext,
+    dev: DeviceTarget,
+    cmd: DeviceCommand,
+    event: EcosystemEvent,
+) {
+    if tv_adb_bridge::find_serial_for_target(dev).is_some() {
+        let _ = ctx.service_state.adb_tx.send(cmd);
+    } else {
+        let env = WireEnvelope::new(ctx.device_id.clone(), event);
+        if let Ok(json) = serde_json::to_string(&env) {
+            let _ = ctx.outbound_tx.send(json);
+        }
+    }
+}
+
+#[tauri::command]
+fn send_device_mouse_move(ctx: State<'_, AppContext>, target: String, dx: f32, dy: f32) {
+    let dev = DeviceTarget::from_str(&target);
+    dispatch_device_mouse(
+        &ctx,
+        dev,
+        DeviceCommand::MouseMove {
+            target: dev,
+            dx,
+            dy,
+        },
+        EcosystemEvent::MouseMove {
+            dx,
+            dy,
+            target: Some(target),
+        },
+    );
+}
+
+#[tauri::command]
+fn send_device_mouse_click(
+    ctx: State<'_, AppContext>,
+    target: String,
+    button: String,
+    state: String,
+) {
+    let dev = DeviceTarget::from_str(&target);
+    dispatch_device_mouse(
+        &ctx,
+        dev,
+        DeviceCommand::MouseClick {
+            target: dev,
+            button: button.clone(),
+            state: state.clone(),
+        },
+        EcosystemEvent::MouseClick {
+            button,
+            state,
+            target: Some(target),
+        },
+    );
+}
+
+#[tauri::command]
+fn send_device_mouse_scroll(ctx: State<'_, AppContext>, target: String, dx: f32, dy: f32) {
+    let dev = DeviceTarget::from_str(&target);
+    dispatch_device_mouse(
+        &ctx,
+        dev,
+        DeviceCommand::MouseScroll {
+            target: dev,
+            dx,
+            dy,
+        },
+        EcosystemEvent::MouseScroll {
+            dx,
+            dy,
+            target: Some(target),
+        },
+    );
+}
+
+#[tauri::command]
+fn hide_device_mouse(ctx: State<'_, AppContext>, target: String) {
+    let dev = DeviceTarget::from_str(&target);
+    dispatch_device_mouse(
+        &ctx,
+        dev,
+        DeviceCommand::MouseHide { target: dev },
+        EcosystemEvent::RemotePointer {
+            action: "mouse_hide".to_string(),
+            target,
+            x: None,
+            y: None,
+            x2: None,
+            y2: None,
+            duration_ms: None,
+            key: None,
+            text: None,
+        },
+    );
+}
+
 #[tauri::command]
 fn send_device_swipe(
     ctx: State<'_, AppContext>,
@@ -1546,7 +1647,7 @@ fn install_kde_launcher() -> Result<String, String> {
             .to_string();
         let desktop_path = apps_dir.join("ecosystem-pc.desktop");
         let content = format!(
-            "[Desktop Entry]\nType=Application\nName=Ecosystem PC Hub\nGenericName=Cross-Device Continuity Hub\nComment=Encrypted LAN Continuity for Linux, Android Phone & Android TV\nExec={0}\nIcon=network-wireless\nTerminal=false\nCategories=Utility;Network;\nKeywords=airdrop;continuity;phone;tv;clipboard;webcam;krunner;\nActions=SendToPhone;SendToTV;OpenHub;\nStartupNotify=true\n\n[Desktop Action SendToPhone]\nName=Send File to Phone\nIcon=phone\nExec={1} --target phone --pick\n\n[Desktop Action SendToTV]\nName=Send File to Android TV\nIcon=video-television\nExec={1} --target tv --pick\n\n[Desktop Action OpenHub]\nName=Open Ecosystem Hub\nIcon=network-wireless\nExec={0}\n",
+            "[Desktop Entry]\nType=Application\nName=Ecosystem PC Hub\nGenericName=Cross-Device Continuity Hub\nComment=Encrypted LAN Continuity for Linux, Android Phone & Android TV\nExec={0}\nIcon=network-wireless\nTerminal=false\nCategories=Utility;Network;\nKeywords=airdrop;continuity;phone;tv;clipboard;webcam;krunner;\nActions=SendToPhone;SendToTV;ControlTvMouse;OpenHub;\nStartupNotify=true\n\n[Desktop Action SendToPhone]\nName=Send File to Phone\nIcon=phone\nExec={1} --target phone --pick\n\n[Desktop Action SendToTV]\nName=Send File to Android TV\nIcon=video-television\nExec={1} --target tv --pick\n\n[Desktop Action ControlTvMouse]\nName=Control Android TV Mouse (Ctrl+Shift+M)\nIcon=input-mouse\nExec={0} --toggle-tv-mouse\n\n[Desktop Action OpenHub]\nName=Open Ecosystem Hub\nIcon=network-wireless\nExec={0}\n",
             exe, send_bin
         );
         std::fs::write(&desktop_path, content).map_err(|e| e.to_string())?;
@@ -1562,6 +1663,8 @@ fn install_kde_launcher() -> Result<String, String> {
             send_bin
         );
         let _ = std::fs::write(apps_dir.join("ecosystem-send-tv.desktop"), send_tv);
+
+        let _ = global_shortcut::register_kde_kglobalaccel_shortcut(&exe);
 
         let _ = std::process::Command::new("update-desktop-database")
             .arg(&apps_dir)
@@ -1630,8 +1733,76 @@ fn cast_local_file(
     Ok(stream_url)
 }
 
+static LAST_OVERLAY_TOGGLE_MS: AtomicU64 = AtomicU64::new(0);
+
+pub fn show_main_window_internal(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+pub fn show_tv_mouse_overlay_internal(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("tv_mouse_overlay") {
+        let _ = win.set_always_on_top(true);
+        let _ = win.maximize();
+        let _ = win.set_fullscreen(true);
+        let _ = win.show();
+        let _ = win.set_focus();
+        let _ = win.emit("tv-mouse-overlay-state", true);
+    }
+}
+
+pub fn hide_tv_mouse_overlay_internal(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("tv_mouse_overlay") {
+        let _ = win.emit("tv-mouse-overlay-state", false);
+        let _ = win.set_fullscreen(false);
+        let _ = win.hide();
+    }
+}
+
+pub fn toggle_tv_mouse_overlay_internal(app: &tauri::AppHandle) -> bool {
+    let now = crate::protocol::now_millis();
+    let prev = LAST_OVERLAY_TOGGLE_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) < 250 {
+        return app
+            .get_webview_window("tv_mouse_overlay")
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false);
+    }
+    LAST_OVERLAY_TOGGLE_MS.store(now, Ordering::Relaxed);
+
+    let currently_visible = app
+        .get_webview_window("tv_mouse_overlay")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
+    if currently_visible {
+        hide_tv_mouse_overlay_internal(app);
+        false
+    } else {
+        show_tv_mouse_overlay_internal(app);
+        true
+    }
+}
+
+#[tauri::command]
+fn toggle_tv_mouse_overlay(app: tauri::AppHandle) -> bool {
+    toggle_tv_mouse_overlay_internal(&app)
+}
+
+#[tauri::command]
+fn close_tv_mouse_overlay(app: tauri::AppHandle) {
+    hide_tv_mouse_overlay_internal(&app);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let launch_action = global_shortcut::parse_launch_args(std::env::args());
+    if global_shortcut::try_forward_to_running_instance(launch_action) {
+        return;
+    }
+
     let pairing = Arc::new(PairingManager::new());
     let device_id = pairing.device_id();
     let device_name = hostname::get()
@@ -1708,13 +1879,17 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            None,
+            Some(vec!["--background"]),
         ))
         .manage(app_ctx)
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let _ = window.hide();
+                if window.label() == "tv_mouse_overlay" {
+                    hide_tv_mouse_overlay_internal(window.app_handle());
+                } else {
+                    let _ = window.hide();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -1760,6 +1935,10 @@ pub fn run() {
             send_device_key,
             send_device_text,
             send_device_tap,
+            send_device_mouse_move,
+            send_device_mouse_click,
+            send_device_mouse_scroll,
+            hide_device_mouse,
             send_device_swipe,
             launch_device_app,
             open_live_mirror,
@@ -1789,10 +1968,30 @@ pub fn run() {
             open_local_path,
             start_guest_remote,
             approve_guest_remote,
-            revoke_guest_remote
+            revoke_guest_remote,
+            toggle_tv_mouse_overlay,
+            close_tv_mouse_overlay
         ])
         .setup(move |app| {
             let _ = tray::setup_tray(app);
+            global_shortcut::start_ipc_listener(app.handle().clone());
+            global_shortcut::start_global_shortcut_listener(app.handle().clone());
+
+            match launch_action {
+                global_shortcut::LaunchAction::ShowMain => {
+                    show_main_window_internal(app.handle());
+                }
+                global_shortcut::LaunchAction::ToggleTvMouse => {
+                    let app_handle = app.handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                        show_tv_mouse_overlay_internal(&app_handle);
+                    });
+                }
+                global_shortcut::LaunchAction::Background => {
+                    println!("[Ecosystem] Started silently in background tray mode (--background)");
+                }
+            }
 
             let ws_state = Arc::clone(&service_state);
             tauri::async_runtime::spawn(async move {

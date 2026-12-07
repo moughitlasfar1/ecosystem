@@ -3,7 +3,7 @@ import 'package:uuid/uuid.dart';
 
 const int kProtocolMajor = 1;
 const int kProtocolMinor = 1;
-const String kAppVersion = '1.7.3';
+const String kAppVersion = '1.7.5';
 const String kSupportedProtocolRange = '1.0..1.1';
 
 const List<String> kBaselineV10Caps = ['cast', 'clipboard', 'input'];
@@ -108,6 +108,7 @@ class EcosystemMessage {
     String deviceId,
     double dx,
     double dy, {
+    String? target,
     int? seq,
   }) =>
       EcosystemMessage(
@@ -115,13 +116,18 @@ class EcosystemMessage {
         deviceId: deviceId,
         timestamp: nowMs(),
         seq: seq,
-        fields: {'dx': dx, 'dy': dy},
+        fields: {
+          'dx': dx,
+          'dy': dy,
+          if (target != null) 'target': target,
+        },
       );
 
   factory EcosystemMessage.mouseClick(
     String deviceId, {
     String button = 'left',
     String state = 'click',
+    String? target,
     int? seq,
   }) =>
       EcosystemMessage(
@@ -129,13 +135,18 @@ class EcosystemMessage {
         deviceId: deviceId,
         timestamp: nowMs(),
         seq: seq,
-        fields: {'button': button, 'state': state},
+        fields: {
+          'button': button,
+          'state': state,
+          if (target != null) 'target': target,
+        },
       );
 
   factory EcosystemMessage.mouseScroll(
     String deviceId,
     double dy, {
     double dx = 0,
+    String? target,
     int? seq,
   }) =>
       EcosystemMessage(
@@ -143,7 +154,11 @@ class EcosystemMessage {
         deviceId: deviceId,
         timestamp: nowMs(),
         seq: seq,
-        fields: {'dx': dx, 'dy': dy},
+        fields: {
+          'dx': dx,
+          'dy': dy,
+          if (target != null) 'target': target,
+        },
       );
 
   factory EcosystemMessage.textInput(

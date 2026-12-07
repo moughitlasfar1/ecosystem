@@ -19,7 +19,8 @@
       "properties": {
         "type": { "const": "mouse_move" },
         "dx": { "type": "number" },
-        "dy": { "type": "number" }
+        "dy": { "type": "number" },
+        "target": { "type": "string", "enum": ["pc", "tv"] }
       },
       "required": ["dx", "dy"]
     },
@@ -27,7 +28,8 @@
       "properties": {
         "type": { "const": "mouse_click" },
         "button": { "type": "string", "enum": ["left", "right", "middle"] },
-        "state": { "type": "string", "enum": ["click", "down", "up"] }
+        "state": { "type": "string", "enum": ["click", "down", "up"] },
+        "target": { "type": "string", "enum": ["pc", "tv"] }
       },
       "required": ["button", "state"]
     },
@@ -35,7 +37,8 @@
       "properties": {
         "type": { "const": "mouse_scroll" },
         "dx": { "type": "number" },
-        "dy": { "type": "number" }
+        "dy": { "type": "number" },
+        "target": { "type": "string", "enum": ["pc", "tv"] }
       },
       "required": ["dy"]
     },
