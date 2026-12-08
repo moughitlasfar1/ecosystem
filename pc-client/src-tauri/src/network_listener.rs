@@ -232,6 +232,7 @@ pub struct ServiceState {
     pub storage_snapshot: Mutex<Option<PhoneStorageSnapshot>>,
     pub current_media: Arc<Mutex<Option<MediaStateInfo>>>,
     pub tv_media: Arc<Mutex<Option<TvMediaStateInfo>>>,
+    pub phone_media: Arc<Mutex<Option<TvMediaStateInfo>>>,
     pub tv_media_refresh: Arc<Notify>,
     pub tv_voice: Arc<TvVoiceManager>,
     pub audio: Arc<AudioSinkManager>,
@@ -500,6 +501,7 @@ impl ServiceState {
             storage_snapshot: Mutex::new(None),
             current_media: Arc::new(Mutex::new(None)),
             tv_media: Arc::new(Mutex::new(None)),
+            phone_media: Arc::new(Mutex::new(None)),
             tv_media_refresh: Arc::new(Notify::new()),
             tv_voice: Arc::new(TvVoiceManager::new_with_notify(true)),
             audio: Arc::new(AudioSinkManager::new()),
@@ -562,6 +564,7 @@ impl ServiceState {
             storage_snapshot: Mutex::new(None),
             current_media: Arc::new(Mutex::new(None)),
             tv_media: Arc::new(Mutex::new(None)),
+            phone_media: Arc::new(Mutex::new(None)),
             tv_media_refresh: Arc::new(Notify::new()),
             tv_voice: Arc::new(TvVoiceManager::new_with_notify(false)),
             audio: Arc::new(AudioSinkManager::new()),
@@ -626,6 +629,7 @@ impl ServiceState {
             storage_snapshot: Mutex::new(None),
             current_media: Arc::new(Mutex::new(None)),
             tv_media: Arc::new(Mutex::new(None)),
+            phone_media: Arc::new(Mutex::new(None)),
             tv_media_refresh: Arc::new(Notify::new()),
             tv_voice: Arc::new(TvVoiceManager::new_with_notify(false)),
             audio: Arc::new(AudioSinkManager::new()),
@@ -769,6 +773,10 @@ impl ServiceState {
 
     pub fn tv_media(&self) -> Option<TvMediaStateInfo> {
         self.tv_media.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn phone_media(&self) -> Option<TvMediaStateInfo> {
+        self.phone_media.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn list_telemetry(&self) -> Vec<DeviceTelemetryInfo> {
@@ -3058,6 +3066,30 @@ async fn process_envelope_async(
                             let _ = state.outbound_tx.send(raw_json.to_string());
                         }
                     } else {
+                        if target.as_deref() == Some("phone") {
+                            if let Ok(mut guard) = state.phone_media.lock() {
+                                *guard = Some(TvMediaStateInfo {
+                                    target: "phone".to_string(),
+                                    player: if player.is_empty() {
+                                        "Phone".to_string()
+                                    } else {
+                                        player
+                                    },
+                                    package_name,
+                                    status,
+                                    title,
+                                    artist,
+                                    album,
+                                    volume: volume.map(|v| v.clamp(0.0, 1.0)),
+                                    volume_index: volume.map(|v| (v.clamp(0.0, 1.0) * 100.0).round() as u32),
+                                    volume_max: Some(100),
+                                    muted: muted.unwrap_or(false),
+                                    position_ms,
+                                    can_next: can_next.unwrap_or(true),
+                                    can_prev: can_prev.unwrap_or(true),
+                                });
+                            }
+                        }
                         let _ = state.outbound_tx.send(raw_json.to_string());
                     }
                 }
@@ -4812,6 +4844,87 @@ mod tests {
             Ok(InputCommand::MouseScroll { .. })
         ));
         assert!(adb_rx.try_recv().is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn incoming_phone_media_state_caches_into_phone_media() {
+        let (state, _input_rx, _adb_rx, dir) = test_state();
+        state.pairing.set_require_confirmation(false);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            loop {
+                if let Ok((stream, peer_addr)) = listener.accept().await {
+                    let st = Arc::clone(&server_state);
+                    tokio::spawn(async move {
+                        let _ = handle_connection(stream, peer_addr, st, None).await;
+                    });
+                }
+            }
+        });
+
+        let pin = state.pairing.enable_pairing_mode(120);
+        let client_key = SigningKey::generate(&mut OsRng);
+        let pub_b64 = BASE64.encode(client_key.verifying_key().to_bytes());
+        let (mut ws, _) = connect_async(format!("ws://{}/", addr)).await.unwrap();
+        let mut ch = client_handshake_v11(
+            &mut ws,
+            "phone-media",
+            vec!["media_control".into()],
+        )
+        .await;
+        let pair_req = WireEnvelope::new(
+            "phone-media",
+            EcosystemEvent::PairRequest {
+                pin,
+                device_name: "Pixel Media".into(),
+                device_type: "phone".into(),
+                public_key: pub_b64,
+                signature: BASE64.encode(client_key.sign(ch.channel_binding()).to_bytes()),
+            },
+        );
+        send_enc(&mut ws, &mut ch, &pair_req).await;
+        let pair_resp = recv_enc(&mut ws, &mut ch).await;
+        assert!(matches!(
+            pair_resp.event,
+            EcosystemEvent::PairResponse { accepted: true, .. }
+        ));
+
+        let mut env = WireEnvelope::new(
+            "phone-media",
+            EcosystemEvent::MediaState {
+                player: "Spotify".into(),
+                status: "playing".into(),
+                title: "Test Song".into(),
+                artist: Some("Artist".into()),
+                album: None,
+                volume: Some(0.5),
+                can_next: Some(true),
+                can_prev: Some(true),
+                target: Some("phone".into()),
+                package_name: None,
+                position_ms: Some(12000),
+                muted: Some(false),
+            },
+        );
+        env.seq = Some(42);
+        send_enc(&mut ws, &mut ch, &env).await;
+        let ack = recv_enc(&mut ws, &mut ch).await;
+        assert!(matches!(
+            ack.event,
+            EcosystemEvent::Ack { ack_seq: 42, ref status, .. } if status == "ok"
+        ));
+
+        let cached = state.phone_media().expect("phone_media cached");
+        assert_eq!(cached.target, "phone");
+        assert_eq!(cached.player, "Spotify");
+        assert_eq!(cached.title, "Test Song");
+        assert_eq!(cached.artist.as_deref(), Some("Artist"));
+        assert_eq!(cached.status, "playing");
+        assert_eq!(cached.position_ms, Some(12000));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

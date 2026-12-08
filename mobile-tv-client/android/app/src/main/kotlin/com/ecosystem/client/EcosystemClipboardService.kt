@@ -17,6 +17,7 @@ import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.AudioManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
@@ -31,6 +32,7 @@ import android.os.PowerManager
 import android.os.StatFs
 import android.util.Base64
 import android.util.Log
+import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import okhttp3.OkHttpClient
@@ -1410,7 +1412,7 @@ class EcosystemClipboardService : Service() {
                     .put("client_nonce", CryptoPrimitives.encodeBase64(cliNonce))
                     .put("proto", JSONObject().put("major", 1).put("minor", 1))
                     .put("caps", JSONArray(myCaps))
-                    .put("app_version", "1.7.5")
+                    .put("app_version", "1.8.0")
                     .toString()
                 ws.send(kex)
 
@@ -1704,6 +1706,49 @@ class EcosystemClipboardService : Service() {
                         )
                         "key" -> svc.performKey(obj.optString("key", ""))
                         "text" -> svc.inputText(obj.optString("text", ""))
+                    }
+                }
+
+                "media_control" -> {
+                    if (!state.authenticated || isRunningOnTv()) return
+                    val target = obj.optString("target", "phone")
+                    if (target.isNotEmpty() && target != "phone") return
+                    val action = obj.optString("action", "")
+                    val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+                    val keyCode = QuickActionHelpers.mapMediaControlActionToKeyCode(action)
+                    if (keyCode != null) {
+                        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+                        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+                        return
+                    }
+                    when (action) {
+                        "volume_up" -> audio.adjustStreamVolume(
+                            AudioManager.STREAM_MUSIC,
+                            AudioManager.ADJUST_RAISE,
+                            AudioManager.FLAG_SHOW_UI
+                        )
+                        "volume_down" -> audio.adjustStreamVolume(
+                            AudioManager.STREAM_MUSIC,
+                            AudioManager.ADJUST_LOWER,
+                            AudioManager.FLAG_SHOW_UI
+                        )
+                        "volume_mute" -> {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                audio.adjustStreamVolume(
+                                    AudioManager.STREAM_MUSIC,
+                                    AudioManager.ADJUST_TOGGLE_MUTE,
+                                    AudioManager.FLAG_SHOW_UI
+                                )
+                            }
+                        }
+                        "set_volume" -> {
+                            val vol = obj.optDouble("volume", Double.NaN)
+                            if (!vol.isNaN()) {
+                                val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                                val idx = (vol.coerceIn(0.0, 1.0) * max).toInt().coerceIn(0, max)
+                                audio.setStreamVolume(AudioManager.STREAM_MUSIC, idx, AudioManager.FLAG_SHOW_UI)
+                            }
+                        }
                     }
                 }
 

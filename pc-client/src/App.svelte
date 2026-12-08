@@ -185,6 +185,62 @@
   let wizardBaselineIds = new Set<string>();
   let wizardAutoChecked = false;
 
+  // Slideable Now Playing layout in Hub view
+  let hubNpAtBottom = $state(localStorage.getItem('ecosystem_hub_np_bottom') === 'true');
+  let hubNpCollapsed = $state(localStorage.getItem('ecosystem_hub_np_collapsed') === 'true');
+  let hubNpDragOffset = $state(0);
+  let hubNpDragging = false;
+  let hubNpStartY = 0;
+
+  function toggleHubNpPosition() {
+    hubNpAtBottom = !hubNpAtBottom;
+    hubNpCollapsed = false;
+    try {
+      localStorage.setItem('ecosystem_hub_np_bottom', String(hubNpAtBottom));
+      localStorage.setItem('ecosystem_hub_np_collapsed', 'false');
+    } catch {}
+  }
+
+  function toggleHubNpCollapsed() {
+    hubNpCollapsed = !hubNpCollapsed;
+    try {
+      localStorage.setItem('ecosystem_hub_np_collapsed', String(hubNpCollapsed));
+    } catch {}
+  }
+
+  function onHubNpPointerDown(e: PointerEvent) {
+    if ((e.target as HTMLElement | null)?.closest('button, input')) return;
+    hubNpDragging = true;
+    hubNpStartY = e.clientY;
+    hubNpDragOffset = 0;
+  }
+
+  function onHubNpPointerMove(e: PointerEvent) {
+    if (!hubNpDragging) return;
+    hubNpDragOffset = Math.max(-36, Math.min(36, e.clientY - hubNpStartY));
+  }
+
+  function onHubNpPointerUp(e: PointerEvent) {
+    if (!hubNpDragging) return;
+    hubNpDragging = false;
+    const dy = e.clientY - hubNpStartY;
+    hubNpDragOffset = 0;
+    if (Math.abs(dy) < 28) return;
+    if (dy < 0) {
+      if (hubNpAtBottom && hubNpCollapsed) hubNpCollapsed = false;
+      else if (hubNpAtBottom) hubNpAtBottom = false;
+      else if (!hubNpCollapsed) hubNpCollapsed = true;
+    } else {
+      if (!hubNpAtBottom && hubNpCollapsed) hubNpCollapsed = false;
+      else if (!hubNpAtBottom) hubNpAtBottom = true;
+      else if (!hubNpCollapsed) hubNpCollapsed = true;
+    }
+    try {
+      localStorage.setItem('ecosystem_hub_np_bottom', String(hubNpAtBottom));
+      localStorage.setItem('ecosystem_hub_np_collapsed', String(hubNpCollapsed));
+    } catch {}
+  }
+
   // Ctrl+K Command Palette state
   let showPalette = $state(false);
   let paletteQuery = $state('');
@@ -2380,6 +2436,14 @@
           <button
             class="btn-soft"
             style="height: 48px; border-radius: 24px;"
+            onclick={() => invoke('toggle_desktop_widget')}
+            title="Toggle Desktop Companion Widget (Ctrl+Shift+E)"
+          >
+            Widget
+          </button>
+          <button
+            class="btn-soft"
+            style="height: 48px; border-radius: 24px;"
             onclick={openPalette}
             title="Open Command Palette (Ctrl+K)"
           >
@@ -2647,8 +2711,111 @@
         </div>
       </section>
 
-      <!-- Continuity Bar: Handoff URLs + Live MPRIS2 Media -->
+      {#snippet hubNowPlayingCards()}
+        {#if (status?.current_media && status.current_media.status !== 'stopped') || (status?.tv_media && status.tv_media.status !== 'stopped') || (status?.phone_media && status.phone_media.status !== 'stopped')}
+          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+          <div
+            class="surface-card continuity-card"
+            role="region"
+            aria-label="Slideable Now Playing across PC, Android TV, and Phone"
+            style={`grid-column: 1 / -1; cursor: grab; transform: translateY(${hubNpDragOffset}px); transition: transform 150ms ease-out;`}
+            onpointerdown={onHubNpPointerDown}
+            onpointermove={onHubNpPointerMove}
+            onpointerup={onHubNpPointerUp}
+          >
+            <div class="card-top" style="margin-bottom: 6px;">
+              <div class="eyebrow">NOW PLAYING · SLIDE UP / DOWN</div>
+              <div class="pill-row">
+                <button class="btn-soft" onclick={toggleHubNpCollapsed} title={hubNpCollapsed ? 'Expand' : 'Collapse'}>
+                  {hubNpCollapsed ? 'Expand' : 'Collapse'}
+                </button>
+                <button class="btn-soft" onclick={toggleHubNpPosition} title={hubNpAtBottom ? 'Move up' : 'Move down'}>
+                  {hubNpAtBottom ? '↑ Top' : '↓ Bottom'}
+                </button>
+              </div>
+            </div>
+
+            {#if !hubNpCollapsed}
+              <div style="display: flex; flex-direction: column; gap: 10px;">
+                {#if status?.current_media && status.current_media.status !== 'stopped'}
+                  <div class="card-top">
+                    <div style="min-width: 0;">
+                      <div class="eyebrow">PC · {status.current_media.player.toUpperCase()}</div>
+                      <strong class="media-title">{status.current_media.title}</strong>
+                      {#if status.current_media.artist}
+                        <div class="file-meta">{status.current_media.artist}</div>
+                      {/if}
+                    </div>
+                    <div class="pill-row">
+                      <button class="btn-soft" onclick={() => controlMedia('previous')}>⏮</button>
+                      <button class="btn-primary-sm" onclick={() => controlMedia('play_pause')}>
+                        {status.current_media.status === 'playing' ? 'Pause' : 'Play'}
+                      </button>
+                      <button class="btn-soft" onclick={() => controlMedia('next')}>⏭</button>
+                    </div>
+                  </div>
+                {/if}
+
+                {#if status?.tv_media && status.tv_media.status !== 'stopped'}
+                  <div class="card-top">
+                    <div style="min-width: 0; flex: 1;">
+                      <div class="eyebrow">
+                        ANDROID TV · {status.tv_media.player.toUpperCase()} · {status.tv_media.status.toUpperCase()}
+                      </div>
+                      <strong class="media-title" dir="auto">{status.tv_media.title}</strong>
+                      {#if status.tv_media.artist}
+                        <div class="file-meta" dir="auto">{status.tv_media.artist}</div>
+                      {/if}
+                    </div>
+                    <div class="pill-row">
+                      <button class="btn-soft" onclick={() => controlTvMedia('previous')}>⏮</button>
+                      <button class="btn-primary-sm" onclick={() => controlTvMedia('play_pause')}>
+                        {status.tv_media.status === 'playing' ? 'Pause' : 'Play'}
+                      </button>
+                      <button class="btn-soft" onclick={() => controlTvMedia('next')}>⏭</button>
+                      <button class="btn-soft" onclick={() => controlTvMedia('volume_mute')}>
+                        {status.tv_media.muted ? 'Unmute' : 'Mute'}
+                      </button>
+                      <button
+                        class="btn-soft"
+                        onclick={() => { activeTarget = 'tv'; activeTab = 'control'; }}
+                      >Remote</button>
+                    </div>
+                  </div>
+                {/if}
+
+                {#if status?.phone_media && status.phone_media.status !== 'stopped'}
+                  <div class="card-top">
+                    <div style="min-width: 0; flex: 1;">
+                      <div class="eyebrow">
+                        PHONE · {status.phone_media.player.toUpperCase()} · {status.phone_media.status.toUpperCase()}
+                      </div>
+                      <strong class="media-title" dir="auto">{status.phone_media.title}</strong>
+                      {#if status.phone_media.artist}
+                        <div class="file-meta" dir="auto">{status.phone_media.artist}</div>
+                      {/if}
+                    </div>
+                    <div class="pill-row">
+                      <button class="btn-soft" onclick={() => invoke('control_phone_media', { action: 'previous', volume: null })}>⏮</button>
+                      <button class="btn-primary-sm" onclick={() => invoke('control_phone_media', { action: 'play_pause', volume: null })}>
+                        {status.phone_media.status === 'playing' ? 'Pause' : 'Play'}
+                      </button>
+                      <button class="btn-soft" onclick={() => invoke('control_phone_media', { action: 'next', volume: null })}>⏭</button>
+                    </div>
+                  </div>
+                {/if}
+              </div>
+            {/if}
+          </div>
+        {/if}
+      {/snippet}
+
+      <!-- Continuity Bar: Handoff URLs + Slideable Now Playing -->
       <section class="continuity-strip">
+        {#if !hubNpAtBottom}
+          {@render hubNowPlayingCards()}
+        {/if}
+
         <div class="surface-card continuity-card">
           <div class="card-top">
             <h3 style="margin: 0;">Handoff & Links</h3>
@@ -2671,55 +2838,8 @@
           </form>
         </div>
 
-        {#if status?.current_media && status.current_media.status !== 'stopped'}
-          <div class="surface-card continuity-card">
-            <div class="card-top">
-              <div style="min-width: 0;">
-                <div class="eyebrow">NOW PLAYING · {status.current_media.player.toUpperCase()}</div>
-                <strong class="media-title">{status.current_media.title}</strong>
-                {#if status.current_media.artist}
-                  <div class="file-meta">{status.current_media.artist}</div>
-                {/if}
-              </div>
-              <div class="pill-row">
-                <button class="btn-soft" onclick={() => controlMedia('previous')}>⏮</button>
-                <button class="btn-primary-sm" onclick={() => controlMedia('play_pause')}>
-                  {status.current_media.status === 'playing' ? 'Pause' : 'Play'}
-                </button>
-                <button class="btn-soft" onclick={() => controlMedia('next')}>⏭</button>
-              </div>
-            </div>
-          </div>
-        {/if}
-
-        {#if status?.tv_media && status.tv_media.status !== 'stopped'}
-          <div class="surface-card continuity-card">
-            <div class="card-top">
-              <div style="min-width: 0; flex: 1;">
-                <div class="eyebrow">
-                  NOW ON ANDROID TV · {status.tv_media.player.toUpperCase()} · {status.tv_media.status.toUpperCase()}
-                </div>
-                <strong class="media-title" dir="auto">{status.tv_media.title}</strong>
-                {#if status.tv_media.artist}
-                  <div class="file-meta" dir="auto">{status.tv_media.artist}</div>
-                {/if}
-              </div>
-              <div class="pill-row">
-                <button class="btn-soft" onclick={() => controlTvMedia('previous')}>⏮</button>
-                <button class="btn-primary-sm" onclick={() => controlTvMedia('play_pause')}>
-                  {status.tv_media.status === 'playing' ? 'Pause' : 'Play'}
-                </button>
-                <button class="btn-soft" onclick={() => controlTvMedia('next')}>⏭</button>
-                <button class="btn-soft" onclick={() => controlTvMedia('volume_mute')}>
-                  {status.tv_media.muted ? 'Unmute' : 'Mute'}
-                </button>
-                <button
-                  class="btn-soft"
-                  onclick={() => { activeTarget = 'tv'; activeTab = 'control'; }}
-                >Remote</button>
-              </div>
-            </div>
-          </div>
+        {#if hubNpAtBottom}
+          {@render hubNowPlayingCards()}
         {/if}
       </section>
 

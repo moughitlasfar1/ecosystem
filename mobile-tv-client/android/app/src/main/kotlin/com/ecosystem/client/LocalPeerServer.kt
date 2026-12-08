@@ -524,7 +524,7 @@ class LocalPeerServer(
                 .put("ip", getLocalIpv4())
                 .put("port", WS_PORT)
                 .put("fingerprint", security.fingerprint())
-                .put("app_version", "1.7.5")
+                .put("app_version", "1.8.0")
                 .toString()
             writeWsText(output, beacon)
 
@@ -542,7 +542,7 @@ class LocalPeerServer(
                 .put("server_signature", srvSig)
                 .put("proto", JSONObject().put("major", 1).put("minor", 1))
                 .put("caps", JSONArray(defaultTvCaps))
-                .put("app_version", "1.7.5")
+                .put("app_version", "1.8.0")
             security.myCertificateJson(deviceId)?.let { challengeJson.put("device_cert", it) }
             val challenge = challengeJson.toString()
             writeWsText(output, challenge)

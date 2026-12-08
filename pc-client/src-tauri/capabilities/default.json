@@ -1,9 +1,10 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for the Ecosystem PC Hub main and TV mouse overlay windows",
-  "windows": ["main", "tv_mouse_overlay"],
+  "description": "Default capability for the Ecosystem PC Hub main, TV mouse overlay, and desktop widget windows",
+  "windows": ["main", "tv_mouse_overlay", "desktop_widget"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "core:window:allow-start-dragging"
   ]
 }

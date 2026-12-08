@@ -3,7 +3,7 @@ import 'package:uuid/uuid.dart';
 
 const int kProtocolMajor = 1;
 const int kProtocolMinor = 1;
-const String kAppVersion = '1.7.5';
+const String kAppVersion = '1.8.0';
 const String kSupportedProtocolRange = '1.0..1.1';
 
 const List<String> kBaselineV10Caps = ['cast', 'clipboard', 'input'];

@@ -76,6 +76,9 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   double _ucCursorY = 0.5;
   Map<String, dynamic>? _pcMedia;
   Map<String, dynamic>? _tvMedia;
+  bool _touchpadNowPlayingAtBottom = false;
+  bool _touchpadNowPlayingCollapsed = false;
+  double _touchpadNowPlayingDragOffset = 0.0;
   String? _voiceSessionId;
   double _voicePeakDb = -90.0;
   String _voiceStatus = 'idle';
@@ -2504,12 +2507,14 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
 
                     const SizedBox(height: 12),
 
-                    // Show compact PC mini-bar ONLY on Touchpad tab so Remote tab has a single Unified Player Card
                     if (_tabIndex == 0 &&
-                        _pcAuthenticated &&
-                        _pcMedia != null &&
-                        (_pcMedia!['status'] as String?) != 'stopped') ...[
-                      _nowPlayingBar(cs, _pcMedia!),
+                        !_touchpadNowPlayingAtBottom &&
+                        _activeTouchpadMedia != null) ...[
+                      _nowPlayingBar(
+                        cs,
+                        _activeTouchpadMedia!.$2,
+                        _activeTouchpadMedia!.$1,
+                      ),
                       const SizedBox(height: 12),
                     ],
 
@@ -2606,6 +2611,17 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                         ],
                       ),
                     ),
+
+                    if (_tabIndex == 0 &&
+                        _touchpadNowPlayingAtBottom &&
+                        _activeTouchpadMedia != null) ...[
+                      const SizedBox(height: 10),
+                      _nowPlayingBar(
+                        cs,
+                        _activeTouchpadMedia!.$2,
+                        _activeTouchpadMedia!.$1,
+                      ),
+                    ],
 
                     const SizedBox(height: 14),
 
@@ -2768,92 +2784,228 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     );
   }
 
-  Widget _nowPlayingBar(ColorScheme cs, Map<String, dynamic> media) {
-    final title = (media['title'] as String?) ?? 'Playing on PC';
-    final artist = (media['artist'] as String?) ?? '';
-    final player = (media['player'] as String?) ?? 'PC';
-    final playing = (media['status'] as String?) == 'playing';
+  (String, Map<String, dynamic>)? get _activeTouchpadMedia {
+    if (_pcAuthenticated &&
+        _pcMedia != null &&
+        (_pcMedia!['status'] as String?) != 'stopped') {
+      return ('pc', _pcMedia!);
+    }
+    if ((_tvAuthenticated || _pcAuthenticated) &&
+        _tvMedia != null &&
+        (_tvMedia!['status'] as String?) != 'stopped') {
+      return ('tv', _tvMedia!);
+    }
+    return null;
+  }
 
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-      decoration: BoxDecoration(
-        color: cs.mediaCardSurface,
-        borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: cs.cardBorder),
-        boxShadow: [
-          BoxShadow(
-            color: cs.shadow.withValues(alpha: 0.06),
-            blurRadius: 12,
-            offset: const Offset(0, 4),
-          ),
-        ],
+  void _handleTouchpadNowPlayingSlide({
+    double deltaY = 0,
+    double velocityY = 0,
+  }) {
+    final bool isUp =
+        deltaY <= -24 || (deltaY <= -8 && velocityY <= -240) || velocityY <= -340;
+    final bool isDown =
+        deltaY >= 24 || (deltaY >= 8 && velocityY >= 240) || velocityY >= 340;
+    if (!isUp && !isDown) {
+      if (_touchpadNowPlayingDragOffset != 0) {
+        setState(() => _touchpadNowPlayingDragOffset = 0.0);
+      }
+      return;
+    }
+    HapticFeedback.selectionClick();
+    setState(() {
+      _touchpadNowPlayingDragOffset = 0.0;
+      if (isUp) {
+        if (_touchpadNowPlayingAtBottom && _touchpadNowPlayingCollapsed) {
+          _touchpadNowPlayingCollapsed = false;
+        } else if (_touchpadNowPlayingAtBottom) {
+          _touchpadNowPlayingAtBottom = false;
+        } else if (!_touchpadNowPlayingCollapsed) {
+          _touchpadNowPlayingCollapsed = true;
+        }
+      } else {
+        if (!_touchpadNowPlayingAtBottom && _touchpadNowPlayingCollapsed) {
+          _touchpadNowPlayingCollapsed = false;
+        } else if (!_touchpadNowPlayingAtBottom) {
+          _touchpadNowPlayingAtBottom = true;
+        } else if (!_touchpadNowPlayingCollapsed) {
+          _touchpadNowPlayingCollapsed = true;
+        }
+      }
+    });
+  }
+
+  Widget _nowPlayingBar(
+    ColorScheme cs,
+    Map<String, dynamic> media,
+    String target,
+  ) {
+    final title = (media['title'] as String?) ??
+        (target == 'tv' ? 'Playing on TV' : 'Playing on PC');
+    final artist = (media['artist'] as String?) ?? '';
+    final player = (media['player'] as String?) ?? target.toUpperCase();
+    final playing = (media['status'] as String?) == 'playing';
+    void sendAction(String action) {
+      if (target == 'tv') {
+        _sendTvMediaControl(action);
+      } else {
+        _sendMediaControl(action);
+      }
+    }
+
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onVerticalDragUpdate: (d) {
+        setState(() {
+          _touchpadNowPlayingDragOffset =
+              (_touchpadNowPlayingDragOffset + d.delta.dy).clamp(-42.0, 42.0);
+        });
+      },
+      onVerticalDragEnd: (d) => _handleTouchpadNowPlayingSlide(
+        deltaY: _touchpadNowPlayingDragOffset,
+        velocityY: d.primaryVelocity ?? 0.0,
       ),
-      child: Row(
-        children: [
-          Container(
-            width: 38,
-            height: 38,
-            decoration: BoxDecoration(
-              color: cs.primaryContainer,
-              borderRadius: BorderRadius.circular(14),
-            ),
-            child: Icon(
-              playing ? Icons.graphic_eq_rounded : Icons.music_note_rounded,
-              size: 20,
-              color: cs.primary,
-            ),
+      onVerticalDragCancel: () {
+        if (_touchpadNowPlayingDragOffset != 0.0) {
+          setState(() => _touchpadNowPlayingDragOffset = 0.0);
+        }
+      },
+      child: Transform.translate(
+        offset: Offset(0, _touchpadNowPlayingDragOffset),
+        child: Container(
+          padding: EdgeInsets.fromLTRB(
+            12,
+            6,
+            8,
+            _touchpadNowPlayingCollapsed ? 6 : 10,
           ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w800,
-                    color: cs.onSurface,
+          decoration: BoxDecoration(
+            color: cs.mediaCardSurface,
+            borderRadius: BorderRadius.circular(24),
+            border: Border.all(color: cs.cardBorder),
+            boxShadow: [
+              BoxShadow(
+                color: cs.shadow.withValues(alpha: 0.06),
+                blurRadius: 12,
+                offset: const Offset(0, 4),
+              ),
+            ],
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Center(
+                child: Container(
+                  width: 30,
+                  height: 3.5,
+                  margin: const EdgeInsets.only(bottom: 5),
+                  decoration: BoxDecoration(
+                    color: cs.onSurfaceVariant.withValues(alpha: 0.30),
+                    borderRadius: BorderRadius.circular(999),
                   ),
                 ),
-                Text(
-                  artist.isNotEmpty ? '$artist · $player' : player,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w600,
-                    color: cs.onSurfaceVariant,
+              ),
+              Row(
+                children: [
+                  Container(
+                    width: _touchpadNowPlayingCollapsed ? 28 : 36,
+                    height: _touchpadNowPlayingCollapsed ? 28 : 36,
+                    decoration: BoxDecoration(
+                      color: cs.primaryContainer,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Icon(
+                      playing
+                          ? Icons.graphic_eq_rounded
+                          : (target == 'tv'
+                              ? Icons.tv_rounded
+                              : Icons.music_note_rounded),
+                      size: _touchpadNowPlayingCollapsed ? 16 : 19,
+                      color: cs.primary,
+                    ),
                   ),
-                ),
-              ],
-            ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w800,
+                            color: cs.onSurface,
+                          ),
+                        ),
+                        if (!_touchpadNowPlayingCollapsed)
+                          Text(
+                            '${target.toUpperCase()} · ${artist.isNotEmpty ? '$artist · $player' : player}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  if (!_touchpadNowPlayingCollapsed)
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      icon: Icon(Icons.skip_previous_rounded, color: cs.onSurface),
+                      onPressed: () => sendAction('previous'),
+                    ),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    icon: Icon(
+                      playing
+                          ? Icons.pause_circle_filled_rounded
+                          : Icons.play_circle_filled_rounded,
+                      size: _touchpadNowPlayingCollapsed ? 26 : 30,
+                      color: cs.primary,
+                    ),
+                    onPressed: () => sendAction('play_pause'),
+                  ),
+                  if (!_touchpadNowPlayingCollapsed)
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      icon: Icon(Icons.skip_next_rounded, color: cs.onSurface),
+                      onPressed: () => sendAction('next'),
+                    ),
+                  IconButton(
+                    tooltip: _touchpadNowPlayingAtBottom
+                        ? 'Move Now Playing up'
+                        : 'Move Now Playing down',
+                    visualDensity: VisualDensity.compact,
+                    constraints:
+                        const BoxConstraints(minWidth: 28, minHeight: 28),
+                    padding: EdgeInsets.zero,
+                    icon: Icon(
+                      _touchpadNowPlayingAtBottom
+                          ? Icons.vertical_align_top_rounded
+                          : Icons.vertical_align_bottom_rounded,
+                      size: 18,
+                      color: cs.onSurfaceVariant,
+                    ),
+                    onPressed: () {
+                      HapticFeedback.selectionClick();
+                      setState(() {
+                        _touchpadNowPlayingAtBottom =
+                            !_touchpadNowPlayingAtBottom;
+                        _touchpadNowPlayingCollapsed = false;
+                      });
+                    },
+                  ),
+                ],
+              ),
+            ],
           ),
-          IconButton(
-            visualDensity: VisualDensity.compact,
-            icon: Icon(Icons.skip_previous_rounded, color: cs.onSurface),
-            onPressed: () => _sendMediaControl('previous'),
-          ),
-          IconButton(
-            visualDensity: VisualDensity.compact,
-            icon: Icon(
-              playing
-                  ? Icons.pause_circle_filled_rounded
-                  : Icons.play_circle_filled_rounded,
-              size: 30,
-              color: cs.primary,
-            ),
-            onPressed: () => _sendMediaControl('play_pause'),
-          ),
-          IconButton(
-            visualDensity: VisualDensity.compact,
-            icon: Icon(Icons.skip_next_rounded, color: cs.onSurface),
-            onPressed: () => _sendMediaControl('next'),
-          ),
-        ],
+        ),
       ),
     );
   }

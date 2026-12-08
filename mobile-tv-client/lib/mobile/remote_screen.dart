@@ -80,6 +80,8 @@ class RemoteScreen extends StatefulWidget {
 class _RemoteScreenState extends State<RemoteScreen> {
   static const _storage = FlutterSecureStorage();
   static const _shortcutsKey = 'ecosystem_tv_app_shortcuts_v3';
+  static const _nowPlayingBottomKey = 'ecosystem_now_playing_bottom_v1';
+  static const _nowPlayingCollapsedKey = 'ecosystem_now_playing_collapsed_v1';
 
   static const List<_AppShortcut> _defaultShortcuts = [
     _AppShortcut(
@@ -184,12 +186,17 @@ class _RemoteScreenState extends State<RemoteScreen> {
   double _pendingMouseScrollDy = 0;
   Timer? _mouseFlushTimer;
 
+  bool _nowPlayingAtBottom = false;
+  bool _nowPlayingCollapsed = false;
+  double _nowPlayingDragOffset = 0.0;
+
   @override
   void initState() {
     super.initState();
     _keyboardOpen = widget.showKeyboardBar;
     _volumeTarget = _target == 'pc' ? 'pc' : 'tv';
     _loadShortcuts();
+    _loadNowPlayingLayout();
     _voiceSub =
         widget.platformBridge?.voiceEventStream.listen(_onLocalVoiceEvent);
   }
@@ -235,6 +242,86 @@ class _RemoteScreenState extends State<RemoteScreen> {
         setState(() => _shortcuts = list);
       }
     } catch (_) {}
+  }
+
+  Future<void> _loadNowPlayingLayout() async {
+    try {
+      final atBottomRaw = await _storage.read(key: _nowPlayingBottomKey);
+      final collapsedRaw = await _storage.read(key: _nowPlayingCollapsedKey);
+      if (!mounted) return;
+      setState(() {
+        _nowPlayingAtBottom = atBottomRaw == 'true';
+        _nowPlayingCollapsed = collapsedRaw == 'true';
+      });
+    } catch (_) {}
+  }
+
+  void _saveNowPlayingLayout() {
+    unawaited(
+      _storage.write(
+        key: _nowPlayingBottomKey,
+        value: _nowPlayingAtBottom.toString(),
+      ),
+    );
+    unawaited(
+      _storage.write(
+        key: _nowPlayingCollapsedKey,
+        value: _nowPlayingCollapsed.toString(),
+      ),
+    );
+  }
+
+  void _handleNowPlayingSlide({double deltaY = 0, double velocityY = 0}) {
+    final bool isUp = deltaY <= -28 || (deltaY <= -8 && velocityY <= -260) || velocityY <= -380;
+    final bool isDown = deltaY >= 28 || (deltaY >= 8 && velocityY >= 260) || velocityY >= 380;
+    if (!isUp && !isDown) {
+      if (_nowPlayingDragOffset != 0) {
+        setState(() => _nowPlayingDragOffset = 0.0);
+      }
+      return;
+    }
+
+    HapticFeedback.selectionClick();
+    setState(() {
+      _nowPlayingDragOffset = 0.0;
+      if (isUp) {
+        if (_nowPlayingAtBottom && _nowPlayingCollapsed) {
+          _nowPlayingCollapsed = false;
+        } else if (_nowPlayingAtBottom) {
+          _nowPlayingAtBottom = false;
+        } else if (!_nowPlayingCollapsed) {
+          _nowPlayingCollapsed = true;
+        }
+      } else {
+        if (!_nowPlayingAtBottom && _nowPlayingCollapsed) {
+          _nowPlayingCollapsed = false;
+        } else if (!_nowPlayingAtBottom) {
+          _nowPlayingAtBottom = true;
+        } else if (!_nowPlayingCollapsed) {
+          _nowPlayingCollapsed = true;
+        }
+      }
+    });
+    _saveNowPlayingLayout();
+  }
+
+  void _toggleNowPlayingPosition() {
+    HapticFeedback.selectionClick();
+    setState(() {
+      _nowPlayingAtBottom = !_nowPlayingAtBottom;
+      _nowPlayingCollapsed = false;
+      _nowPlayingDragOffset = 0.0;
+    });
+    _saveNowPlayingLayout();
+  }
+
+  void _toggleNowPlayingCollapsed() {
+    HapticFeedback.selectionClick();
+    setState(() {
+      _nowPlayingCollapsed = !_nowPlayingCollapsed;
+      _nowPlayingDragOffset = 0.0;
+    });
+    _saveNowPlayingLayout();
   }
 
   Future<void> _saveShortcuts() async {
@@ -784,9 +871,11 @@ class _RemoteScreenState extends State<RemoteScreen> {
             const SizedBox(height: 12),
           ],
 
-          // Merged Unified Media Player Card (single consolidated player + transport bar)
-          _buildUnifiedMediaPlayerCard(cs),
-          const SizedBox(height: 14),
+          if (!_nowPlayingAtBottom) ...[
+            // Merged Unified Media Player Card (slideable up/down)
+            _buildUnifiedMediaPlayerCard(cs),
+            const SizedBox(height: 14),
+          ],
 
           // 4 Quick Action Buttons: Power, Voice, Menu, Input
           Row(
@@ -1016,6 +1105,11 @@ class _RemoteScreenState extends State<RemoteScreen> {
               child: _buildNumpad(cs),
             ),
           ),
+
+          if (_nowPlayingAtBottom) ...[
+            const SizedBox(height: 14),
+            _buildUnifiedMediaPlayerCard(cs),
+          ],
         ],
       ),
     );
@@ -1052,190 +1146,294 @@ class _RemoteScreenState extends State<RemoteScreen> {
 
     final statusLabel = playing ? 'PLAYING' : (paused ? 'PAUSED' : 'READY');
 
-    return Container(
-      key: const Key('unified_media_player_card'),
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
-      decoration: BoxDecoration(
-        color: cs.mediaCardSurface,
-        borderRadius: BorderRadius.circular(28),
-        border: Border.all(color: cs.cardBorder),
-        boxShadow: [
-          BoxShadow(
-            color: cs.shadow.withValues(alpha: 0.10),
-            blurRadius: 16,
-            offset: const Offset(0, 6),
+    return GestureDetector(
+      key: const Key('now_playing_gesture_detector'),
+      behavior: HitTestBehavior.translucent,
+      onVerticalDragUpdate: (details) {
+        setState(() {
+          _nowPlayingDragOffset =
+              (_nowPlayingDragOffset + details.delta.dy).clamp(-48.0, 48.0);
+        });
+      },
+      onVerticalDragEnd: (details) {
+        _handleNowPlayingSlide(
+          deltaY: _nowPlayingDragOffset,
+          velocityY: details.primaryVelocity ?? 0.0,
+        );
+      },
+      onVerticalDragCancel: () {
+        if (_nowPlayingDragOffset != 0.0) {
+          setState(() => _nowPlayingDragOffset = 0.0);
+        }
+      },
+      child: Transform.translate(
+        offset: Offset(0, _nowPlayingDragOffset),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOutCubic,
+          key: const Key('unified_media_player_card'),
+          padding: EdgeInsets.fromLTRB(
+            16,
+            8,
+            12,
+            _nowPlayingCollapsed ? 8 : 10,
           ),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
+          decoration: BoxDecoration(
+            color: cs.mediaCardSurface,
+            borderRadius: BorderRadius.circular(28),
+            border: Border.all(color: cs.cardBorder),
+            boxShadow: [
+              BoxShadow(
+                color: cs.shadow.withValues(alpha: 0.10),
+                blurRadius: 16,
+                offset: const Offset(0, 6),
+              ),
+            ],
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                decoration: BoxDecoration(
-                  color: playing ? cs.primary : cs.secondaryContainer,
-                  borderRadius: BorderRadius.circular(999),
+              Center(
+                child: Container(
+                  key: const Key('now_playing_drag_handle'),
+                  width: 36,
+                  height: 4,
+                  margin: const EdgeInsets.only(bottom: 6),
+                  decoration: BoxDecoration(
+                    color: cs.onSurfaceVariant.withValues(alpha: 0.32),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
                 ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      _target == 'pc'
-                          ? Icons.computer_rounded
-                          : Icons.tv_rounded,
-                      size: 11,
-                      color: playing
-                          ? cs.onPrimary
-                          : cs.onSecondaryContainer,
+              ),
+              Row(
+                children: [
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: playing ? cs.primary : cs.secondaryContainer,
+                      borderRadius: BorderRadius.circular(999),
                     ),
-                    const SizedBox(width: 4),
-                    Text(
-                      statusLabel,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          _target == 'pc'
+                              ? Icons.computer_rounded
+                              : Icons.tv_rounded,
+                          size: 11,
+                          color: playing
+                              ? cs.onPrimary
+                              : cs.onSecondaryContainer,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          statusLabel,
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w900,
+                            letterSpacing: 0.5,
+                            color: playing
+                                ? cs.onPrimary
+                                : cs.onSecondaryContainer,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _nowPlayingCollapsed
+                          ? (active ? title : player)
+                          : (timeStr.isNotEmpty ? '$player · $timeStr' : player),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textDirection: _nowPlayingCollapsed && _looksRtl(title)
+                          ? TextDirection.rtl
+                          : TextDirection.ltr,
                       style: TextStyle(
-                        fontSize: 10,
-                        fontWeight: FontWeight.w900,
-                        letterSpacing: 0.5,
-                        color: playing
-                            ? cs.onPrimary
-                            : cs.onSecondaryContainer,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: _nowPlayingCollapsed
+                            ? cs.onSurface
+                            : cs.onSurfaceVariant,
                       ),
+                    ),
+                  ),
+                  if (_nowPlayingCollapsed)
+                    IconButton(
+                      key: const Key('media_btn_play_pause'),
+                      tooltip: playing ? 'Pause' : 'Play',
+                      visualDensity: VisualDensity.compact,
+                      constraints:
+                          const BoxConstraints(minWidth: 32, minHeight: 32),
+                      padding: EdgeInsets.zero,
+                      color: cs.primary,
+                      onPressed: () => _sendMedia('play_pause'),
+                      icon: Icon(
+                        playing
+                            ? Icons.pause_circle_filled_rounded
+                            : Icons.play_circle_filled_rounded,
+                        size: 24,
+                      ),
+                    ),
+                  IconButton(
+                    key: const Key('now_playing_toggle_collapse'),
+                    tooltip: _nowPlayingCollapsed ? 'Expand' : 'Collapse',
+                    visualDensity: VisualDensity.compact,
+                    constraints:
+                        const BoxConstraints(minWidth: 30, minHeight: 30),
+                    padding: EdgeInsets.zero,
+                    color: cs.onSurfaceVariant,
+                    onPressed: _toggleNowPlayingCollapsed,
+                    icon: Icon(
+                      _nowPlayingCollapsed
+                          ? Icons.keyboard_arrow_down_rounded
+                          : Icons.keyboard_arrow_up_rounded,
+                      size: 20,
+                    ),
+                  ),
+                  IconButton(
+                    key: const Key('now_playing_move_position'),
+                    tooltip: _nowPlayingAtBottom
+                        ? 'Move Now Playing up'
+                        : 'Move Now Playing down',
+                    visualDensity: VisualDensity.compact,
+                    constraints:
+                        const BoxConstraints(minWidth: 30, minHeight: 30),
+                    padding: EdgeInsets.zero,
+                    color: cs.onSurfaceVariant,
+                    onPressed: _toggleNowPlayingPosition,
+                    icon: Icon(
+                      _nowPlayingAtBottom
+                          ? Icons.vertical_align_top_rounded
+                          : Icons.vertical_align_bottom_rounded,
+                      size: 18,
+                    ),
+                  ),
+                ],
+              ),
+              if (!_nowPlayingCollapsed) ...[
+                const SizedBox(height: 8),
+                Text(
+                  active ? title : 'No active media on ${_target.toUpperCase()}',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  textDirection:
+                      _looksRtl(title) ? TextDirection.rtl : TextDirection.ltr,
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w800,
+                    height: 1.25,
+                    color: cs.onSurface,
+                  ),
+                ),
+                if (subtitleParts.isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    subtitleParts.join(' · '),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textDirection: _looksRtl(subtitleParts.first)
+                        ? TextDirection.rtl
+                        : TextDirection.ltr,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 10),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(999),
+                  child: LinearProgressIndicator(
+                    key: const Key('unified_media_progress'),
+                    value: progressFraction,
+                    minHeight: 4,
+                    backgroundColor: cs.surfaceContainerHighest,
+                    valueColor: AlwaysStoppedAnimation<Color>(cs.primary),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    IconButton(
+                      key: const Key('media_btn_prev'),
+                      tooltip: 'Previous',
+                      visualDensity: VisualDensity.compact,
+                      color: cs.onSurface,
+                      onPressed: () => _sendMedia('previous'),
+                      icon: const Icon(Icons.skip_previous_rounded),
+                    ),
+                    _HoldRepeatControl(
+                      key: const Key('media_btn_rewind'),
+                      semanticLabel: 'Rewind 10s',
+                      onTrigger: () => _sendMedia('rewind'),
+                      highlightColor: cs.primary.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(20),
+                      child: Padding(
+                        padding: const EdgeInsets.all(8),
+                        child: Icon(
+                          Icons.fast_rewind_rounded,
+                          color: cs.onSurface,
+                        ),
+                      ),
+                    ),
+                    FilledButton(
+                      key: const Key('media_btn_play_pause'),
+                      onPressed: () => _sendMedia('play_pause'),
+                      onLongPress: () =>
+                          _sendKey('MediaPlayPause', longPress: true),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: cs.primary,
+                        foregroundColor: cs.onPrimary,
+                        shape: const CircleBorder(),
+                        padding: const EdgeInsets.all(13),
+                      ),
+                      child: Icon(
+                        playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                        size: 25,
+                      ),
+                    ),
+                    _HoldRepeatControl(
+                      key: const Key('media_btn_ffwd'),
+                      semanticLabel: 'Fast Forward 10s',
+                      onTrigger: () => _sendMedia('fast_forward'),
+                      highlightColor: cs.primary.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(20),
+                      child: Padding(
+                        padding: const EdgeInsets.all(8),
+                        child: Icon(
+                          Icons.fast_forward_rounded,
+                          color: cs.onSurface,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      key: const Key('media_btn_next'),
+                      tooltip: 'Next',
+                      visualDensity: VisualDensity.compact,
+                      color: cs.onSurface,
+                      onPressed: () => _sendMedia('next'),
+                      icon: const Icon(Icons.skip_next_rounded),
+                    ),
+                    IconButton(
+                      key: const Key('media_btn_stop'),
+                      tooltip: 'Stop',
+                      visualDensity: VisualDensity.compact,
+                      color: cs.onSurfaceVariant,
+                      onPressed: () => _sendMedia('stop'),
+                      icon: const Icon(Icons.stop_rounded),
                     ),
                   ],
                 ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  timeStr.isNotEmpty ? '$player · $timeStr' : player,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                    color: cs.onSurfaceVariant,
-                  ),
-                ),
-              ),
+              ],
             ],
           ),
-          const SizedBox(height: 8),
-          Text(
-            active ? title : 'No active media on ${_target.toUpperCase()}',
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            textDirection:
-                _looksRtl(title) ? TextDirection.rtl : TextDirection.ltr,
-            style: TextStyle(
-              fontSize: 15,
-              fontWeight: FontWeight.w800,
-              height: 1.25,
-              color: cs.onSurface,
-            ),
-          ),
-          if (subtitleParts.isNotEmpty) ...[
-            const SizedBox(height: 2),
-            Text(
-              subtitleParts.join(' · '),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              textDirection: _looksRtl(subtitleParts.first)
-                  ? TextDirection.rtl
-                  : TextDirection.ltr,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: cs.onSurfaceVariant,
-              ),
-            ),
-          ],
-          const SizedBox(height: 10),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(999),
-            child: LinearProgressIndicator(
-              key: const Key('unified_media_progress'),
-              value: progressFraction,
-              minHeight: 4,
-              backgroundColor: cs.surfaceContainerHighest,
-              valueColor: AlwaysStoppedAnimation<Color>(cs.primary),
-            ),
-          ),
-          const SizedBox(height: 8),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              IconButton(
-                key: const Key('media_btn_prev'),
-                tooltip: 'Previous',
-                visualDensity: VisualDensity.compact,
-                color: cs.onSurface,
-                onPressed: () => _sendMedia('previous'),
-                icon: const Icon(Icons.skip_previous_rounded),
-              ),
-              _HoldRepeatControl(
-                key: const Key('media_btn_rewind'),
-                semanticLabel: 'Rewind 10s',
-                onTrigger: () => _sendMedia('rewind'),
-                highlightColor: cs.primary.withValues(alpha: 0.14),
-                borderRadius: BorderRadius.circular(20),
-                child: Padding(
-                  padding: const EdgeInsets.all(8),
-                  child: Icon(
-                    Icons.fast_rewind_rounded,
-                    color: cs.onSurface,
-                  ),
-                ),
-              ),
-              FilledButton(
-                key: const Key('media_btn_play_pause'),
-                onPressed: () => _sendMedia('play_pause'),
-                onLongPress: () => _sendKey('MediaPlayPause', longPress: true),
-                style: FilledButton.styleFrom(
-                  backgroundColor: cs.primary,
-                  foregroundColor: cs.onPrimary,
-                  shape: const CircleBorder(),
-                  padding: const EdgeInsets.all(13),
-                ),
-                child: Icon(
-                  playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                  size: 25,
-                ),
-              ),
-              _HoldRepeatControl(
-                key: const Key('media_btn_ffwd'),
-                semanticLabel: 'Fast Forward 10s',
-                onTrigger: () => _sendMedia('fast_forward'),
-                highlightColor: cs.primary.withValues(alpha: 0.14),
-                borderRadius: BorderRadius.circular(20),
-                child: Padding(
-                  padding: const EdgeInsets.all(8),
-                  child: Icon(
-                    Icons.fast_forward_rounded,
-                    color: cs.onSurface,
-                  ),
-                ),
-              ),
-              IconButton(
-                key: const Key('media_btn_next'),
-                tooltip: 'Next',
-                visualDensity: VisualDensity.compact,
-                color: cs.onSurface,
-                onPressed: () => _sendMedia('next'),
-                icon: const Icon(Icons.skip_next_rounded),
-              ),
-              IconButton(
-                key: const Key('media_btn_stop'),
-                tooltip: 'Stop',
-                visualDensity: VisualDensity.compact,
-                color: cs.onSurfaceVariant,
-                onPressed: () => _sendMedia('stop'),
-                icon: const Icon(Icons.stop_rounded),
-              ),
-            ],
-          ),
-        ],
+        ),
       ),
     );
   }

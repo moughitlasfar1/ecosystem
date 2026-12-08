@@ -489,4 +489,85 @@ void main() {
     expect(tvWs.sent.last.fields['target'], 'tv');
     expect(pcWs.sent.length, 1);
   });
+
+  testWidgets(
+      'Now Playing slides up/down to collapse, expand, and move between top and bottom',
+      (tester) async {
+    final ws = _FakeWsClient();
+    final tvControls = <(String, double?)>[];
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: RemoteScreen(
+            deviceId: 'phone-test',
+            wsClient: ws,
+            tvMedia: const {
+              'target': 'tv',
+              'player': 'YouTube',
+              'status': 'playing',
+              'title': 'Slideable Track',
+              'artist': 'Ecosystem',
+            },
+            onControlTvMedia: (action, {volume}) =>
+                tvControls.add((action, volume)),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    // Initially expanded at the top (above OK button)
+    expect(find.byKey(const Key('unified_media_progress')), findsOneWidget);
+    final initialCardRect =
+        tester.getRect(find.byKey(const Key('unified_media_player_card')));
+    final initialOkRect = tester.getRect(find.text('OK'));
+    expect(initialCardRect.bottom, lessThan(initialOkRect.top));
+
+    // Slide UP on card -> collapses Now Playing while keeping Play/Pause interactive
+    await tester.fling(
+      find.byKey(const Key('now_playing_gesture_detector')),
+      const Offset(0, -120),
+      900,
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('unified_media_progress')), findsNothing);
+    expect(find.byKey(const Key('media_btn_play_pause')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('media_btn_play_pause')));
+    await tester.pump();
+    expect(tvControls, [('play_pause', null)]);
+
+    // Slide DOWN -> expands back at top
+    await tester.fling(
+      find.byKey(const Key('now_playing_gesture_detector')),
+      const Offset(0, 120),
+      900,
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('unified_media_progress')), findsOneWidget);
+
+    // Slide DOWN again from expanded top -> moves card to bottom (below OK button)
+    await tester.fling(
+      find.byKey(const Key('now_playing_gesture_detector')),
+      const Offset(0, 120),
+      900,
+    );
+    await tester.pumpAndSettle();
+    final bottomCardRect =
+        tester.getRect(find.byKey(const Key('unified_media_player_card')));
+    final bottomOkRect = tester.getRect(find.text('OK'));
+    expect(bottomCardRect.top, greaterThan(bottomOkRect.bottom));
+
+    // Slide UP from expanded bottom -> moves card back to top
+    await tester.fling(
+      find.byKey(const Key('now_playing_gesture_detector')),
+      const Offset(0, -120),
+      900,
+    );
+    await tester.pumpAndSettle();
+    final restoredCardRect =
+        tester.getRect(find.byKey(const Key('unified_media_player_card')));
+    final restoredOkRect = tester.getRect(find.text('OK'));
+    expect(restoredCardRect.bottom, lessThan(restoredOkRect.top));
+  });
 }

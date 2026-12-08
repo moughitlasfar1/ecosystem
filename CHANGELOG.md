@@ -2,6 +2,13 @@
 
 All notable changes to Ecosystem are documented in this file.
 
+## [1.8.0] - 2026-12-08
+
+### Slideable Up/Down Now Playing & Floating PC Desktop Companion Widget
+- **Slideable Up/Down Now Playing (`remote_screen.dart`, `mobile_home.dart`, `App.svelte`, `DesktopWidget.svelte`):** Added vertical slide/drag gestures and quick position/collapse controls (`↑ / ↓`, `▾ / ▴`) to Now Playing across Phone TV Remote, Touchpad tab (showing PC or TV playback), PC Hub, and the new Desktop Widget so you can collapse Now Playing or slide it between top and bottom positions smoothly.
+- **PC Desktop Companion Widget (`DesktopWidget.svelte`, `tauri.conf.json`, `tray.rs`, `global_shortcut.rs`, `lib.rs`):** Added a floating, draggable, resizable translucent Desktop Widget window (`?mode=desktop-widget`, `Ctrl+Shift+E`, tray menu, and Hub top bar button) with a Compact Mini-Strip (`▾`/`▴`), always-on-top Pin (`📌`), and 3 tabs (**Live** device telemetry/notifications/clipboard/pending file consent/3-device Now Playing, **Remote** D-Pad + TV Mouse + keyboard + quick apps, and **Tools** for sending files, ringing, mirroring, audio/cam/mic, casting, and boot visibility preferences).
+- **Live 3-Device Phone Media Caching & Remote Control (`network_listener.rs`, `lib.rs`, `EcosystemClipboardService.kt`):** Added `phone_media` tracking on PC Hub, `control_phone_media`, and inbound Phone `media_control` execution (`AudioManager` playback keys + volume/mute).
+
 ## [1.7.5] - 2026-12-07
 
 ### Global Background Shortcut, Zero-Window Autostart & Reliable Reboot Self-Healing

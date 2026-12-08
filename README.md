@@ -1,13 +1,15 @@
-# Ecosystem Workspace (`v1.7.5`)
+# Ecosystem Workspace (`v1.8.0`)
 
 A unified multi-platform LAN continuity suite connecting **Linux / Windows PC Hub**, **Android Phone**, and **Android TV** over zero-config mDNS (`_ecosystem._tcp.local.`), mutual-auth Ed25519 + X25519 + ChaCha20-Poly1305 AEAD WebSockets (`:8900`), and Bearer-authenticated HTTP media & guest services (`:8901`).
 
 ## Key Capabilities
 
+- **PC Desktop Companion Widget (`Ctrl+Shift+E`):** Floating, draggable translucent widget window (`DesktopWidget.svelte`) showing live Phone & Android TV telemetry, mirrored notifications with quick reply, pending file Accept/Reject prompts, clipboard snippets, slideable 3-device Now Playing (TV / Phone / PC), D-Pad & keyboard remote, TV Mouse launcher, Continuity Studio toggles, and compact mini-strip mode (`📌` pin + startup auto-show).
+- **Slideable Now Playing (Up / Down):** Vertical drag gesture and quick position/collapse controls (`↑` / `↓`, `▾` / `▴`) across Phone TV Remote, Touchpad tab, PC Hub, and Desktop Widget to collapse Now Playing or move it between top and bottom positions.
 - **Native Android TV Mouse Cursor (`/dev/uhid`):** Real kernel HID virtual mouse (`Ecosystem Virtual Mouse`) on Android TV controlled from both your Phone (`Remote` D-Pad/Mouse deck, `Touchpad` PC/TV toggle, and Android Quick Settings floating remote) and your PC's physical mouse — zero root and zero Accessibility Service.
 - **Global Background `Ctrl+Shift+M` & Headless PC Hub (`pc-client`):**
-  - System-wide `Ctrl+Shift+M` registration via KDE Plasma 6 `org.kde.kglobalaccel` (`ecosystem-tv-mouse.desktop`, with XDG `GlobalShortcuts` portal fallback) toggles a frameless transparent fullscreen TV Mouse capture overlay (`TvMouseOverlay.svelte`) from anywhere without opening the main PC Hub dashboard window.
-  - Single-instance Unix socket IPC (`~/.config/ecosystem-pc/ipc.sock`) handles `--background`, `--toggle-tv-mouse`, and interactive show requests cleanly with tray-only startup on login.
+  - System-wide `Ctrl+Shift+M` (TV Mouse overlay) and `Ctrl+Shift+E` (Desktop Widget) via KDE Plasma 6 `org.kde.kglobalaccel` (`ecosystem-tv-mouse.desktop` / `ecosystem-desktop-widget.desktop`, with XDG `GlobalShortcuts` portal fallback).
+  - Single-instance Unix socket IPC (`~/.config/ecosystem-pc/ipc.sock`) handles `--background`, `--toggle-tv-mouse`, `--toggle-widget`, and interactive show requests cleanly with tray-only startup on login.
 - **Automatic Reboot & Wi-Fi Recovery:**
   - PC Hub persists known TV TCP ADB endpoints (`~/.config/ecosystem-pc/adb_known_hosts.json`), watches `_ecosystem._tcp.local.` mDNS announcements for TV IP updates, and automatically restores `adb connect` + `:8905` `FastInputDaemon` after reboots.
   - Android Phone & TV start `EcosystemClipboardService` (`connectedDevice` foreground service) automatically on `BOOT_COMPLETED`, `USER_UNLOCKED`, and `MY_PACKAGE_REPLACED`, and immediately reconnect / re-advertise mDNS via `ConnectivityManager.NetworkCallback` once Wi-Fi comes online.
@@ -21,7 +23,7 @@ A unified multi-platform LAN continuity suite connecting **Linux / Windows PC Hu
 ```text
 ecosystem-workspace/
 ├── AGENTS.md                       # Antigravity workspace rules & invariants
-├── CHANGELOG.md                    # Release changelog (through v1.7.5)
+├── CHANGELOG.md                    # Release changelog (through v1.8.0)
 ├── SECURITY.md                     # Cryptographic & permission model summary
 ├── THREAT_MODEL.md                 # Security boundaries & threat model
 ├── .agents/rules/                  # Schema-first protocol contract rule
@@ -45,8 +47,9 @@ ecosystem-workspace/
 │   │   └── bin/                    # ecosystem_send & ecosystem_headless_server CLIs
 │   └── src/
 │       ├── App.svelte              # PC Hub UI & TV Mouse / Universal Control views
+│       ├── DesktopWidget.svelte    # Floating translucent desktop companion widget (Ctrl+Shift+E)
 │       ├── TvMouseOverlay.svelte   # Dedicated fullscreen transparent Ctrl+Shift+M TV mouse capture overlay
-│       └── main.ts                 # Routes ?mode=tv-mouse-overlay vs main Hub UI
+│       └── main.ts                 # Routes ?mode=tv-mouse-overlay & ?mode=desktop-widget vs Hub UI
 ├── mobile-tv-client/               # Unified Flutter + Kotlin app (Android Phone & Android TV)
 │   ├── android/app/src/main/
 │   │   ├── AndroidManifest.xml     # Phone + Leanback + QS Tiles + Widget + BootReceiver
@@ -116,8 +119,9 @@ cargo build --release --features tauri/custom-protocol --bin ecosystem_headless_
 ```
 
 Runtime flags (`ecosystem-pc`):
-- `--background`: start silently in the system tray (used for desktop autostart)
+- `--background`: start silently in the system tray (used for desktop autostart; shows Desktop Widget if enabled)
 - `--toggle-tv-mouse`: toggle the fullscreen transparent Android TV mouse overlay via single-instance IPC (bound globally on KDE Plasma 6 to `Ctrl+Shift+M`)
+- `--toggle-widget`: toggle the floating Desktop Companion Widget via single-instance IPC (bound globally on KDE Plasma 6 to `Ctrl+Shift+E`)
 
 ### Mobile & Android TV Client (`mobile-tv-client/`)
 

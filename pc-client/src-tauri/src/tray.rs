@@ -20,6 +20,13 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
         true,
         None::<&str>,
     )?;
+    let widget_item = MenuItem::with_id(
+        app,
+        "toggle_widget",
+        "Desktop Widget (Ctrl+Shift+E)",
+        true,
+        None::<&str>,
+    )?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let audio_item = MenuItem::with_id(
         app,
@@ -71,6 +78,7 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
         &[
             &show_item,
             &tv_mouse_item,
+            &widget_item,
             &sep1,
             &audio_item,
             &cam_item,
@@ -109,6 +117,9 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
                 }
                 "toggle_tv_mouse" => {
                     crate::toggle_tv_mouse_overlay_internal(app);
+                }
+                "toggle_widget" => {
+                    crate::toggle_desktop_widget_internal(app);
                 }
                 "toggle_audio" => {
                     let active = ctx.service_state.audio.status().active;

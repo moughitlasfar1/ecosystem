@@ -316,6 +316,7 @@ export interface HubStatus {
   guest_remote?: GuestRemoteStatus;
   current_media?: MediaStateInfo | null;
   tv_media?: MediaStateInfo | null;
+  phone_media?: MediaStateInfo | null;
   tv_voice?: TvVoiceStatus;
   audio_sink?: AudioSinkStatus;
   camera?: CameraStatus;

@@ -126,4 +126,14 @@ class QuickActionHelpersTest {
         assertFalse(BootReceiver.shouldHandleBootAction("android.intent.action.VIEW"))
         assertFalse(BootReceiver.shouldHandleBootAction(null))
     }
+
+    @Test
+    fun mapMediaControlActionToKeyCode_mapsPlaybackActionsAndRejectsUnknown() {
+        assertEquals(85, QuickActionHelpers.mapMediaControlActionToKeyCode("play_pause"))
+        assertEquals(87, QuickActionHelpers.mapMediaControlActionToKeyCode("next"))
+        assertEquals(88, QuickActionHelpers.mapMediaControlActionToKeyCode("previous"))
+        assertEquals(86, QuickActionHelpers.mapMediaControlActionToKeyCode("stop"))
+        assertNull(QuickActionHelpers.mapMediaControlActionToKeyCode("volume_up"))
+        assertNull(QuickActionHelpers.mapMediaControlActionToKeyCode("unknown"))
+    }
 }

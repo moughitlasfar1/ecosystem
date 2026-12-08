@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 use tokio::sync::broadcast;
@@ -105,6 +105,7 @@ pub struct HubStatus {
     pub guest_remote: GuestRemoteStatus,
     pub current_media: Option<MediaStateInfo>,
     pub tv_media: Option<TvMediaStateInfo>,
+    pub phone_media: Option<TvMediaStateInfo>,
     pub tv_voice: TvVoiceStatus,
     pub audio_sink: AudioSinkStatus,
     pub mic: MicStatus,
@@ -184,6 +185,7 @@ fn get_hub_status(app: tauri::AppHandle, ctx: State<'_, AppContext>) -> HubStatu
         guest_remote,
         current_media: ctx.service_state.current_media(),
         tv_media: ctx.service_state.tv_media(),
+        phone_media: ctx.service_state.phone_media(),
         tv_voice: ctx.service_state.tv_voice.status(),
         audio_sink: ctx.service_state.audio.status(),
         mic: ctx.service_state.mic.status(),
@@ -581,6 +583,25 @@ fn control_tv_media(
         &ctx.service_state.tv_media,
     )?;
     ctx.service_state.tv_media_refresh.notify_one();
+    Ok(())
+}
+
+#[tauri::command]
+fn control_phone_media(
+    ctx: State<'_, AppContext>,
+    action: String,
+    volume: Option<f32>,
+) -> Result<(), String> {
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::MediaControl {
+            action,
+            volume,
+            target: Some("phone".to_string()),
+        },
+    );
+    let json = serde_json::to_string(&env).map_err(|e| e.to_string())?;
+    let _ = ctx.outbound_tx.send(json);
     Ok(())
 }
 
@@ -1647,7 +1668,7 @@ fn install_kde_launcher() -> Result<String, String> {
             .to_string();
         let desktop_path = apps_dir.join("ecosystem-pc.desktop");
         let content = format!(
-            "[Desktop Entry]\nType=Application\nName=Ecosystem PC Hub\nGenericName=Cross-Device Continuity Hub\nComment=Encrypted LAN Continuity for Linux, Android Phone & Android TV\nExec={0}\nIcon=network-wireless\nTerminal=false\nCategories=Utility;Network;\nKeywords=airdrop;continuity;phone;tv;clipboard;webcam;krunner;\nActions=SendToPhone;SendToTV;ControlTvMouse;OpenHub;\nStartupNotify=true\n\n[Desktop Action SendToPhone]\nName=Send File to Phone\nIcon=phone\nExec={1} --target phone --pick\n\n[Desktop Action SendToTV]\nName=Send File to Android TV\nIcon=video-television\nExec={1} --target tv --pick\n\n[Desktop Action ControlTvMouse]\nName=Control Android TV Mouse (Ctrl+Shift+M)\nIcon=input-mouse\nExec={0} --toggle-tv-mouse\n\n[Desktop Action OpenHub]\nName=Open Ecosystem Hub\nIcon=network-wireless\nExec={0}\n",
+            "[Desktop Entry]\nType=Application\nName=Ecosystem PC Hub\nGenericName=Cross-Device Continuity Hub\nComment=Encrypted LAN Continuity for Linux, Android Phone & Android TV\nExec={0}\nIcon=network-wireless\nTerminal=false\nCategories=Utility;Network;\nKeywords=airdrop;continuity;phone;tv;clipboard;webcam;krunner;\nActions=SendToPhone;SendToTV;ControlTvMouse;ToggleWidget;OpenHub;\nStartupNotify=true\n\n[Desktop Action SendToPhone]\nName=Send File to Phone\nIcon=phone\nExec={1} --target phone --pick\n\n[Desktop Action SendToTV]\nName=Send File to Android TV\nIcon=video-television\nExec={1} --target tv --pick\n\n[Desktop Action ControlTvMouse]\nName=Control Android TV Mouse (Ctrl+Shift+M)\nIcon=input-mouse\nExec={0} --toggle-tv-mouse\n\n[Desktop Action ToggleWidget]\nName=Desktop Widget (Ctrl+Shift+E)\nIcon=network-wireless\nExec={0} --toggle-widget\n\n[Desktop Action OpenHub]\nName=Open Ecosystem Hub\nIcon=network-wireless\nExec={0}\n",
             exe, send_bin
         );
         std::fs::write(&desktop_path, content).map_err(|e| e.to_string())?;
@@ -1786,6 +1807,150 @@ pub fn toggle_tv_mouse_overlay_internal(app: &tauri::AppHandle) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DesktopWidgetPrefs {
+    pub show_on_boot: bool,
+    pub pinned: bool,
+    pub compact: bool,
+}
+
+impl Default for DesktopWidgetPrefs {
+    fn default() -> Self {
+        Self {
+            show_on_boot: true,
+            pinned: false,
+            compact: false,
+        }
+    }
+}
+
+fn widget_prefs_path() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .map(|h| h.join(".config"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("ecosystem-pc").join("widget_prefs.json")
+}
+
+pub fn load_widget_prefs_from(path: &std::path::Path) -> DesktopWidgetPrefs {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<DesktopWidgetPrefs>(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_widget_prefs_to(path: &std::path::Path, prefs: &DesktopWidgetPrefs) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(prefs) {
+        if std::fs::write(path, json).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(path) {
+                    let mut perms = meta.permissions();
+                    perms.set_mode(0o600);
+                    let _ = std::fs::set_permissions(path, perms);
+                }
+            }
+        }
+    }
+}
+
+fn apply_widget_window_prefs(win: &tauri::WebviewWindow, prefs: &DesktopWidgetPrefs) {
+    let _ = win.set_always_on_top(prefs.pinned);
+    let height = if prefs.compact { 150.0 } else { 580.0 };
+    let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(376.0, height)));
+}
+
+static LAST_WIDGET_TOGGLE_MS: AtomicU64 = AtomicU64::new(0);
+
+pub fn show_desktop_widget_internal(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("desktop_widget") {
+        let prefs = load_widget_prefs_from(&widget_prefs_path());
+        apply_widget_window_prefs(&win, &prefs);
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
+
+pub fn hide_desktop_widget_internal(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("desktop_widget") {
+        let _ = win.hide();
+    }
+}
+
+pub fn toggle_desktop_widget_internal(app: &tauri::AppHandle) -> bool {
+    let now = crate::protocol::now_millis();
+    let prev = LAST_WIDGET_TOGGLE_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) < 220 {
+        return app
+            .get_webview_window("desktop_widget")
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false);
+    }
+    LAST_WIDGET_TOGGLE_MS.store(now, Ordering::Relaxed);
+
+    let visible = app
+        .get_webview_window("desktop_widget")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
+    if visible {
+        hide_desktop_widget_internal(app);
+        false
+    } else {
+        show_desktop_widget_internal(app);
+        true
+    }
+}
+
+#[tauri::command]
+fn toggle_desktop_widget(app: tauri::AppHandle) -> bool {
+    toggle_desktop_widget_internal(&app)
+}
+
+#[tauri::command]
+fn open_main_hub(app: tauri::AppHandle) {
+    show_main_window_internal(&app);
+}
+
+#[tauri::command]
+fn get_desktop_widget_prefs() -> DesktopWidgetPrefs {
+    load_widget_prefs_from(&widget_prefs_path())
+}
+
+#[tauri::command]
+fn set_desktop_widget_prefs(
+    app: tauri::AppHandle,
+    show_on_boot: Option<bool>,
+    pinned: Option<bool>,
+    compact: Option<bool>,
+) -> DesktopWidgetPrefs {
+    let path = widget_prefs_path();
+    let mut prefs = load_widget_prefs_from(&path);
+    if let Some(v) = show_on_boot {
+        prefs.show_on_boot = v;
+    }
+    if let Some(v) = pinned {
+        prefs.pinned = v;
+    }
+    if let Some(v) = compact {
+        prefs.compact = v;
+    }
+    save_widget_prefs_to(&path, &prefs);
+    if let Some(win) = app.get_webview_window("desktop_widget") {
+        apply_widget_window_prefs(&win, &prefs);
+    }
+    prefs
+}
+
 #[tauri::command]
 fn toggle_tv_mouse_overlay(app: tauri::AppHandle) -> bool {
     toggle_tv_mouse_overlay_internal(&app)
@@ -1911,6 +2076,7 @@ pub fn run() {
             clear_handoffs,
             control_pc_media,
             control_tv_media,
+            control_phone_media,
             start_tv_voice_search,
             stop_tv_voice_search,
             set_tv_voice_config,
@@ -1970,16 +2136,28 @@ pub fn run() {
             approve_guest_remote,
             revoke_guest_remote,
             toggle_tv_mouse_overlay,
-            close_tv_mouse_overlay
+            close_tv_mouse_overlay,
+            toggle_desktop_widget,
+            open_main_hub,
+            get_desktop_widget_prefs,
+            set_desktop_widget_prefs
         ])
         .setup(move |app| {
             let _ = tray::setup_tray(app);
             global_shortcut::start_ipc_listener(app.handle().clone());
             global_shortcut::start_global_shortcut_listener(app.handle().clone());
 
+            let show_widget_on_boot = load_widget_prefs_from(&widget_prefs_path()).show_on_boot;
             match launch_action {
                 global_shortcut::LaunchAction::ShowMain => {
                     show_main_window_internal(app.handle());
+                    if show_widget_on_boot {
+                        let app_handle = app.handle().clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                            show_desktop_widget_internal(&app_handle);
+                        });
+                    }
                 }
                 global_shortcut::LaunchAction::ToggleTvMouse => {
                     let app_handle = app.handle().clone();
@@ -1988,8 +2166,22 @@ pub fn run() {
                         show_tv_mouse_overlay_internal(&app_handle);
                     });
                 }
+                global_shortcut::LaunchAction::ToggleWidget => {
+                    let app_handle = app.handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                        show_desktop_widget_internal(&app_handle);
+                    });
+                }
                 global_shortcut::LaunchAction::Background => {
                     println!("[Ecosystem] Started silently in background tray mode (--background)");
+                    if show_widget_on_boot {
+                        let app_handle = app.handle().clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                            show_desktop_widget_internal(&app_handle);
+                        });
+                    }
                 }
             }
 
@@ -2062,4 +2254,39 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_widget_prefs_roundtrip_and_defaults() {
+        let missing = std::env::temp_dir().join(format!(
+            "eco_widget_prefs_missing_{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        assert_eq!(
+            load_widget_prefs_from(&missing),
+            DesktopWidgetPrefs {
+                show_on_boot: true,
+                pinned: false,
+                compact: false,
+            }
+        );
+
+        let path = std::env::temp_dir().join(format!(
+            "eco_widget_prefs_test_{}.json",
+            std::process::id()
+        ));
+        let next = DesktopWidgetPrefs {
+            show_on_boot: false,
+            pinned: true,
+            compact: true,
+        };
+        save_widget_prefs_to(&path, &next);
+        assert_eq!(load_widget_prefs_from(&path), next);
+        let _ = std::fs::remove_file(&path);
+    }
 }

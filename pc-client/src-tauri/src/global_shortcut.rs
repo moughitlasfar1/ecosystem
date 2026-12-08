@@ -6,6 +6,7 @@ pub enum LaunchAction {
     ShowMain,
     Background,
     ToggleTvMouse,
+    ToggleWidget,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,14 +14,53 @@ pub enum IpcCommand {
     ShowMain,
     Ping,
     ToggleTvMouse,
+    ToggleWidget,
 }
 
 pub const TV_MOUSE_DESKTOP_ID: &str = "ecosystem-tv-mouse.desktop";
-pub const TV_MOUSE_ACTION_ID: &str = "_launch";
 pub const TV_MOUSE_COMPONENT_FRIENDLY: &str = "Toggle Android TV Mouse (Ecosystem)";
-pub const TV_MOUSE_ACTION_FRIENDLY: &str = "Toggle Android TV Mouse (Ecosystem)";
 /// Qt::CTRL (0x04000000) | Qt::SHIFT (0x02000000) | Qt::Key_M (0x4d)
 pub const CTRL_SHIFT_M_QT_KEY: i32 = 0x0400_0000 | 0x0200_0000 | 0x4d;
+
+pub const WIDGET_DESKTOP_ID: &str = "ecosystem-desktop-widget.desktop";
+pub const WIDGET_COMPONENT_FRIENDLY: &str = "Toggle Ecosystem Desktop Widget";
+/// Qt::CTRL (0x04000000) | Qt::SHIFT (0x02000000) | Qt::Key_E (0x45)
+pub const CTRL_SHIFT_E_QT_KEY: i32 = 0x0400_0000 | 0x0200_0000 | 0x45;
+
+pub const KDE_LAUNCH_ACTION_ID: &str = "_launch";
+
+#[cfg(target_os = "linux")]
+struct KdeShortcutSpec {
+    desktop_id: &'static str,
+    name: &'static str,
+    comment: &'static str,
+    cli_flag: &'static str,
+    icon: &'static str,
+    qt_key: i32,
+    shortcut_label: &'static str,
+}
+
+#[cfg(target_os = "linux")]
+const KDE_SHORTCUTS: [KdeShortcutSpec; 2] = [
+    KdeShortcutSpec {
+        desktop_id: TV_MOUSE_DESKTOP_ID,
+        name: TV_MOUSE_COMPONENT_FRIENDLY,
+        comment: "Control your Android TV cursor with your PC mouse (Ctrl+Shift+M)",
+        cli_flag: "--toggle-tv-mouse",
+        icon: "input-mouse",
+        qt_key: CTRL_SHIFT_M_QT_KEY,
+        shortcut_label: "Ctrl+Shift+M",
+    },
+    KdeShortcutSpec {
+        desktop_id: WIDGET_DESKTOP_ID,
+        name: WIDGET_COMPONENT_FRIENDLY,
+        comment: "Toggle the Ecosystem Desktop Companion Widget (Ctrl+Shift+E)",
+        cli_flag: "--toggle-widget",
+        icon: "network-wireless",
+        qt_key: CTRL_SHIFT_E_QT_KEY,
+        shortcut_label: "Ctrl+Shift+E",
+    },
+];
 
 pub fn parse_launch_args<I, S>(args: I) -> LaunchAction
 where
@@ -31,6 +71,7 @@ where
     for arg in args.into_iter().skip(1) {
         match arg.as_ref().trim() {
             "--toggle-tv-mouse" => return LaunchAction::ToggleTvMouse,
+            "--toggle-widget" => return LaunchAction::ToggleWidget,
             "--background" | "--minimized" | "--hidden" => background = true,
             _ => {}
         }
@@ -45,6 +86,7 @@ where
 pub fn parse_ipc_command(line: &str) -> Option<IpcCommand> {
     match line.trim() {
         "toggle_tv_mouse" => Some(IpcCommand::ToggleTvMouse),
+        "toggle_widget" => Some(IpcCommand::ToggleWidget),
         "show_main" => Some(IpcCommand::ShowMain),
         "ping" => Some(IpcCommand::Ping),
         _ => None,
@@ -76,6 +118,7 @@ pub fn try_forward_to_running_instance(action: LaunchAction) -> bool {
 
     let cmd_str = match action {
         LaunchAction::ToggleTvMouse => "toggle_tv_mouse\n",
+        LaunchAction::ToggleWidget => "toggle_widget\n",
         LaunchAction::Background => "ping\n",
         LaunchAction::ShowMain => "show_main\n",
     };
@@ -154,6 +197,9 @@ pub fn start_ipc_listener(app: tauri::AppHandle) {
                         Some(IpcCommand::ToggleTvMouse) => {
                             crate::toggle_tv_mouse_overlay_internal(&app_clone);
                         }
+                        Some(IpcCommand::ToggleWidget) => {
+                            crate::toggle_desktop_widget_internal(&app_clone);
+                        }
                         Some(IpcCommand::ShowMain) => {
                             crate::show_main_window_internal(&app_clone);
                         }
@@ -178,29 +224,31 @@ pub fn desktop_file_dir() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn install_kde_tv_mouse_shortcut_desktop(exe_path: &str) -> Result<PathBuf, String> {
+fn write_kde_shortcut_desktop(
+    spec: &KdeShortcutSpec,
+    exe_path: &str,
+) -> Result<PathBuf, String> {
     let apps_dir = desktop_file_dir().ok_or_else(|| "HOME not set".to_string())?;
     std::fs::create_dir_all(&apps_dir).map_err(|e| e.to_string())?;
-    let desktop_path = apps_dir.join(TV_MOUSE_DESKTOP_ID);
+    let desktop_path = apps_dir.join(spec.desktop_id);
     let content = format!(
         "[Desktop Entry]\n\
 Type=Application\n\
 Name={name}\n\
-Comment=Control your Android TV cursor with your PC mouse (Ctrl+Shift+M)\n\
-Exec={exe} --toggle-tv-mouse\n\
-Icon=input-mouse\n\
+Comment={comment}\n\
+Exec={exe} {flag}\n\
+Icon={icon}\n\
 NoDisplay=true\n\
 Terminal=false\n\
 StartupNotify=false\n\
 X-KDE-GlobalAccel-CommandShortcut=true\n",
-        name = TV_MOUSE_COMPONENT_FRIENDLY,
+        name = spec.name,
+        comment = spec.comment,
         exe = exe_path,
+        flag = spec.cli_flag,
+        icon = spec.icon,
     );
     std::fs::write(&desktop_path, content).map_err(|e| e.to_string())?;
-    let _ = std::process::Command::new("update-desktop-database")
-        .arg(&apps_dir)
-        .status();
-    let _ = std::process::Command::new("kbuildsycoca6").status();
     Ok(desktop_path)
 }
 
@@ -223,16 +271,6 @@ fn resolve_launch_exe() -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn kglobalaccel_action_args() -> [&'static str; 4] {
-    [
-        TV_MOUSE_DESKTOP_ID,
-        TV_MOUSE_ACTION_ID,
-        TV_MOUSE_COMPONENT_FRIENDLY,
-        TV_MOUSE_ACTION_FRIENDLY,
-    ]
-}
-
-#[cfg(target_os = "linux")]
 fn parse_busctl_int_array_nonempty(stdout: &str) -> bool {
     let mut parts = stdout.split_whitespace();
     if let (Some(sig), Some(count)) = (parts.next(), parts.next()) {
@@ -244,26 +282,16 @@ fn parse_busctl_int_array_nonempty(stdout: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub fn register_kde_kglobalaccel_shortcut(exe_path: &str) -> bool {
+fn bind_kde_shortcut_spec(spec: &KdeShortcutSpec, exe_path: &str) -> bool {
     use std::process::Command;
 
-    let has_kglobalaccel = Command::new("busctl")
-        .args(["--user", "status", "org.kde.kglobalaccel"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !has_kglobalaccel {
+    if let Err(err) = write_kde_shortcut_desktop(spec, exe_path) {
+        eprintln!(
+            "[Ecosystem][Shortcut] Failed to write {}: {}",
+            spec.desktop_id, err
+        );
         return false;
     }
-
-    if let Err(err) = install_kde_tv_mouse_shortcut_desktop(exe_path) {
-        eprintln!("[Ecosystem][Shortcut] Failed to write desktop shortcut file: {}", err);
-        return false;
-    }
-
-    let action = kglobalaccel_action_args();
 
     let reg = Command::new("busctl")
         .args([
@@ -275,17 +303,16 @@ pub fn register_kde_kglobalaccel_shortcut(exe_path: &str) -> bool {
             "doRegister",
             "as",
             "4",
-            action[0],
-            action[1],
-            action[2],
-            action[3],
+            spec.desktop_id,
+            KDE_LAUNCH_ACTION_ID,
+            spec.name,
+            spec.name,
         ])
         .status();
     if !matches!(reg, Ok(s) if s.success()) {
         return false;
     }
 
-    // Check existing binding so user customizations in KDE System Settings are respected
     let current = Command::new("busctl")
         .args([
             "--user",
@@ -296,10 +323,10 @@ pub fn register_kde_kglobalaccel_shortcut(exe_path: &str) -> bool {
             "shortcut",
             "as",
             "4",
-            action[0],
-            action[1],
-            action[2],
-            action[3],
+            spec.desktop_id,
+            KDE_LAUNCH_ACTION_ID,
+            spec.name,
+            spec.name,
         ])
         .output();
 
@@ -310,7 +337,6 @@ pub fn register_kde_kglobalaccel_shortcut(exe_path: &str) -> bool {
         }
     }
 
-    // Check if another component already holds Ctrl+Shift+M
     let conflict = Command::new("busctl")
         .args([
             "--user",
@@ -320,7 +346,7 @@ pub fn register_kde_kglobalaccel_shortcut(exe_path: &str) -> bool {
             "org.kde.KGlobalAccel",
             "getGlobalShortcutsByKey",
             "i",
-            &CTRL_SHIFT_M_QT_KEY.to_string(),
+            &spec.qt_key.to_string(),
         ])
         .output();
 
@@ -328,20 +354,19 @@ pub fn register_kde_kglobalaccel_shortcut(exe_path: &str) -> bool {
         .ok()
         .map(|o| {
             let s = String::from_utf8_lossy(&o.stdout);
-            !s.trim().ends_with(" 0") && !s.contains(TV_MOUSE_DESKTOP_ID)
+            !s.trim().ends_with(" 0") && !s.contains(spec.desktop_id)
         })
         .unwrap_or(false);
 
     if key_taken_by_other {
         eprintln!(
-            "[Ecosystem][Shortcut] Ctrl+Shift+M is already bound by another KDE app; set shortcut in System Settings under '{}'",
-            TV_MOUSE_COMPONENT_FRIENDLY
+            "[Ecosystem][Shortcut] {} is already bound by another KDE app; set shortcut in System Settings under '{}'",
+            spec.shortcut_label, spec.name
         );
         return true;
     }
 
-    let key_str = CTRL_SHIFT_M_QT_KEY.to_string();
-    // SetPresent (0x2) | NoAutoloading (0x4) => 2 pushes immediate active grab on KWin
+    let key_str = spec.qt_key.to_string();
     let set_res = Command::new("busctl")
         .args([
             "--user",
@@ -352,10 +377,10 @@ pub fn register_kde_kglobalaccel_shortcut(exe_path: &str) -> bool {
             "setShortcut",
             "asaiu",
             "4",
-            action[0],
-            action[1],
-            action[2],
-            action[3],
+            spec.desktop_id,
+            KDE_LAUNCH_ACTION_ID,
+            spec.name,
+            spec.name,
             "1",
             &key_str,
             "2",
@@ -374,7 +399,6 @@ pub fn register_kde_kglobalaccel_shortcut(exe_path: &str) -> bool {
         return true;
     }
 
-    // Check once more after setShortcut / setForeignShortcut
     let _ = Command::new("busctl")
         .args([
             "--user",
@@ -385,10 +409,10 @@ pub fn register_kde_kglobalaccel_shortcut(exe_path: &str) -> bool {
             "setForeignShortcut",
             "asai",
             "4",
-            action[0],
-            action[1],
-            action[2],
-            action[3],
+            spec.desktop_id,
+            KDE_LAUNCH_ACTION_ID,
+            spec.name,
+            spec.name,
             "1",
             &key_str,
         ])
@@ -404,10 +428,10 @@ pub fn register_kde_kglobalaccel_shortcut(exe_path: &str) -> bool {
             "shortcut",
             "as",
             "4",
-            action[0],
-            action[1],
-            action[2],
-            action[3],
+            spec.desktop_id,
+            KDE_LAUNCH_ACTION_ID,
+            spec.name,
+            spec.name,
         ])
         .output()
         .map(|o| {
@@ -415,6 +439,36 @@ pub fn register_kde_kglobalaccel_shortcut(exe_path: &str) -> bool {
             o.status.success() && parse_busctl_int_array_nonempty(&s)
         })
         .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+pub fn register_kde_kglobalaccel_shortcut(exe_path: &str) -> bool {
+    use std::process::Command;
+
+    let has_kglobalaccel = Command::new("busctl")
+        .args(["--user", "status", "org.kde.kglobalaccel"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !has_kglobalaccel {
+        return false;
+    }
+
+    let mut bound_count = 0usize;
+    for spec in &KDE_SHORTCUTS {
+        if bind_kde_shortcut_spec(spec, exe_path) {
+            bound_count += 1;
+        }
+    }
+    if let Some(apps_dir) = desktop_file_dir() {
+        let _ = Command::new("update-desktop-database")
+            .arg(&apps_dir)
+            .status();
+    }
+    let _ = Command::new("kbuildsycoca6").status();
+    bound_count == KDE_SHORTCUTS.len()
 }
 
 #[cfg(target_os = "linux")]
@@ -429,8 +483,8 @@ pub fn start_global_shortcut_listener(app: tauri::AppHandle) {
 
         if bound_kde {
             println!(
-                "[Ecosystem][Shortcut] Global Ctrl+Shift+M bound via KDE KGlobalAccel ({})",
-                TV_MOUSE_DESKTOP_ID
+                "[Ecosystem][Shortcut] Global Ctrl+Shift+M & Ctrl+Shift+E bound via KDE KGlobalAccel ({}, {})",
+                TV_MOUSE_DESKTOP_ID, WIDGET_DESKTOP_ID
             );
             return;
         }
@@ -456,20 +510,37 @@ pub fn start_global_shortcut_listener(app: tauri::AppHandle) {
             Err(_) => Vec::new(),
         };
 
+        let mut to_bind = Vec::new();
         if !existing.iter().any(|s| s.id() == "toggle_tv_mouse") {
-            let sc = NewShortcut::new("toggle_tv_mouse", "Toggle Android TV Mouse Control")
-                .preferred_trigger(Some("CTRL+SHIFT+m"));
-            if let Err(err) = proxy.bind_shortcuts(&session, &[sc], None).await {
+            to_bind.push(
+                NewShortcut::new("toggle_tv_mouse", "Toggle Android TV Mouse Control")
+                    .preferred_trigger(Some("CTRL+SHIFT+m")),
+            );
+        }
+        if !existing.iter().any(|s| s.id() == "toggle_widget") {
+            to_bind.push(
+                NewShortcut::new("toggle_widget", "Toggle Ecosystem Desktop Widget")
+                    .preferred_trigger(Some("CTRL+SHIFT+e")),
+            );
+        }
+        if !to_bind.is_empty() {
+            if let Err(err) = proxy.bind_shortcuts(&session, &to_bind, None).await {
                 eprintln!("[Ecosystem][Shortcut] Portal bind_shortcuts failed: {}", err);
             }
         }
 
         match proxy.receive_activated().await {
             Ok(mut stream) => {
-                println!("[Ecosystem][Shortcut] Global Ctrl+Shift+M bound via XDG Portal");
+                println!("[Ecosystem][Shortcut] Global Ctrl+Shift+M & Ctrl+Shift+E bound via XDG Portal");
                 while let Some(ev) = stream.next().await {
-                    if ev.shortcut_id() == "toggle_tv_mouse" {
-                        crate::toggle_tv_mouse_overlay_internal(&app);
+                    match ev.shortcut_id() {
+                        "toggle_tv_mouse" => {
+                            crate::toggle_tv_mouse_overlay_internal(&app);
+                        }
+                        "toggle_widget" => {
+                            crate::toggle_desktop_widget_internal(&app);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -506,6 +577,10 @@ mod tests {
             LaunchAction::ToggleTvMouse
         );
         assert_eq!(
+            parse_launch_args(["ecosystem-pc", "--toggle-widget"]),
+            LaunchAction::ToggleWidget
+        );
+        assert_eq!(
             parse_launch_args(["ecosystem-pc", "--background", "--toggle-tv-mouse"]),
             LaunchAction::ToggleTvMouse
         );
@@ -517,6 +592,10 @@ mod tests {
             parse_ipc_command("toggle_tv_mouse\n"),
             Some(IpcCommand::ToggleTvMouse)
         );
+        assert_eq!(
+            parse_ipc_command("toggle_widget\n"),
+            Some(IpcCommand::ToggleWidget)
+        );
         assert_eq!(parse_ipc_command("  show_main\r\n"), Some(IpcCommand::ShowMain));
         assert_eq!(parse_ipc_command("ping"), Some(IpcCommand::Ping));
         assert_eq!(parse_ipc_command("rm -rf"), None);
@@ -524,9 +603,11 @@ mod tests {
     }
 
     #[test]
-    fn qt_ctrl_shift_m_keycode_matches_kglobalaccel_encoding() {
+    fn qt_shortcut_keycodes_match_kglobalaccel_encoding() {
         assert_eq!(CTRL_SHIFT_M_QT_KEY, 0x0600_004d);
         assert_eq!(CTRL_SHIFT_M_QT_KEY, 100_663_373);
+        assert_eq!(CTRL_SHIFT_E_QT_KEY, 0x0600_0045);
+        assert_eq!(CTRL_SHIFT_E_QT_KEY, 100_663_365);
     }
 
     #[cfg(target_os = "linux")]

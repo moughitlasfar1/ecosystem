@@ -89,7 +89,10 @@ button:active:not(:disabled) {
 
 html.tv-mouse-overlay-root,
 html.tv-mouse-overlay-root body,
-html.tv-mouse-overlay-root #app {
+html.tv-mouse-overlay-root #app,
+html.desktop-widget-root,
+html.desktop-widget-root body,
+html.desktop-widget-root #app {
   background: transparent !important;
   margin: 0;
   padding: 0;

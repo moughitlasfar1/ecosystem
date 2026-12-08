@@ -183,4 +183,18 @@ object QuickActionHelpers {
         val cleaned = raw?.trim()?.lowercase() ?: return null
         return if (cleaned in VALID_ACTIONS) cleaned else null
     }
+
+    fun mapMediaControlActionToKeyCode(action: String): Int? {
+        return when (action.trim().lowercase()) {
+            "play_pause" -> 85   // KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+            "play" -> 126        // KeyEvent.KEYCODE_MEDIA_PLAY
+            "pause" -> 127       // KeyEvent.KEYCODE_MEDIA_PAUSE
+            "next" -> 87         // KeyEvent.KEYCODE_MEDIA_NEXT
+            "previous" -> 88     // KeyEvent.KEYCODE_MEDIA_PREVIOUS
+            "stop" -> 86         // KeyEvent.KEYCODE_MEDIA_STOP
+            "rewind" -> 89       // KeyEvent.KEYCODE_MEDIA_REWIND
+            "fast_forward" -> 90 // KeyEvent.KEYCODE_MEDIA_FAST_FORWARD
+            else -> null
+        }
+    }
 }
