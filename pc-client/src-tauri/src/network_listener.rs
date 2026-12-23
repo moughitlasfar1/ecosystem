@@ -1276,21 +1276,63 @@ async fn handle_connection(
                                                     let ch = auth.channel.as_mut().unwrap();
                                                     let mut hasher = Sha256::new();
                                                     let mut buf = vec![0u8; chunk_size as usize];
+                                                    let mut bytes_sent = offset;
+                                                    let mut last_progress_emit = std::time::Instant::now();
+                                                    let mut failed = false;
+                                                    let mut cancelled = false;
                                                     loop {
+                                                        if state.transfers.is_cancelled(transfer_id) {
+                                                            cancelled = true;
+                                                            break;
+                                                        }
                                                         let n = match file.read(&mut buf) {
                                                             Ok(0) => break,
                                                             Ok(n) => n,
-                                                            Err(_) => break,
+                                                            Err(_) => {
+                                                                failed = true;
+                                                                break;
+                                                            }
                                                         };
                                                         hasher.update(&buf[..n]);
                                                         let (c, ct) = match ch.seal_bytes(&buf[..n]) {
                                                             Ok(v) => v,
-                                                            Err(_) => break,
+                                                            Err(_) => {
+                                                                failed = true;
+                                                                break;
+                                                            }
                                                         };
                                                         let mut frame = Vec::with_capacity(4 + ct.len());
                                                         frame.extend_from_slice(&(c as u32).to_be_bytes());
                                                         frame.extend_from_slice(&ct);
-                                                        ws_write.send(Message::Binary(frame)).await?;
+                                                        if ws_write.send(Message::Binary(frame)).await.is_err() {
+                                                            failed = true;
+                                                            break;
+                                                        }
+                                                        bytes_sent = bytes_sent.saturating_add(n as u64);
+                                                        state.transfers.update_progress(transfer_id, bytes_sent);
+                                                        if bytes_sent >= total_size
+                                                            || last_progress_emit.elapsed() >= Duration::from_millis(120)
+                                                        {
+                                                            last_progress_emit = std::time::Instant::now();
+                                                            let prog = WireEnvelope::new(
+                                                                state.device_id.clone(),
+                                                                EcosystemEvent::TransferProgress {
+                                                                    transfer_id: transfer_id.clone(),
+                                                                    bytes_transferred: bytes_sent,
+                                                                    total_bytes: total_size,
+                                                                },
+                                                            );
+                                                            if let Ok(pj) = serde_json::to_string(&prog) {
+                                                                let _ = state.outbound_tx.send(pj);
+                                                            }
+                                                        }
+                                                    }
+                                                    if cancelled {
+                                                        break;
+                                                    }
+                                                    if failed {
+                                                        state.transfers.fail_transfer(transfer_id);
+                                                        break;
                                                     }
                                                     let sha = hex::encode(hasher.finalize());
                                                     let done = WireEnvelope::new(
@@ -1301,10 +1343,28 @@ async fn handle_connection(
                                                             sha256: sha,
                                                         },
                                                     );
+                                                    let mut done_sent = false;
                                                     if let Ok(dj) = serde_json::to_string(&done) {
                                                         if let Ok(w) = wrap_encrypted_envelope(&state.device_id, ch, &dj) {
-                                                            ws_write.send(Message::Text(w)).await?;
+                                                            done_sent = ws_write.send(Message::Text(w)).await.is_ok();
                                                         }
+                                                    }
+                                                    if done_sent && bytes_sent >= total_size {
+                                                        state.transfers.complete_download(transfer_id, bytes_sent);
+                                                        let prog = WireEnvelope::new(
+                                                            state.device_id.clone(),
+                                                            EcosystemEvent::TransferProgress {
+                                                                transfer_id: transfer_id.clone(),
+                                                                bytes_transferred: total_size,
+                                                                total_bytes: total_size,
+                                                            },
+                                                        );
+                                                        if let Ok(pj) = serde_json::to_string(&prog) {
+                                                            let _ = state.outbound_tx.send(pj);
+                                                        }
+                                                    } else {
+                                                        state.transfers.fail_transfer(transfer_id);
+                                                        break;
                                                     }
                                                 }
                                                 Err(err) => {

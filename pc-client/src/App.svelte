@@ -72,6 +72,7 @@
   let selectedFilePath = $state('');
   let castMediaType = $state<'video' | 'audio' | 'image'>('video');
   let sendingFile = $state(false);
+  let browsingFile = $state(false);
   let handoffUrlInput = $state('');
   let replyDrafts = $state<Record<string, string>>({});
   let audioTarget = $state<'phone' | 'tv'>('phone');
@@ -531,6 +532,8 @@
   }
 
   async function pickAndDrop() {
+    if (browsingFile) return;
+    browsingFile = true;
     try {
       const picked = await invoke<string | null>('pick_local_file');
       if (picked) {
@@ -538,7 +541,10 @@
         droppedPaths = [picked];
       }
     } catch (err) {
+      console.error('[Ecosystem] pick_local_file failed:', err);
       showToast(String(err));
+    } finally {
+      browsingFile = false;
     }
   }
 
@@ -1068,6 +1074,8 @@
   }
 
   async function browseFile() {
+    if (browsingFile) return;
+    browsingFile = true;
     try {
       const picked = await invoke<string | null>('pick_local_file');
       if (picked) {
@@ -1082,7 +1090,10 @@
         }
       }
     } catch (err) {
+      console.error('[Ecosystem] pick_local_file failed:', err);
       showToast(String(err));
+    } finally {
+      browsingFile = false;
     }
   }
 
@@ -1271,6 +1282,14 @@
     await invoke<boolean>('cancel_transfer', { transferId });
     await refreshStatus();
     showToast('Transfer cancelled');
+  }
+
+  async function clearFinishedTransfers() {
+    const removed = await invoke<number>('clear_finished_transfers');
+    await refreshStatus();
+    if (removed > 0) {
+      showToast(`Cleared ${removed} finished transfer${removed === 1 ? '' : 's'}`);
+    }
   }
 
   async function copyPairingUri() {
@@ -3708,7 +3727,9 @@
             bind:value={selectedFilePath}
             placeholder="Pick any file to send or cast over local Wi-Fi..."
           />
-          <button class="btn-soft" onclick={browseFile}>Browse</button>
+          <button class="btn-soft" disabled={browsingFile} onclick={browseFile}>
+            {browsingFile ? 'Opening…' : 'Browse'}
+          </button>
           <select bind:value={castMediaType} class="media-select">
             <option value="video">Video</option>
             <option value="audio">Audio</option>
@@ -3748,7 +3769,12 @@
 
       {#if status?.active_transfers && status.active_transfers.length > 0}
         <div class="surface-card">
-          <h3>Encrypted Transfers ({status.active_transfers.length})</h3>
+          <div class="card-top">
+            <h3 style="margin: 0;">Encrypted Transfers ({status.active_transfers.length})</h3>
+            {#if status.active_transfers.some((t) => !isTransferInFlight(t.state))}
+              <button class="btn-soft" onclick={clearFinishedTransfers}>Clear finished</button>
+            {/if}
+          </div>
           <div class="files-list">
             {#each status.active_transfers as t}
               <div class="transfer-item">
@@ -3756,7 +3782,7 @@
                   <div>
                     <strong>{t.name}</strong>
                     <div class="file-meta">
-                      {formatBytes(t.bytes_transferred)} / {formatBytes(t.size)} · {t.state.toUpperCase()}
+                      {t.direction === 'download' ? 'PC → Phone' : 'Phone → PC'} · {formatBytes(t.bytes_transferred)} / {formatBytes(t.size)} · {t.state.toUpperCase()}
                     </div>
                   </div>
                   <div class="pill-row">
@@ -3765,7 +3791,11 @@
                         Cancel
                       </button>
                     {:else if t.state.toLowerCase() === 'completed'}
-                      <button class="btn-soft" onclick={openFolder}>Open</button>
+                      {#if t.direction === 'download'}
+                        <span class="file-meta">Sent ✓</span>
+                      {:else}
+                        <button class="btn-soft" onclick={openFolder}>Open</button>
+                      {/if}
                     {/if}
                   </div>
                 </div>

@@ -5,6 +5,8 @@
   "windows": ["main", "tv_mouse_overlay", "desktop_widget"],
   "permissions": [
     "core:default",
-    "core:window:allow-start-dragging"
+    "core:window:allow-start-dragging",
+    "dialog:default",
+    "dialog:allow-open"
   ]
 }

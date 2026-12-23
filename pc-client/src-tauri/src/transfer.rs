@@ -29,6 +29,7 @@ pub enum TransferState {
     Accepted,
     Active,
     Completed,
+    Failed,
     Cancelled,
     Rejected,
 }
@@ -504,9 +505,67 @@ impl TransferManager {
     pub fn update_progress(&self, transfer_id: &str, bytes_transferred: u64) {
         if let Ok(mut map) = self.records.lock() {
             if let Some(rec) = map.get_mut(transfer_id) {
-                rec.bytes_transferred = bytes_transferred;
+                rec.bytes_transferred = bytes_transferred.min(rec.size);
             }
         }
+    }
+
+    pub fn is_cancelled(&self, transfer_id: &str) -> bool {
+        self.records
+            .lock()
+            .ok()
+            .and_then(|map| map.get(transfer_id).map(|r| r.state == TransferState::Cancelled))
+            .unwrap_or(false)
+    }
+
+    /// Marks an outgoing (`download`) transfer as completed with the final byte count sent.
+    pub fn complete_download(&self, transfer_id: &str, bytes_sent: u64) -> bool {
+        let Ok(mut map) = self.records.lock() else {
+            return false;
+        };
+        let Some(rec) = map.get_mut(transfer_id) else {
+            return false;
+        };
+        if matches!(rec.state, TransferState::Cancelled | TransferState::Rejected) {
+            return false;
+        }
+        rec.state = TransferState::Completed;
+        rec.bytes_transferred = bytes_sent.min(rec.size);
+        true
+    }
+
+    /// Marks an in-flight transfer as failed unless already completed or cancelled.
+    pub fn fail_transfer(&self, transfer_id: &str) -> bool {
+        let Ok(mut map) = self.records.lock() else {
+            return false;
+        };
+        let Some(rec) = map.get_mut(transfer_id) else {
+            return false;
+        };
+        if matches!(
+            rec.state,
+            TransferState::Completed | TransferState::Cancelled | TransferState::Rejected
+        ) {
+            return false;
+        }
+        rec.state = TransferState::Failed;
+        true
+    }
+
+    /// Removes finished (`completed`, `failed`, `cancelled`, `rejected`) transfer records,
+    /// keeping only in-flight transfers. Returns the number of entries removed.
+    pub fn clear_finished(&self) -> usize {
+        let Ok(mut map) = self.records.lock() else {
+            return 0;
+        };
+        let before = map.len();
+        map.retain(|_, rec| {
+            matches!(
+                rec.state,
+                TransferState::PendingConsent | TransferState::Accepted | TransferState::Active
+            )
+        });
+        before.saturating_sub(map.len())
     }
 
     pub fn cancel_transfer(&self, transfer_id: &str, remove_part: bool) -> bool {
@@ -729,6 +788,65 @@ mod tests {
 
         // Wrong peer cannot open phone-1's transfer
         assert!(mgr.open_bulk_upload("evil-phone", "c1", 0).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_progress_completion_and_failure_cleanup_transitions() {
+        let dir = temp_dir("download-lifecycle");
+        let mgr = TransferManager::new(dir.clone(), 1024 * 1024);
+
+        let src_ok = dir.join("ok.bin");
+        let src_fail = dir.join("fail.bin");
+        let src_cancel = dir.join("cancel.bin");
+        let src_active = dir.join("active.bin");
+        fs::write(&src_ok, vec![7u8; 4096]).unwrap();
+        fs::write(&src_fail, vec![8u8; 2048]).unwrap();
+        fs::write(&src_cancel, vec![9u8; 2048]).unwrap();
+        fs::write(&src_active, vec![1u8; 1024]).unwrap();
+
+        let (tid_ok, _, sz_ok) = mgr.register_outgoing_file("phone-1", src_ok).unwrap();
+        let (tid_fail, _, _) = mgr.register_outgoing_file("phone-1", src_fail).unwrap();
+        let (tid_cancel, _, _) = mgr.register_outgoing_file("phone-1", src_cancel).unwrap();
+        let (tid_active, _, _) = mgr.register_outgoing_file("phone-1", src_active).unwrap();
+
+        mgr.open_bulk_download("phone-1", &tid_ok, 0).unwrap();
+        mgr.update_progress(&tid_ok, 2048);
+        let mid = mgr
+            .list_transfers()
+            .into_iter()
+            .find(|t| t.transfer_id == tid_ok)
+            .unwrap();
+        assert_eq!(mid.state, TransferState::Active);
+        assert_eq!(mid.bytes_transferred, 2048);
+
+        assert!(mgr.complete_download(&tid_ok, sz_ok));
+        let done = mgr
+            .list_transfers()
+            .into_iter()
+            .find(|t| t.transfer_id == tid_ok)
+            .unwrap();
+        assert_eq!(done.state, TransferState::Completed);
+        assert_eq!(done.bytes_transferred, sz_ok);
+
+        mgr.open_bulk_download("phone-1", &tid_fail, 0).unwrap();
+        assert!(mgr.fail_transfer(&tid_fail));
+        assert!(!mgr.fail_transfer(&tid_ok)); // Completed cannot become Failed
+
+        mgr.open_bulk_download("phone-1", &tid_cancel, 0).unwrap();
+        assert!(mgr.cancel_transfer(&tid_cancel, false));
+        assert!(mgr.is_cancelled(&tid_cancel));
+        assert!(!mgr.complete_download(&tid_cancel, 2048)); // Cancelled cannot complete
+
+        mgr.open_bulk_download("phone-1", &tid_active, 0).unwrap();
+
+        let removed = mgr.clear_finished();
+        assert_eq!(removed, 3);
+        let remaining = mgr.list_transfers();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].transfer_id, tid_active);
+        assert_eq!(remaining[0].state, TransferState::Active);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -272,6 +272,11 @@ fn cancel_transfer(ctx: State<'_, AppContext>, transfer_id: String) -> bool {
     ctx.transfers.cancel_transfer(&transfer_id, true)
 }
 
+#[tauri::command]
+fn clear_finished_transfers(ctx: State<'_, AppContext>) -> usize {
+    ctx.transfers.clear_finished()
+}
+
 fn broadcast_trust_circle_sync(
     device_id: &str,
     trust_circle: &TrustCircleManager,
@@ -1474,28 +1479,111 @@ async fn capture_device_screen(target: String) -> Result<String, String> {
         .map_err(|e| format!("Screen capture task error: {}", e))?
 }
 
-#[tauri::command]
-async fn pick_local_file() -> Result<Option<String>, String> {
-    #[cfg(target_os = "linux")]
-    {
-        let response = ashpd::desktop::file_chooser::SelectedFiles::open_file()
-            .title("Select File to Send or Cast")
-            .send()
-            .await
-            .map_err(|e| format!("File dialog error: {}", e))?
-            .response()
-            .map_err(|e| format!("File dialog cancelled: {}", e))?;
-
-        let first = response.uris().first().and_then(|uri| {
-            uri.to_file_path()
-                .ok()
-                .map(|p| p.to_string_lossy().to_string())
-        });
-        return Ok(first);
+fn parse_dialog_stdout(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
     }
-    #[cfg(not(target_os = "linux"))]
+}
+
+#[cfg(target_os = "linux")]
+async fn pick_file_linux_fallback() -> Result<Option<String>, String> {
+    // 1. KDE native kdialog (if installed)
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    if let Ok(out) = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("kdialog")
+            .args(["--getopenfilename", &home, "--title", "Select File to Send or Cast"])
+            .output()
+    })
+    .await
     {
-        Ok(None)
+        if let Ok(output) = out {
+            if output.status.success() {
+                return Ok(parse_dialog_stdout(&String::from_utf8_lossy(&output.stdout)));
+            }
+            if output.status.code() == Some(1) {
+                return Ok(None); // User cancelled
+            }
+        }
+    }
+
+    // 2. GTK zenity (if installed)
+    if let Ok(out) = tokio::task::spawn_blocking(|| {
+        std::process::Command::new("zenity")
+            .args(["--file-selection", "--title=Select File to Send or Cast"])
+            .output()
+    })
+    .await
+    {
+        if let Ok(output) = out {
+            if output.status.success() {
+                return Ok(parse_dialog_stdout(&String::from_utf8_lossy(&output.stdout)));
+            }
+            if output.status.code() == Some(1) {
+                return Ok(None); // User cancelled
+            }
+        }
+    }
+
+    // 3. XDG Desktop Portal via ashpd (3s timeout on .send() so a broken portal never hangs)
+    let req = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        ashpd::desktop::file_chooser::SelectedFiles::open_file()
+            .title("Select File to Send or Cast")
+            .send(),
+    )
+    .await
+    .map_err(|_| {
+        "Could not open file picker: XDG Desktop Portal timed out. Restart plasma-xdg-desktop-portal-kde or install kdialog/zenity.".to_string()
+    })?
+    .map_err(|e| format!("Could not open file picker (portal error): {}", e))?;
+
+    match req.response() {
+        Ok(response) => {
+            let first = response.uris().first().and_then(|uri| {
+                uri.to_file_path()
+                    .ok()
+                    .map(|p| p.to_string_lossy().to_string())
+            });
+            Ok(first)
+        }
+        Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => Ok(None),
+        Err(e) => Err(format!("File dialog error: {}", e)),
+    }
+}
+
+#[tauri::command]
+async fn pick_local_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::{DialogExt, FilePath};
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<FilePath>>();
+    app.dialog()
+        .file()
+        .set_title("Select File to Send or Cast")
+        .pick_file(move |fp| {
+            let _ = tx.send(fp);
+        });
+
+    match rx.await {
+        Ok(Some(FilePath::Path(p))) => Ok(Some(p.to_string_lossy().to_string())),
+        Ok(Some(FilePath::Url(u))) => Ok(u
+            .to_file_path()
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
+            .or_else(|| Some(u.to_string()))),
+        Ok(None) => Ok(None),
+        Err(_) => {
+            #[cfg(target_os = "linux")]
+            {
+                return pick_file_linux_fallback().await;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Err("Could not open native file picker dialog.".to_string())
+            }
+        }
     }
 }
 
@@ -2318,6 +2406,7 @@ pub fn run() {
 
     let service_state_for_exit = Arc::clone(&service_state);
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--background"]),
@@ -2341,6 +2430,7 @@ pub fn run() {
             approve_pending_pair,
             resolve_transfer_prompt,
             cancel_transfer,
+            clear_finished_transfers,
             revoke_peer,
             update_peer_permissions,
             apply_permission_preset,
@@ -2581,5 +2671,15 @@ mod tests {
         save_widget_prefs_to(&path, &next);
         assert_eq!(load_widget_prefs_from(&path), next);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parse_dialog_stdout_trims_and_rejects_empty() {
+        assert_eq!(parse_dialog_stdout(""), None);
+        assert_eq!(parse_dialog_stdout("   \n\t "), None);
+        assert_eq!(
+            parse_dialog_stdout("/home/user/video.mp4\n"),
+            Some("/home/user/video.mp4".to_string())
+        );
     }
 }
