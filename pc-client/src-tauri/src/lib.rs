@@ -258,6 +258,135 @@ fn approve_pending_pair(
     ctx.pairing.resolve_pending_pair(&device_id, approved, perms)
 }
 
+pub(crate) fn cast_image_internal(app: &tauri::AppHandle, file_path: String) -> Result<String, String> {
+    let ctx = app.state::<AppContext>();
+    let path = PathBuf::from(&file_path);
+    if !path.is_file() {
+        return Err(format!("File does not exist: {}", file_path));
+    }
+    let token = ctx.media_registry.register_cast(path.clone(), None, None);
+    let ip = local_ip_address::local_ip()
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|_| "127.0.0.1".to_string());
+    let stream_url = format!("http://{}:{}/media/{}", ip, MEDIA_PORT, token);
+    let title = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_string());
+    let envelope = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::CastIntent {
+            url: stream_url.clone(),
+            media_type: "image".to_string(),
+            action: "play".to_string(),
+            title,
+            position_ms: Some(0),
+            encrypted_token: Some(token),
+            ws_port: Some(WS_PORT),
+        },
+    );
+    let json = serde_json::to_string(&envelope).map_err(|e| e.to_string())?;
+    let _ = ctx.outbound_tx.send(json);
+    Ok(stream_url)
+}
+
+pub(crate) fn copy_image_internal(app: &tauri::AppHandle, file_path: String) -> Result<(), String> {
+    let ctx = app.state::<AppContext>();
+    let raw = std::fs::read(&file_path).map_err(|e| format!("Read image failed: {}", e))?;
+    if !clipboard_watcher::apply_remote_image_bytes(
+        &ctx.service_state.clipboard,
+        &ctx.service_state.last_remote_clipboard,
+        &raw,
+    ) {
+        return Err("Failed to copy image to OS clipboard".to_string());
+    }
+    // Also broadcast to connected peers if it fits in the encrypted clipboard frame
+    if let Ok(dyn_img) = image::load_from_memory(&raw) {
+        let rgba = dyn_img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        if let Some((mime, b64, hash)) =
+            clipboard_watcher::encode_rgba_for_clipboard(w as usize, h as usize, rgba.as_raw())
+        {
+            ctx.service_state
+                .clipboard_history
+                .record(&mime, &b64, &hash, "pc");
+            let env = WireEnvelope::new(
+                ctx.device_id.clone(),
+                EcosystemEvent::ClipboardSync {
+                    mime_type: mime,
+                    payload: b64,
+                    content_hash: Some(hash),
+                },
+            );
+            if let Ok(serialized) = serde_json::to_string(&env) {
+                let _ = ctx.outbound_tx.send(serialized);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn get_theme_json_internal(app: &tauri::AppHandle) -> String {
+    let ctx = app.state::<AppContext>();
+    match ctx.service_state.theme_state.lock().ok().and_then(|g| g.clone()) {
+        Some(t) => serde_json::to_string(&t).unwrap_or_else(|_| "null".to_string()),
+        None => "null".to_string(),
+    }
+}
+
+#[cfg(unix)]
+fn query_gallery_ipc(cmd: &str) -> Result<serde_json::Value, String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let path = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|d| d.join("ecosystem-gallery.sock"))
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .join(".config/ecosystem-gallery/gallery.sock")
+        });
+    if !path.exists() {
+        return Err("Ecosystem Gallery is not running".to_string());
+    }
+    let mut stream = UnixStream::connect(&path).map_err(|e| e.to_string())?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(1)));
+    stream
+        .write_all(format!("{}\n", cmd).as_bytes())
+        .map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).map_err(|e| e.to_string())?;
+    serde_json::from_str(line.trim()).map_err(|e| e.to_string())
+}
+
+#[cfg(not(unix))]
+fn query_gallery_ipc(_cmd: &str) -> Result<serde_json::Value, String> {
+    Err("Gallery IPC is Linux-only".to_string())
+}
+
+#[tauri::command]
+fn get_gallery_upload_status() -> serde_json::Value {
+    match query_gallery_ipc("get_upload_status") {
+        Ok(v) => v,
+        Err(_) => serde_json::json!({ "running": false }),
+    }
+}
+
+#[tauri::command]
+fn set_gallery_upload_paused(paused: bool) -> Result<serde_json::Value, String> {
+    query_gallery_ipc(if paused {
+        "pause_upload"
+    } else {
+        "resume_upload"
+    })
+}
+
 #[tauri::command]
 fn resolve_transfer_prompt(
     ctx: State<'_, AppContext>,
@@ -2431,6 +2560,8 @@ pub fn run() {
             resolve_transfer_prompt,
             cancel_transfer,
             clear_finished_transfers,
+            get_gallery_upload_status,
+            set_gallery_upload_paused,
             revoke_peer,
             update_peer_permissions,
             apply_permission_preset,

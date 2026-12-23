@@ -9,12 +9,15 @@ pub enum LaunchAction {
     ToggleWidget,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpcCommand {
     ShowMain,
     Ping,
     ToggleTvMouse,
     ToggleWidget,
+    CastImage(String),
+    CopyImage(String),
+    GetTheme,
 }
 
 pub const TV_MOUSE_DESKTOP_ID: &str = "ecosystem-tv-mouse.desktop";
@@ -84,10 +87,26 @@ where
 }
 
 pub fn parse_ipc_command(line: &str) -> Option<IpcCommand> {
-    match line.trim() {
+    let trimmed = line.trim();
+    if let Some(path) = trimmed.strip_prefix("cast_image:") {
+        let p = path.trim();
+        if !p.is_empty() {
+            return Some(IpcCommand::CastImage(p.to_string()));
+        }
+        return None;
+    }
+    if let Some(path) = trimmed.strip_prefix("copy_image:") {
+        let p = path.trim();
+        if !p.is_empty() {
+            return Some(IpcCommand::CopyImage(p.to_string()));
+        }
+        return None;
+    }
+    match trimmed {
         "toggle_tv_mouse" => Some(IpcCommand::ToggleTvMouse),
         "toggle_widget" => Some(IpcCommand::ToggleWidget),
         "show_main" => Some(IpcCommand::ShowMain),
+        "get_theme" => Some(IpcCommand::GetTheme),
         "ping" => Some(IpcCommand::Ping),
         _ => None,
     }
@@ -193,19 +212,37 @@ pub fn start_ipc_listener(app: tauri::AppHandle) {
                 let mut reader = BufReader::new(reader_half);
                 let mut line = String::new();
                 if reader.read_line(&mut line).await.is_ok() {
-                    match parse_ipc_command(&line) {
+                    let reply = match parse_ipc_command(&line) {
                         Some(IpcCommand::ToggleTvMouse) => {
                             crate::toggle_tv_mouse_overlay_internal(&app_clone);
+                            "ok\n".to_string()
                         }
                         Some(IpcCommand::ToggleWidget) => {
                             crate::toggle_desktop_widget_internal(&app_clone);
+                            "ok\n".to_string()
                         }
                         Some(IpcCommand::ShowMain) => {
                             crate::show_main_window_internal(&app_clone);
+                            "ok\n".to_string()
                         }
-                        Some(IpcCommand::Ping) | None => {}
-                    }
-                    let _ = writer_half.write_all(b"ok\n").await;
+                        Some(IpcCommand::CastImage(path)) => {
+                            match crate::cast_image_internal(&app_clone, path) {
+                                Ok(url) => format!("{}\n", url),
+                                Err(err) => format!("error:{}\n", err),
+                            }
+                        }
+                        Some(IpcCommand::CopyImage(path)) => {
+                            match crate::copy_image_internal(&app_clone, path) {
+                                Ok(()) => "ok\n".to_string(),
+                                Err(err) => format!("error:{}\n", err),
+                            }
+                        }
+                        Some(IpcCommand::GetTheme) => {
+                            format!("{}\n", crate::get_theme_json_internal(&app_clone))
+                        }
+                        Some(IpcCommand::Ping) | None => "ok\n".to_string(),
+                    };
+                    let _ = writer_half.write_all(reply.as_bytes()).await;
                     let _ = writer_half.flush().await;
                 }
             });
@@ -592,6 +629,16 @@ mod tests {
             parse_ipc_command("toggle_tv_mouse\n"),
             Some(IpcCommand::ToggleTvMouse)
         );
+        assert_eq!(
+            parse_ipc_command("cast_image:/tmp/a.png\n"),
+            Some(IpcCommand::CastImage("/tmp/a.png".to_string()))
+        );
+        assert_eq!(
+            parse_ipc_command("copy_image:/tmp/b.jpg"),
+            Some(IpcCommand::CopyImage("/tmp/b.jpg".to_string()))
+        );
+        assert_eq!(parse_ipc_command("get_theme"), Some(IpcCommand::GetTheme));
+        assert_eq!(parse_ipc_command("cast_image:  "), None);
         assert_eq!(
             parse_ipc_command("toggle_widget\n"),
             Some(IpcCommand::ToggleWidget)
