@@ -79,6 +79,14 @@
         "universal_control_state",
         "tv_voice_search",
         "theme_sync",
+        "desk_apps_request",
+        "desk_apps_response",
+        "desk_app_launch",
+        "desk_capture",
+        "desk_capture_result",
+        "desk_power",
+        "desk_signature",
+        "desk_input_heartbeat",
         "error",
         "ack"
       ]
@@ -649,6 +657,76 @@
         "preset_id": { "type": "string" }
       },
       "required": ["seed", "mode"]
+    },
+    {
+      "properties": {
+        "type": { "const": "desk_apps_request" },
+        "request_id": { "type": "string", "minLength": 1 },
+        "include_icons": { "type": "boolean", "default": true },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+      },
+      "required": ["request_id"]
+    },
+    {
+      "properties": {
+        "type": { "const": "desk_apps_response" },
+        "request_id": { "type": "string", "minLength": 1 },
+        "apps": { "type": "array" },
+        "error": { "type": "string" }
+      },
+      "required": ["request_id", "apps"]
+    },
+    {
+      "properties": {
+        "type": { "const": "desk_app_launch" },
+        "desktop_id": { "type": "string", "minLength": 1 },
+        "focus_if_running": { "type": "boolean", "default": true }
+      },
+      "required": ["desktop_id"]
+    },
+    {
+      "properties": {
+        "type": { "const": "desk_capture" },
+        "action": { "type": "string", "enum": ["screenshot", "record_start", "record_stop", "record_status"] },
+        "mode": { "type": "string", "enum": ["fullscreen", "active_window", "current_monitor"], "default": "fullscreen" },
+        "copy_to_clipboard": { "type": "boolean", "default": true }
+      },
+      "required": ["action"]
+    },
+    {
+      "properties": {
+        "type": { "const": "desk_capture_result" },
+        "action": { "type": "string", "minLength": 1 },
+        "ok": { "type": "boolean" },
+        "recording": { "type": "boolean" },
+        "saved_path": { "type": "string" },
+        "message": { "type": "string" }
+      },
+      "required": ["action", "ok"]
+    },
+    {
+      "properties": {
+        "type": { "const": "desk_power" },
+        "action": { "type": "string", "enum": ["lock", "sleep", "shutdown", "reboot"] }
+      },
+      "required": ["action"]
+    },
+    {
+      "properties": {
+        "type": { "const": "desk_signature" },
+        "format": { "type": "string", "enum": ["png", "svg"] },
+        "data_b64": { "type": "string", "minLength": 1 },
+        "mode": { "type": "string", "enum": ["paste", "clipboard", "save"], "default": "paste" }
+      },
+      "required": ["format", "data_b64"]
+    },
+    {
+      "properties": {
+        "type": { "const": "desk_input_heartbeat" },
+        "active": { "type": "boolean" },
+        "release_all": { "type": "boolean", "default": false }
+      },
+      "required": ["active"]
     },
     {
       "properties": {

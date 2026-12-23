@@ -47,6 +47,14 @@ export type EcosystemEventType =
   | "universal_control_state" |
   | "tv_voice_search" |
   | "theme_sync" |
+  | "desk_apps_request" |
+  | "desk_apps_response" |
+  | "desk_app_launch" |
+  | "desk_capture" |
+  | "desk_capture_result" |
+  | "desk_power" |
+  | "desk_signature" |
+  | "desk_input_heartbeat" |
   | "error" |
   | "ack";
 
@@ -96,6 +104,14 @@ export const ECOSYSTEM_EVENT_TYPES: readonly EcosystemEventType[] = [
   "universal_control_state",
   "tv_voice_search",
   "theme_sync",
+  "desk_apps_request",
+  "desk_apps_response",
+  "desk_app_launch",
+  "desk_capture",
+  "desk_capture_result",
+  "desk_power",
+  "desk_signature",
+  "desk_input_heartbeat",
   "error",
   "ack",
 ] as const;
@@ -163,6 +179,14 @@ export const ECOSYSTEM_REQUIRED_FIELDS: Record<EcosystemEventType, readonly stri
   "universal_control_state": ["active"],
   "tv_voice_search": ["action"],
   "theme_sync": ["seed", "mode"],
+  "desk_apps_request": ["request_id"],
+  "desk_apps_response": ["request_id", "apps"],
+  "desk_app_launch": ["desktop_id"],
+  "desk_capture": ["action"],
+  "desk_capture_result": ["action", "ok"],
+  "desk_power": ["action"],
+  "desk_signature": ["format", "data_b64"],
+  "desk_input_heartbeat": ["active"],
   "error": ["code", "message"],
   "ack": ["ack_seq", "status"],
 } as const;

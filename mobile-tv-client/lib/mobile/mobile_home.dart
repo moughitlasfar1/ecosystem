@@ -12,6 +12,7 @@ import '../core/secure_channel.dart';
 import '../core/theme_manager.dart';
 import '../core/transfer_service.dart';
 import '../core/ws_client.dart';
+import 'desk_companion_screen.dart';
 import 'files_screen.dart';
 import 'remote_screen.dart';
 import 'sidecar_screen.dart';
@@ -94,6 +95,12 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   bool _nativePcConnected = false;
   bool _nativeTvConnected = false;
   DateTime? _pausedAt;
+  List<DeskAppItem> _deskApps = const [];
+  bool _deskRecording = false;
+  final StreamController<List<DeskAppItem>> _deskAppsCtrl =
+      StreamController<List<DeskAppItem>>.broadcast();
+  final StreamController<Map<String, dynamic>> _deskCaptureCtrl =
+      StreamController<Map<String, dynamic>>.broadcast();
 
   StreamSubscription? _peersSub;
   StreamSubscription? _pcConnSub;
@@ -1369,6 +1376,25 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           );
         }
       }
+    } else if (msg.type == 'desk_apps_response') {
+      final rawApps = msg.fields['apps'];
+      if (rawApps is List) {
+        final parsed = rawApps
+            .whereType<Map>()
+            .map((e) => DeskAppItem.fromJson(Map<String, dynamic>.from(e)))
+            .where((a) => a.desktopId.isNotEmpty)
+            .toList();
+        _deskApps = parsed;
+        if (!_deskAppsCtrl.isClosed) _deskAppsCtrl.add(parsed);
+      }
+    } else if (msg.type == 'desk_capture_result') {
+      final rec = msg.fields['recording'];
+      if (rec is bool && mounted) {
+        setState(() => _deskRecording = rec);
+      }
+      if (!_deskCaptureCtrl.isClosed) {
+        _deskCaptureCtrl.add(Map<String, dynamic>.from(msg.fields));
+      }
     } else if (msg.type == 'error') {
       final code = (msg.fields['code'] as String?) ?? 'ERROR';
       final errMsg = (msg.fields['message'] as String?) ?? 'Protocol error';
@@ -2445,6 +2471,8 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     _voiceEventSub?.cancel();
     _transferService?.dispose();
     _discovery.dispose();
+    _deskAppsCtrl.close();
+    _deskCaptureCtrl.close();
     _pcWs.dispose();
     _tvWs.dispose();
     super.dispose();
@@ -2789,6 +2817,33 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                               onTap: () {
                                 HapticFeedback.selectionClick();
                                 _selectTab(2);
+                              },
+                            ),
+                            const SizedBox(width: 6),
+                            _dockButton(
+                              cs: cs,
+                              tooltip: 'Desk Companion',
+                              icon: Icons.dashboard_customize_rounded,
+                              active: false,
+                              onTap: () {
+                                HapticFeedback.selectionClick();
+                                Navigator.of(context).push(
+                                  MaterialPageRoute(
+                                    builder: (_) => DeskCompanionScreen(
+                                      deviceId: _deviceId,
+                                      pcWs: _pcWs,
+                                      pcConnected: _pcAuthenticated || _nativePcConnected,
+                                      pcMedia: _pcMedia,
+                                      onControlPcMedia: _sendMediaControl,
+                                      onSendMessage: (msg, {required String target}) =>
+                                          _sendRemoteMessage(msg, target: target),
+                                      appsStream: _deskAppsCtrl.stream,
+                                      captureResultStream: _deskCaptureCtrl.stream,
+                                      initialApps: _deskApps,
+                                      initialRecording: _deskRecording,
+                                    ),
+                                  ),
+                                );
                               },
                             ),
                           ],

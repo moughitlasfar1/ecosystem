@@ -362,6 +362,151 @@ pub fn apply_remote_image_bytes(
     false
 }
 
+/// Snapshot of the local clipboard before temporary paste-injection (`text_input` / `desk_signature`).
+#[derive(Clone, Debug)]
+pub enum ClipboardSnapshot {
+    Empty,
+    Text(String),
+    ImagePng(Vec<u8>),
+}
+
+/// Safely snapshots the current local clipboard (text or PNG image). Returns `Empty` for empty or
+/// unsupported binary MIME types without failing.
+pub fn snapshot_clipboard(clipboard: &Arc<Mutex<Option<Clipboard>>>) -> ClipboardSnapshot {
+    #[cfg(target_os = "linux")]
+    if is_wayland_session() {
+        if let Some(types_out) = Command::new("wl-paste")
+            .args(["--list-types"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+        {
+            if types_out.status.success() {
+                let types = String::from_utf8_lossy(&types_out.stdout);
+                let has_text = types
+                    .lines()
+                    .any(|l| l.trim().starts_with("text/plain") || l.trim() == "UTF8_STRING");
+                if has_text {
+                    if let Some(txt) = wayland_get_text() {
+                        return ClipboardSnapshot::Text(txt);
+                    }
+                }
+                if types.lines().any(|l| l.trim() == "image/png") {
+                    if let Ok(img_out) = Command::new("wl-paste")
+                        .args(["--type", "image/png"])
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null())
+                        .output()
+                    {
+                        if img_out.status.success()
+                            && !img_out.stdout.is_empty()
+                            && img_out.stdout.len() <= 2 * 1024 * 1024
+                        {
+                            return ClipboardSnapshot::ImagePng(img_out.stdout);
+                        }
+                    }
+                }
+                return ClipboardSnapshot::Empty;
+            }
+        }
+    }
+
+    if let Ok(mut guard) = clipboard.lock() {
+        if let Some(ref mut cb) = *guard {
+            if let Ok(txt) = cb.get_text() {
+                if !txt.is_empty() {
+                    return ClipboardSnapshot::Text(txt);
+                }
+            }
+        }
+    }
+    ClipboardSnapshot::Empty
+}
+
+/// Sets clipboard text while updating `last_remote_hash` so clipboard sync does not echo.
+pub fn set_clipboard_text_suppressed(
+    clipboard: &Arc<Mutex<Option<Clipboard>>>,
+    last_remote_hash: &Arc<Mutex<Option<String>>>,
+    text: &str,
+) -> bool {
+    let hash = sha256_hex(text.as_bytes());
+    if let Ok(mut last) = last_remote_hash.lock() {
+        *last = Some(hash);
+    }
+    #[cfg(target_os = "linux")]
+    if wayland_set_bytes("text/plain;charset=utf-8", text.as_bytes()) {
+        return true;
+    }
+    if let Ok(mut guard) = clipboard.lock() {
+        if let Some(ref mut cb) = *guard {
+            return cb.set_text(text.to_string()).is_ok();
+        }
+    }
+    false
+}
+
+/// Clears the local clipboard safely without triggering an echo sync.
+pub fn clear_clipboard_suppressed(
+    clipboard: &Arc<Mutex<Option<Clipboard>>>,
+    last_remote_hash: &Arc<Mutex<Option<String>>>,
+) {
+    if let Ok(mut last) = last_remote_hash.lock() {
+        *last = None;
+    }
+    #[cfg(target_os = "linux")]
+    if is_wayland_session() {
+        let _ = Command::new("wl-copy")
+            .arg("--clear")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        return;
+    }
+    if let Ok(mut guard) = clipboard.lock() {
+        if let Some(ref mut cb) = *guard {
+            let _ = cb.clear();
+        }
+    }
+}
+
+/// Restores a previously captured `ClipboardSnapshot` without triggering clipboard sync echoes.
+pub fn restore_clipboard_snapshot(
+    clipboard: &Arc<Mutex<Option<Clipboard>>>,
+    last_remote_hash: &Arc<Mutex<Option<String>>>,
+    snapshot: &ClipboardSnapshot,
+) {
+    match snapshot {
+        ClipboardSnapshot::Empty => clear_clipboard_suppressed(clipboard, last_remote_hash),
+        ClipboardSnapshot::Text(txt) => {
+            let _ = set_clipboard_text_suppressed(clipboard, last_remote_hash, txt);
+        }
+        ClipboardSnapshot::ImagePng(bytes) => {
+            let _ = apply_remote_image_bytes(clipboard, last_remote_hash, bytes);
+        }
+    }
+}
+
+/// Copies SVG bytes onto the Wayland clipboard (`image/svg+xml`) with echo suppression.
+pub fn set_clipboard_svg_bytes(
+    last_remote_hash: &Arc<Mutex<Option<String>>>,
+    svg_bytes: &[u8],
+) -> bool {
+    let hash = sha256_hex(svg_bytes);
+    if let Ok(mut last) = last_remote_hash.lock() {
+        *last = Some(hash);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return wayland_set_bytes("image/svg+xml", svg_bytes);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// Applies an incoming remote clipboard payload (text or PNG/JPEG image) to the local OS clipboard,
 /// recording its SHA-256 digest in `last_remote_clipboard` to prevent echo feedback loops.
 pub fn apply_remote_clipboard(

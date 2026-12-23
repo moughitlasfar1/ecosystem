@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use arboard::Clipboard;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
@@ -21,8 +20,10 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::audio_bridge::AudioSinkManager;
 use crate::camera_bridge::CameraBridgeManager;
 use crate::clipboard_watcher::{self, ClipboardHistoryStore, ClipboardHistorySummary};
+use crate::desk_companion::DeskCompanionManager;
 use crate::desktop_notify;
 use crate::guest_remote::GuestInputEvent;
+use crate::input_engine::{self, ClipboardPasteContext, InputCommand};
 use crate::media_server::MediaRegistry;
 use crate::mic_bridge::MicBridgeManager;
 use crate::mpris_bridge::{self, MediaStateInfo};
@@ -42,8 +43,6 @@ use crate::trust_circle::{TrustCircleManager, TrustCircleSyncPayload};
 use crate::tv_adb_bridge::{self, DeviceCommand, DeviceTarget, TvMediaStateInfo};
 use crate::tv_voice::TvVoiceManager;
 use crate::universal_control::UniversalControlManager;
-#[cfg(target_os = "linux")]
-use crate::wayland_ei::{self, WaylandEiDriver};
 
 const MAX_RECENT_NOTIFICATIONS: usize = 25;
 const MAX_RECENT_HANDOFFS: usize = 10;
@@ -107,21 +106,6 @@ pub struct ThemeSyncState {
     pub preset_id: Option<String>,
     pub updated_at: u64,
     pub source_device_id: String,
-}
-
-enum InputCommand {
-    MouseMove { dx: f32, dy: f32 },
-    MouseClick { button: String, state: String },
-    MouseScroll { dx: f32, dy: f32 },
-    TextInput { text: String },
-    KeyAction { key: String },
-}
-
-enum InputBackend {
-    #[cfg(target_os = "linux")]
-    WaylandEi(WaylandEiDriver),
-    Enigo(Enigo),
-    DryRun,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -211,7 +195,7 @@ pub struct ServiceState {
     pub ws_port: u16,
     pub display_backend: String,
     input_ready: Arc<AtomicBool>,
-    input_tx: mpsc::UnboundedSender<InputCommand>,
+    pub input_tx: mpsc::UnboundedSender<InputCommand>,
     pub adb_tx: mpsc::UnboundedSender<DeviceCommand>,
     pub clipboard: Arc<Mutex<Option<Clipboard>>>,
     pub last_remote_clipboard: Arc<Mutex<Option<String>>>,
@@ -243,6 +227,8 @@ pub struct ServiceState {
     pub session_grants: Arc<SessionGrantStore>,
     pub connected_peers: Mutex<HashMap<String, usize>>,
     pub theme_state: Mutex<Option<ThemeSyncState>>,
+    pub desk_companion: Arc<DeskCompanionManager>,
+    pub paste_ctx: ClipboardPasteContext,
     pub native_notify: bool,
 }
 
@@ -277,174 +263,6 @@ pub fn detect_display_backend() -> String {
     }
 }
 
-fn init_input_backend(display_backend: &str) -> InputBackend {
-    #[cfg(target_os = "linux")]
-    if display_backend == "wayland" {
-        println!(
-            "[Ecosystem][Input] Connecting to Wayland RemoteDesktop + libei (approve KDE/Wayland portal prompt if shown)..."
-        );
-        match WaylandEiDriver::connect() {
-            Ok(driver) => {
-                println!("[Ecosystem][Input] Native Wayland libei driver ready!");
-                return InputBackend::WaylandEi(driver);
-            }
-            Err(err) => {
-                eprintln!(
-                    "[Ecosystem][Input] Native Wayland libei unavailable ({}); falling back to Enigo",
-                    err
-                );
-            }
-        }
-    }
-
-    match Enigo::new(&Settings::default()) {
-        Ok(enigo) => {
-            println!(
-                "[Ecosystem][Input] Enigo initialized cleanly on '{}' backend",
-                display_backend
-            );
-            InputBackend::Enigo(enigo)
-        }
-        Err(err) => {
-            eprintln!(
-                "[Ecosystem][Input] Warning: Input driver unavailable on '{}' ({:?}); running in dry-run mode.",
-                display_backend, err
-            );
-            InputBackend::DryRun
-        }
-    }
-}
-
-fn spawn_input_worker(
-    display_backend: String,
-    input_ready: Arc<AtomicBool>,
-) -> mpsc::UnboundedSender<InputCommand> {
-    let (tx, mut rx) = mpsc::unbounded_channel::<InputCommand>();
-
-    std::thread::Builder::new()
-        .name("ecosystem-input-worker".to_string())
-        .spawn(move || {
-            let mut backend = init_input_backend(&display_backend);
-            if !matches!(backend, InputBackend::DryRun) {
-                input_ready.store(true, Ordering::SeqCst);
-            }
-
-            while let Some(cmd) = rx.blocking_recv() {
-                match cmd {
-                    InputCommand::MouseMove { mut dx, mut dy } => {
-                        while let Ok(next) = rx.try_recv() {
-                            match next {
-                                InputCommand::MouseMove { dx: ndx, dy: ndy } => {
-                                    dx += ndx;
-                                    dy += ndy;
-                                }
-                                other => {
-                                    dispatch_move(&mut backend, dx, dy);
-                                    dx = 0.0;
-                                    dy = 0.0;
-                                    dispatch_non_move(&mut backend, other);
-                                    break;
-                                }
-                            }
-                        }
-                        if dx.abs() > 0.01 || dy.abs() > 0.01 {
-                            dispatch_move(&mut backend, dx, dy);
-                        }
-                    }
-                    other => dispatch_non_move(&mut backend, other),
-                }
-            }
-        })
-        .expect("Failed to spawn ecosystem input worker thread");
-
-    tx
-}
-
-fn dispatch_move(backend: &mut InputBackend, dx: f32, dy: f32) {
-    match backend {
-        #[cfg(target_os = "linux")]
-        InputBackend::WaylandEi(ei) => ei.move_rel(dx, dy),
-        InputBackend::Enigo(enigo) => {
-            let _ = enigo.move_mouse(dx.round() as i32, dy.round() as i32, Coordinate::Rel);
-        }
-        InputBackend::DryRun => {}
-    }
-}
-
-fn dispatch_non_move(backend: &mut InputBackend, cmd: InputCommand) {
-    match backend {
-        #[cfg(target_os = "linux")]
-        InputBackend::WaylandEi(ei) => match cmd {
-            InputCommand::MouseMove { .. } => {}
-            InputCommand::MouseClick { button, state } => {
-                let code = match button.as_str() {
-                    "right" => wayland_ei::BTN_RIGHT,
-                    "middle" => wayland_ei::BTN_MIDDLE,
-                    _ => wayland_ei::BTN_LEFT,
-                };
-                match state.as_str() {
-                    "down" => ei.button(code, true, false),
-                    "up" => ei.button(code, false, true),
-                    _ => ei.button(code, true, true),
-                }
-            }
-            InputCommand::MouseScroll { dx, dy } => ei.scroll(dx, dy),
-            InputCommand::TextInput { text } => ei.type_text(&text),
-            InputCommand::KeyAction { key } => {
-                if let Some(code) = wayland_ei::named_key_to_evdev(&key) {
-                    ei.key_click(code, false);
-                }
-            }
-        },
-        InputBackend::Enigo(enigo) => match cmd {
-            InputCommand::MouseMove { .. } => {}
-            InputCommand::MouseClick { button, state } => {
-                let target_btn = match button.as_str() {
-                    "right" => Button::Right,
-                    "middle" => Button::Middle,
-                    _ => Button::Left,
-                };
-                let direction = match state.as_str() {
-                    "down" => Direction::Press,
-                    "up" => Direction::Release,
-                    _ => Direction::Click,
-                };
-                let _ = enigo.button(target_btn, direction);
-            }
-            InputCommand::MouseScroll { dx, dy } => {
-                if dy.abs() > f32::EPSILON {
-                    let _ = enigo.scroll(dy.round() as i32, Axis::Vertical);
-                }
-                if dx.abs() > f32::EPSILON {
-                    let _ = enigo.scroll(dx.round() as i32, Axis::Horizontal);
-                }
-            }
-            InputCommand::TextInput { text } => {
-                let _ = enigo.text(&text);
-            }
-            InputCommand::KeyAction { key } => {
-                let key_target = match key.as_str() {
-                    "Return" | "DpadCenter" => Some(Key::Return),
-                    "Backspace" | "Back" => Some(Key::Backspace),
-                    "Escape" => Some(Key::Escape),
-                    "Space" => Some(Key::Space),
-                    "LeftArrow" | "DpadLeft" => Some(Key::LeftArrow),
-                    "RightArrow" | "DpadRight" => Some(Key::RightArrow),
-                    "UpArrow" | "DpadUp" => Some(Key::UpArrow),
-                    "DownArrow" | "DpadDown" => Some(Key::DownArrow),
-                    "Home" => Some(Key::Home),
-                    "MediaPlayPause" | "MediaPlay" => Some(Key::MediaPlayPause),
-                    _ => None,
-                };
-                if let Some(k) = key_target {
-                    let _ = enigo.key(k, Direction::Click);
-                }
-            }
-        },
-        InputBackend::DryRun => {}
-    }
-}
-
 impl ServiceState {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -460,7 +278,6 @@ impl ServiceState {
     ) -> Self {
         let display_backend = detect_display_backend();
         let input_ready = Arc::new(AtomicBool::new(false));
-        let input_tx = spawn_input_worker(display_backend.clone(), Arc::clone(&input_ready));
         let adb_tx = tv_adb_bridge::spawn_tv_adb_bridge();
 
         let clipboard = match Clipboard::new() {
@@ -473,6 +290,17 @@ impl ServiceState {
                 None
             }
         };
+        let clipboard_arc = Arc::new(Mutex::new(clipboard));
+        let last_remote_clipboard = Arc::new(Mutex::new(None));
+        let paste_ctx = ClipboardPasteContext::new(
+            Arc::clone(&clipboard_arc),
+            Arc::clone(&last_remote_clipboard),
+        );
+        let input_tx = input_engine::spawn_input_engine(
+            display_backend.clone(),
+            Arc::clone(&input_ready),
+            paste_ctx.clone(),
+        );
 
         Self {
             device_id,
@@ -482,8 +310,8 @@ impl ServiceState {
             input_ready,
             input_tx,
             adb_tx,
-            clipboard: Arc::new(Mutex::new(clipboard)),
-            last_remote_clipboard: Arc::new(Mutex::new(None)),
+            clipboard: clipboard_arc,
+            last_remote_clipboard,
             clipboard_history: Arc::new(ClipboardHistoryStore::new()),
             pairing,
             trust_circle,
@@ -512,6 +340,8 @@ impl ServiceState {
             session_grants: Arc::new(SessionGrantStore::default()),
             connected_peers: Mutex::new(HashMap::new()),
             theme_state: Mutex::new(None),
+            desk_companion: Arc::new(DeskCompanionManager::default()),
+            paste_ctx,
             native_notify: true,
         }
     }
@@ -537,6 +367,12 @@ impl ServiceState {
             &device_name,
             &pairing.public_key_b64(),
         ));
+        let clipboard = Arc::new(Mutex::new(None));
+        let last_remote_clipboard = Arc::new(Mutex::new(None));
+        let paste_ctx = ClipboardPasteContext::new(
+            Arc::clone(&clipboard),
+            Arc::clone(&last_remote_clipboard),
+        );
         Self {
             device_id,
             device_name,
@@ -545,8 +381,8 @@ impl ServiceState {
             input_ready: Arc::new(AtomicBool::new(false)),
             input_tx,
             adb_tx,
-            clipboard: Arc::new(Mutex::new(None)),
-            last_remote_clipboard: Arc::new(Mutex::new(None)),
+            clipboard,
+            last_remote_clipboard,
             clipboard_history: Arc::new(ClipboardHistoryStore::new()),
             pairing,
             trust_circle,
@@ -575,6 +411,8 @@ impl ServiceState {
             session_grants: Arc::new(SessionGrantStore::default()),
             connected_peers: Mutex::new(HashMap::new()),
             theme_state: Mutex::new(None),
+            desk_companion: Arc::new(DeskCompanionManager::default()),
+            paste_ctx,
             native_notify: false,
         }
     }
@@ -599,6 +437,12 @@ impl ServiceState {
             "Test-PC",
             &pairing.public_key_b64(),
         ));
+        let clipboard = Arc::new(Mutex::new(None));
+        let last_remote_clipboard = Arc::new(Mutex::new(None));
+        let paste_ctx = ClipboardPasteContext::new(
+            Arc::clone(&clipboard),
+            Arc::clone(&last_remote_clipboard),
+        );
         let state = Self {
             device_id,
             device_name: "Test-PC".to_string(),
@@ -607,8 +451,8 @@ impl ServiceState {
             input_ready: Arc::new(AtomicBool::new(false)),
             input_tx,
             adb_tx,
-            clipboard: Arc::new(Mutex::new(None)),
-            last_remote_clipboard: Arc::new(Mutex::new(None)),
+            clipboard,
+            last_remote_clipboard,
             clipboard_history: Arc::new(ClipboardHistoryStore::new()),
             pairing,
             trust_circle,
@@ -640,6 +484,8 @@ impl ServiceState {
             session_grants: Arc::new(SessionGrantStore::default()),
             connected_peers: Mutex::new(HashMap::new()),
             theme_state: Mutex::new(None),
+            desk_companion: Arc::new(DeskCompanionManager::default()),
+            paste_ctx,
             native_notify: false,
         };
         (state, input_rx, adb_rx)
@@ -652,17 +498,28 @@ impl ServiceState {
     }
 
     pub fn on_peer_disconnected(&self, device_id: &str) -> bool {
-        if let Ok(mut map) = self.connected_peers.lock() {
-            if let Some(count) = map.get_mut(device_id) {
+        let _ = self.input_tx.send(InputCommand::ReleaseAll);
+        let (removed_last_for_peer, any_remaining) = if let Ok(mut map) = self.connected_peers.lock()
+        {
+            let removed = if let Some(count) = map.get_mut(device_id) {
                 if *count > 1 {
                     *count -= 1;
-                    return false;
+                    false
+                } else {
+                    map.remove(device_id);
+                    true
                 }
-                map.remove(device_id);
-                return true;
-            }
+            } else {
+                false
+            };
+            (removed, !map.is_empty())
+        } else {
+            (false, false)
+        };
+        if !any_remaining {
+            let _ = self.desk_companion.stop_recording_graceful();
         }
-        false
+        removed_last_for_peer
     }
 
     pub fn connected_peer_ids(&self) -> Vec<String> {
@@ -2333,9 +2190,35 @@ async fn process_envelope_async(
                 | EcosystemEvent::TextInput { .. }
                 | EcosystemEvent::KeyAction { .. }
                 | EcosystemEvent::LaunchApp { .. }
-                | EcosystemEvent::RemotePointer { .. } => {
+                | EcosystemEvent::RemotePointer { .. }
+                | EcosystemEvent::DeskAppsRequest { .. }
+                | EcosystemEvent::DeskAppLaunch { .. }
+                | EcosystemEvent::DeskInputHeartbeat { .. } => {
                     if !perms.input {
                         Some("permission_denied:input")
+                    } else {
+                        None
+                    }
+                }
+                EcosystemEvent::DeskSignature { .. } => {
+                    if !perms.input {
+                        Some("permission_denied:input")
+                    } else if !perms.clipboard {
+                        Some("permission_denied:clipboard")
+                    } else {
+                        None
+                    }
+                }
+                EcosystemEvent::DeskCapture { .. } => {
+                    if !perms.input && !perms.quick_actions {
+                        Some("permission_denied:input")
+                    } else {
+                        None
+                    }
+                }
+                EcosystemEvent::DeskPower { .. } => {
+                    if !perms.quick_actions {
+                        Some("permission_denied:quick_actions")
                     } else {
                         None
                     }
@@ -3154,6 +3037,114 @@ async fn process_envelope_async(
                 | EcosystemEvent::CameraStreamControl { .. }
                 | EcosystemEvent::UniversalControlState { .. } => {
                     let _ = state.outbound_tx.send(raw_json.to_string());
+                }
+
+                EcosystemEvent::DeskInputHeartbeat {
+                    active: _,
+                    release_all,
+                } => {
+                    if release_all {
+                        let _ = state.input_tx.send(InputCommand::ReleaseAll);
+                    } else {
+                        let _ = state.input_tx.send(InputCommand::Heartbeat);
+                    }
+                }
+
+                EcosystemEvent::DeskAppsRequest {
+                    request_id,
+                    include_icons,
+                    limit,
+                } => {
+                    let apps = state
+                        .desk_companion
+                        .enumerate_apps(include_icons, limit.unwrap_or(80) as usize);
+                    let json_apps: Vec<serde_json::Value> = apps
+                        .into_iter()
+                        .filter_map(|a| serde_json::to_value(a).ok())
+                        .collect();
+                    return Some(
+                        WireEnvelope::new(
+                            state.device_id.clone(),
+                            EcosystemEvent::DeskAppsResponse {
+                                request_id,
+                                apps: json_apps,
+                                error: None,
+                            },
+                        )
+                        .with_ref(msg_id),
+                    );
+                }
+
+                EcosystemEvent::DeskAppLaunch { desktop_id, .. } => {
+                    if let Err(err) = state.desk_companion.launch_app(&desktop_id) {
+                        return Some(WireEnvelope::error_reply(
+                            &state.device_id,
+                            E_BAD_REQUEST,
+                            &err,
+                            msg_id,
+                            false,
+                        ));
+                    }
+                }
+
+                EcosystemEvent::DeskCapture {
+                    action,
+                    mode,
+                    copy_to_clipboard,
+                } => {
+                    let res = state.desk_companion.handle_capture(
+                        &action,
+                        &mode,
+                        copy_to_clipboard,
+                        &state.paste_ctx,
+                    );
+                    return Some(
+                        WireEnvelope::new(
+                            state.device_id.clone(),
+                            EcosystemEvent::DeskCaptureResult {
+                                action: res.action,
+                                ok: res.ok,
+                                recording: Some(res.recording),
+                                saved_path: res.saved_path,
+                                message: res.message,
+                            },
+                        )
+                        .with_ref(msg_id),
+                    );
+                }
+
+                EcosystemEvent::DeskPower { action } => {
+                    if let Err(err) = state.desk_companion.handle_power(&action) {
+                        return Some(WireEnvelope::error_reply(
+                            &state.device_id,
+                            E_BAD_REQUEST,
+                            &err,
+                            msg_id,
+                            false,
+                        ));
+                    }
+                }
+
+                EcosystemEvent::DeskSignature {
+                    format,
+                    data_b64,
+                    mode,
+                } => {
+                    if let Err(err) = state.desk_companion.handle_signature(
+                        &format,
+                        &data_b64,
+                        &mode,
+                        &state.paste_ctx,
+                        &state.input_tx,
+                    ) {
+                        return Some(WireEnvelope::error_reply(
+                            &state.device_id,
+                            E_BAD_REQUEST,
+                            &err,
+                            msg_id,
+                            false,
+                        ));
+                    }
                 }
 
                 EcosystemEvent::ThemeSync {

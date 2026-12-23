@@ -15,6 +15,7 @@ const List<String> kDefaultClientCaps = [
   'cast',
   'clipboard',
   'clipboard_image',
+  'desk_companion',
   'display_stream',
   'encrypted_cast',
   'files.v2',
@@ -631,6 +632,105 @@ class EcosystemMessage {
           'mode': mode,
           if (useDynamicColor != null) 'use_dynamic_color': useDynamicColor,
           if (presetId != null && presetId.isNotEmpty) 'preset_id': presetId,
+        },
+      );
+
+  factory EcosystemMessage.deskAppsRequest({
+    required String deviceId,
+    required String requestId,
+    bool includeIcons = true,
+    int? limit,
+  }) =>
+      EcosystemMessage(
+        type: 'desk_apps_request',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'request_id': requestId,
+          'include_icons': includeIcons,
+          if (limit != null) 'limit': limit,
+        },
+      );
+
+  factory EcosystemMessage.deskAppLaunch({
+    required String deviceId,
+    required String desktopId,
+    bool focusIfRunning = true,
+  }) =>
+      EcosystemMessage(
+        type: 'desk_app_launch',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'desktop_id': desktopId,
+          'focus_if_running': focusIfRunning,
+        },
+      );
+
+  factory EcosystemMessage.deskCapture({
+    required String deviceId,
+    required String action,
+    String mode = 'fullscreen',
+    bool copyToClipboard = true,
+  }) =>
+      EcosystemMessage(
+        type: 'desk_capture',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'action': action,
+          'mode': mode,
+          'copy_to_clipboard': copyToClipboard,
+        },
+      );
+
+  factory EcosystemMessage.deskPower({
+    required String deviceId,
+    required String action,
+  }) =>
+      EcosystemMessage(
+        type: 'desk_power',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'action': action,
+        },
+      );
+
+  factory EcosystemMessage.deskSignature({
+    required String deviceId,
+    required String format,
+    required String dataB64,
+    String mode = 'paste',
+  }) =>
+      EcosystemMessage(
+        type: 'desk_signature',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'format': format,
+          'data_b64': dataB64,
+          'mode': mode,
+        },
+      );
+
+  factory EcosystemMessage.deskInputHeartbeat({
+    required String deviceId,
+    required bool active,
+    bool releaseAll = false,
+  }) =>
+      EcosystemMessage(
+        type: 'desk_input_heartbeat',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        fields: {
+          'active': active,
+          if (releaseAll) 'release_all': true,
         },
       );
 

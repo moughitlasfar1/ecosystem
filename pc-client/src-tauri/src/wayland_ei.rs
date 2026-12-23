@@ -451,7 +451,7 @@ impl WaylandEiDriver {
         }
     }
 
-    pub fn key_click(&mut self, evdev_code: u32, with_shift: bool) {
+    pub fn key_state(&mut self, evdev_code: u32, pressed: bool) {
         self.poll_events();
         let target = self.devices.iter().find_map(|(dev, data)| {
             if data.emulating {
@@ -460,50 +460,250 @@ impl WaylandEiDriver {
                 None
             }
         });
-
         if let Some((device, kb)) = target {
             if !kb.is_alive() {
                 return;
             }
-            const KEY_LEFTSHIFT: u32 = 42;
-            if with_shift {
-                kb.key(KEY_LEFTSHIFT, ei::keyboard::KeyState::Press);
+            let state = if pressed {
+                ei::keyboard::KeyState::Press
+            } else {
+                ei::keyboard::KeyState::Released
+            };
+            kb.key(evdev_code, state);
+            self.next_frame(&device);
+        }
+    }
+
+    pub fn key_combo(&mut self, modifiers: &[u32], evdev_code: u32) {
+        self.poll_events();
+        let target = self.devices.iter().find_map(|(dev, data)| {
+            if data.emulating {
+                data.interface::<ei::Keyboard>().map(|k| (dev.clone(), k))
+            } else {
+                None
+            }
+        });
+        if let Some((device, kb)) = target {
+            if !kb.is_alive() {
+                return;
+            }
+            for &m in modifiers {
+                kb.key(m, ei::keyboard::KeyState::Press);
                 self.next_frame(&device);
             }
             kb.key(evdev_code, ei::keyboard::KeyState::Press);
             self.next_frame(&device);
             kb.key(evdev_code, ei::keyboard::KeyState::Released);
             self.next_frame(&device);
-            if with_shift {
-                kb.key(KEY_LEFTSHIFT, ei::keyboard::KeyState::Released);
+            for &m in modifiers.iter().rev() {
+                kb.key(m, ei::keyboard::KeyState::Released);
                 self.next_frame(&device);
             }
         }
     }
 
+    pub fn key_click(&mut self, evdev_code: u32, with_shift: bool) {
+        if with_shift {
+            self.key_combo(&[42], evdev_code); // KEY_LEFTSHIFT
+        } else {
+            self.key_combo(&[], evdev_code);
+        }
+    }
+
     pub fn type_text(&mut self, text: &str) {
+        let azerty = is_french_azerty_layout();
         for ch in text.chars() {
-            if let Some((code, shift)) = char_to_evdev(ch) {
+            let mapping = if azerty {
+                char_to_evdev_azerty(ch)
+            } else {
+                char_to_evdev(ch)
+            };
+            if let Some((code, shift)) = mapping {
                 self.key_click(code, shift);
             }
         }
     }
 }
 
+pub const KEY_LEFTCTRL: u32 = 29;
+pub const KEY_LEFTSHIFT: u32 = 42;
+pub const KEY_LEFTALT: u32 = 56;
+pub const KEY_LEFTMETA: u32 = 125;
+pub const KEY_V: u32 = 47;
+
+/// Detects whether the active KDE Plasma / XKB session uses a French AZERTY layout.
+pub fn is_french_azerty_layout() -> bool {
+    static IS_AZERTY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_AZERTY.get_or_init(|| {
+        if let Ok(out) = std::process::Command::new("qdbus6")
+            .args([
+                "org.kde.keyboard",
+                "/Layouts",
+                "org.kde.KeyboardLayouts.getLayoutsList",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).to_lowercase();
+                if s.contains("\"fr\"") || s.contains("french") || s.contains("azerty") {
+                    return true;
+                }
+            }
+        }
+        if let Ok(out) = std::process::Command::new("localectl")
+            .arg("status")
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).to_lowercase();
+                if s.contains("x11 layout: fr")
+                    || s.contains("vc keymap: fr")
+                    || s.contains("azerty")
+                {
+                    return true;
+                }
+            }
+        }
+        std::env::var("LANG")
+            .map(|l| l.to_lowercase().starts_with("fr_"))
+            .unwrap_or(false)
+    })
+}
+
+/// Parses shortcut strings like `"Ctrl+V"`, `"Ctrl+Shift+T"`, `"Alt+Tab"`, `"Super"` into
+/// `(modifier_evdev_codes, main_key_evdev_code)`, respecting French AZERTY letter positions.
+pub fn parse_shortcut_combo(name: &str, azerty: bool) -> Option<(Vec<u32>, u32)> {
+    let trimmed = name.trim();
+    if !trimmed.contains('+') {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split('+').map(str::trim).filter(|p| !p.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let mut mods = Vec::new();
+    for &m in &parts[..parts.len() - 1] {
+        match m.to_lowercase().as_str() {
+            "ctrl" | "control" => mods.push(KEY_LEFTCTRL),
+            "shift" => mods.push(KEY_LEFTSHIFT),
+            "alt" => mods.push(KEY_LEFTALT),
+            "meta" | "super" | "win" => mods.push(KEY_LEFTMETA),
+            _ => return None,
+        }
+    }
+    let last = parts[parts.len() - 1];
+    let code = named_key_to_evdev(last).or_else(|| {
+        let mut chars = last.chars();
+        let ch = chars.next()?;
+        if chars.next().is_some() {
+            return None;
+        }
+        let lower = ch.to_ascii_lowercase();
+        if azerty {
+            char_to_evdev_azerty(lower).map(|(c, _)| c)
+        } else {
+            char_to_evdev(lower).map(|(c, _)| c)
+        }
+    })?;
+    Some((mods, code))
+}
+
 pub fn named_key_to_evdev(name: &str) -> Option<u32> {
     match name {
-        "Return" | "DpadCenter" => Some(28),
+        "Return" | "Enter" | "DpadCenter" => Some(28),
         "Backspace" | "Back" => Some(14),
-        "Escape" => Some(1),
+        "Delete" | "ForwardDelete" => Some(111),
+        "Escape" | "Esc" => Some(1),
         "Space" => Some(57),
-        "LeftArrow" | "DpadLeft" => Some(105),
-        "RightArrow" | "DpadRight" => Some(106),
-        "UpArrow" | "DpadUp" => Some(103),
-        "DownArrow" | "DpadDown" => Some(108),
+        "Tab" => Some(15),
+        "LeftArrow" | "Left" | "DpadLeft" => Some(105),
+        "RightArrow" | "Right" | "DpadRight" => Some(106),
+        "UpArrow" | "Up" | "DpadUp" => Some(103),
+        "DownArrow" | "Down" | "DpadDown" => Some(108),
         "Home" => Some(102),
+        "End" => Some(107),
+        "PageUp" => Some(104),
+        "PageDown" => Some(109),
+        "F1" => Some(59),
+        "F2" => Some(60),
+        "F3" => Some(61),
+        "F4" => Some(62),
+        "F5" => Some(63),
+        "F6" => Some(64),
+        "F7" => Some(65),
+        "F8" => Some(66),
+        "F9" => Some(67),
+        "F10" => Some(68),
+        "F11" => Some(87),
+        "F12" => Some(88),
+        "LeftCtrl" | "Ctrl" => Some(KEY_LEFTCTRL),
+        "LeftShift" | "Shift" => Some(KEY_LEFTSHIFT),
+        "LeftAlt" | "Alt" => Some(KEY_LEFTALT),
+        "Super" | "Meta" | "LeftMeta" => Some(KEY_LEFTMETA),
+        "VolumeMute" | "Mute" => Some(113),
+        "VolumeDown" => Some(114),
+        "VolumeUp" => Some(115),
         "MediaPlayPause" | "MediaPlay" => Some(164),
+        "MediaNext" => Some(163),
+        "MediaPrev" | "MediaPrevious" => Some(165),
+        "MediaStop" => Some(166),
         _ => None,
     }
+}
+
+/// French AZERTY physical evdev scancode mapping (fallback when clipboard paste is unavailable).
+pub fn char_to_evdev_azerty(c: char) -> Option<(u32, bool)> {
+    Some(match c {
+        'a' => (16, false), 'A' => (16, true),
+        'z' => (17, false), 'Z' => (17, true),
+        'e' => (18, false), 'E' => (18, true),
+        'r' => (19, false), 'R' => (19, true),
+        't' => (20, false), 'T' => (20, true),
+        'y' => (21, false), 'Y' => (21, true),
+        'u' => (22, false), 'U' => (22, true),
+        'i' => (23, false), 'I' => (23, true),
+        'o' => (24, false), 'O' => (24, true),
+        'p' => (25, false), 'P' => (25, true),
+        'q' => (30, false), 'Q' => (30, true),
+        's' => (31, false), 'S' => (31, true),
+        'd' => (32, false), 'D' => (32, true),
+        'f' => (33, false), 'F' => (33, true),
+        'g' => (34, false), 'G' => (34, true),
+        'h' => (35, false), 'H' => (35, true),
+        'j' => (36, false), 'J' => (36, true),
+        'k' => (37, false), 'K' => (37, true),
+        'l' => (38, false), 'L' => (38, true),
+        'm' => (39, false), 'M' => (39, true),
+        'w' => (44, false), 'W' => (44, true),
+        'x' => (45, false), 'X' => (45, true),
+        'c' => (46, false), 'C' => (46, true),
+        'v' => (47, false), 'V' => (47, true),
+        'b' => (48, false), 'B' => (48, true),
+        'n' => (49, false), 'N' => (49, true),
+        '&' => (2, false),  '1' => (2, true),
+        'é' => (3, false),  '2' => (3, true),
+        '"' => (4, false),  '3' => (4, true),
+        '\'' => (5, false), '4' => (5, true),
+        '(' => (6, false),  '5' => (6, true),
+        '-' => (7, false),  '6' => (7, true),
+        'è' => (8, false),  '7' => (8, true),
+        '_' => (9, false),  '8' => (9, true),
+        'ç' => (10, false), '9' => (10, true),
+        'à' => (11, false), '0' => (11, true),
+        ')' => (12, false), '°' => (12, true),
+        '=' => (13, false), '+' => (13, true),
+        ' ' => (57, false),
+        '\n' => (28, false),
+        '\t' => (15, false),
+        ',' => (50, false), '?' => (50, true),
+        ';' => (51, false), '.' => (51, true),
+        ':' => (52, false), '/' => (52, true),
+        '!' => (53, false), '§' => (53, true),
+        'ù' => (40, false), '%' => (40, true),
+        '*' => (43, false), 'µ' => (43, true),
+        '$' => (27, false), '£' => (27, true),
+        _ => return None,
+    })
 }
 
 fn char_to_evdev(c: char) -> Option<(u32, bool)> {

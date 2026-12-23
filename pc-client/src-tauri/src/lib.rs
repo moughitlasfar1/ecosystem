@@ -1,11 +1,13 @@
 pub mod audio_bridge;
 pub mod camera_bridge;
 pub mod clipboard_watcher;
+pub mod desk_companion;
 pub mod desktop_notify;
 pub mod discovery;
 pub mod doctor;
 pub mod global_shortcut;
 pub mod guest_remote;
+pub mod input_engine;
 pub mod media_server;
 pub mod mic_bridge;
 pub mod mpris_bridge;
@@ -1129,6 +1131,51 @@ fn list_adb_targets() -> Vec<AdbDeviceInfo> {
 }
 
 #[tauri::command]
+fn list_desk_apps(
+    ctx: State<'_, AppContext>,
+    include_icons: Option<bool>,
+    limit: Option<u32>,
+) -> Vec<crate::desk_companion::DeskAppEntry> {
+    ctx.service_state
+        .desk_companion
+        .enumerate_apps(include_icons.unwrap_or(true), limit.unwrap_or(80) as usize)
+}
+
+#[tauri::command]
+fn launch_desk_app(ctx: State<'_, AppContext>, desktop_id: String) -> Result<(), String> {
+    ctx.service_state.desk_companion.launch_app(&desktop_id)
+}
+
+#[tauri::command]
+fn desk_capture_action(
+    ctx: State<'_, AppContext>,
+    action: String,
+    mode: Option<String>,
+    copy_to_clipboard: Option<bool>,
+) -> crate::desk_companion::DeskCaptureResultPayload {
+    ctx.service_state.desk_companion.handle_capture(
+        &action,
+        mode.as_deref().unwrap_or("fullscreen"),
+        copy_to_clipboard.unwrap_or(true),
+        &ctx.service_state.paste_ctx,
+    )
+}
+
+#[tauri::command]
+fn get_desk_capture_status(
+    ctx: State<'_, AppContext>,
+) -> crate::desk_companion::DeskCaptureResultPayload {
+    let (recording, path) = ctx.service_state.desk_companion.is_recording();
+    crate::desk_companion::DeskCaptureResultPayload {
+        action: "record_status".to_string(),
+        ok: true,
+        recording,
+        saved_path: path,
+        message: None,
+    }
+}
+
+#[tauri::command]
 fn send_device_key(
     ctx: State<'_, AppContext>,
     target: String,
@@ -2193,6 +2240,7 @@ pub fn run() {
 
     let guest_remote_for_server = Arc::clone(&app_ctx.guest_remote);
 
+    let service_state_for_exit = Arc::clone(&service_state);
     tauri::Builder::default()
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -2250,6 +2298,10 @@ pub fn run() {
             universal_control_swipe,
             cast_local_file,
             list_adb_targets,
+            list_desk_apps,
+            launch_desk_app,
+            desk_capture_action,
+            get_desk_capture_status,
             send_device_key,
             send_device_text,
             send_device_tap,
@@ -2404,8 +2456,21 @@ pub fn run() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(move |_app_handle, event| {
+            if matches!(
+                event,
+                tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }
+            ) {
+                let _ = service_state_for_exit
+                    .input_tx
+                    .send(crate::input_engine::InputCommand::ReleaseAll);
+                let _ = service_state_for_exit
+                    .desk_companion
+                    .stop_recording_graceful();
+            }
+        });
 }
 
 #[cfg(test)]

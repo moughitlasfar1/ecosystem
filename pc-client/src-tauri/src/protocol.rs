@@ -26,6 +26,7 @@ pub const DEFAULT_PC_CAPS: &[&str] = &[
     "cast",
     "clipboard",
     "clipboard_image",
+    "desk_companion",
     "display_stream",
     "encrypted_cast",
     "files.v2",
@@ -600,6 +601,71 @@ pub enum EcosystemEvent {
         preset_id: Option<String>,
     },
 
+    #[serde(rename = "desk_apps_request")]
+    DeskAppsRequest {
+        request_id: String,
+        #[serde(default = "default_true")]
+        include_icons: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+
+    #[serde(rename = "desk_apps_response")]
+    DeskAppsResponse {
+        request_id: String,
+        apps: Vec<serde_json::Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+
+    #[serde(rename = "desk_app_launch")]
+    DeskAppLaunch {
+        desktop_id: String,
+        #[serde(default = "default_true")]
+        focus_if_running: bool,
+    },
+
+    #[serde(rename = "desk_capture")]
+    DeskCapture {
+        action: String,
+        #[serde(default = "default_capture_screen_mode")]
+        mode: String,
+        #[serde(default = "default_true")]
+        copy_to_clipboard: bool,
+    },
+
+    #[serde(rename = "desk_capture_result")]
+    DeskCaptureResult {
+        action: String,
+        ok: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        recording: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        saved_path: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+
+    #[serde(rename = "desk_power")]
+    DeskPower {
+        action: String,
+    },
+
+    #[serde(rename = "desk_signature")]
+    DeskSignature {
+        format: String,
+        data_b64: String,
+        #[serde(default = "default_signature_mode")]
+        mode: String,
+    },
+
+    #[serde(rename = "desk_input_heartbeat")]
+    DeskInputHeartbeat {
+        active: bool,
+        #[serde(default)]
+        release_all: bool,
+    },
+
     #[serde(rename = "error")]
     Error {
         code: String,
@@ -621,6 +687,18 @@ pub enum EcosystemEvent {
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_capture_screen_mode() -> String {
+    "fullscreen".to_string()
+}
+
+fn default_signature_mode() -> String {
+    "paste".to_string()
 }
 
 fn default_mime_type() -> String {

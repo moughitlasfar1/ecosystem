@@ -163,6 +163,12 @@ def check_sync(
         "universal_control_state",
         "tv_voice_search",
         "theme_sync",
+        "desk_apps_request",
+        "desk_app_launch",
+        "desk_capture",
+        "desk_power",
+        "desk_signature",
+        "desk_input_heartbeat",
         "error",
     }
     dart_events = set(re.findall(r"type:\s*'([a-z_]+)'", dart_src))
