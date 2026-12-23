@@ -193,6 +193,7 @@
                 <action android:name="com.ecosystem.client.ACTION_WIDGET_VOLUME_DOWN" />
                 <action android:name="com.ecosystem.client.ACTION_WIDGET_PLAY_PAUSE" />
                 <action android:name="com.ecosystem.client.ACTION_WIDGET_TOGGLE_TARGET" />
+                <action android:name="com.ecosystem.client.ACTION_WIDGET_TOGGLE_MUTE" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"

@@ -102,6 +102,65 @@ class EcosystemNotificationListener : NotificationListenerService() {
             val svc = instance ?: return
             svc.publishPhoneMediaSnapshot(force = true)
         }
+
+        fun dispatchMediaTransportAction(context: Context, action: String): Boolean {
+            val cleanAction = action.trim().lowercase()
+            if (cleanAction !in setOf(
+                    "play",
+                    "pause",
+                    "play_pause",
+                    "next",
+                    "previous",
+                    "stop",
+                    "rewind",
+                    "fast_forward"
+                )
+            ) {
+                return false
+            }
+            return try {
+                val mgr = instance?.mediaSessionManager
+                    ?: (context.getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager)
+                    ?: return false
+                val comp = ComponentName(context, EcosystemNotificationListener::class.java)
+                val external = mgr.getActiveSessions(comp).filter { it.packageName != context.packageName }
+                if (external.isEmpty()) return false
+                val primary = external.maxByOrNull { c ->
+                    when (c.playbackState?.state) {
+                        PlaybackState.STATE_PLAYING,
+                        PlaybackState.STATE_BUFFERING,
+                        PlaybackState.STATE_FAST_FORWARDING,
+                        PlaybackState.STATE_REWINDING -> 3
+                        PlaybackState.STATE_PAUSED -> 2
+                        else -> 1
+                    }
+                } ?: return false
+                val tc = primary.transportControls
+                when (cleanAction) {
+                    "play" -> tc.play()
+                    "pause" -> tc.pause()
+                    "play_pause" -> {
+                        val st = primary.playbackState?.state
+                        if (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING) {
+                            tc.pause()
+                        } else {
+                            tc.play()
+                        }
+                    }
+                    "next" -> tc.skipToNext()
+                    "previous" -> tc.skipToPrevious()
+                    "stop" -> tc.stop()
+                    "rewind" -> tc.rewind()
+                    "fast_forward" -> tc.fastForward()
+                    else -> return false
+                }
+                true
+            } catch (_: SecurityException) {
+                false
+            } catch (_: Exception) {
+                false
+            }
+        }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())

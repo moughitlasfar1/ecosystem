@@ -881,6 +881,9 @@ public class FastInputDaemon {
             } else if ("mouse_status".equals(line.trim())) {
                 String out = getMouseStatus();
                 if (replyWriter != null) replyWriter.println(out);
+            } else if ("expand_notifications".equals(line.trim())) {
+                CmdResult res = runArgv("cmd", "statusbar", "expand-notifications");
+                if (replyWriter != null) replyWriter.println(res.exitCode == 0 ? "OK" : "ERR");
             } else if (line.startsWith("text ")) {
                 sendText(line.substring(5));
             } else if (line.startsWith("launch ")) {
@@ -909,7 +912,18 @@ public class FastInputDaemon {
             }
         } catch (Throwable t) {
             System.err.println("cmd error: " + t);
-            if (replyWriter != null && (line.startsWith("launch ") || line.startsWith("view ") || line.startsWith("search ") || line.startsWith("clip_set "))) {
+            String trimmed = line.trim();
+            if (replyWriter != null && (
+                    trimmed.startsWith("launch ") ||
+                    trimmed.startsWith("view ") ||
+                    trimmed.startsWith("search ") ||
+                    trimmed.startsWith("clip_set ") ||
+                    "expand_notifications".equals(trimmed) ||
+                    "mouse_hide".equals(trimmed) ||
+                    "mouse_status".equals(trimmed) ||
+                    "query_focus".equals(trimmed) ||
+                    "query_media".equals(trimmed) ||
+                    "clip_get".equals(trimmed))) {
                 replyWriter.println("ERR");
             }
         }
@@ -932,7 +946,20 @@ public class FastInputDaemon {
         }
     }
 
-    private static void runTcpServer(int port, final String requiredToken) throws Exception {
+    private static String resolveActiveToken(final String fallbackToken, final String tokenFilePath) {
+        if (tokenFilePath != null && !tokenFilePath.isEmpty()) {
+            try {
+                String latest = readTokenFile(tokenFilePath);
+                if (latest.length() >= 16) {
+                    return latest;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return fallbackToken;
+    }
+
+    private static void runTcpServer(int port, final String requiredToken, final String tokenFilePath) throws Exception {
         if (requiredToken == null || requiredToken.length() < 16) {
             throw new IllegalArgumentException(
                     "Refusing to start TCP daemon without a strong --token or --token-file (>= 16 chars)");
@@ -955,7 +982,8 @@ public class FastInputDaemon {
                         return;
                     }
                     String candidate = firstLine.substring(5).trim();
-                    if (!constantTimeEquals(candidate, requiredToken)) {
+                    String expected = resolveActiveToken(requiredToken, tokenFilePath);
+                    if (!constantTimeEquals(candidate, expected)) {
                         pw.println("ERR UNAUTHENTICATED");
                         return;
                     }
@@ -976,14 +1004,16 @@ public class FastInputDaemon {
         if (args.length >= 2 && "--tcp".equals(args[0])) {
             int port = Integer.parseInt(args[1]);
             String token = null;
+            String tokenFilePath = null;
             for (int i = 2; i < args.length - 1; i++) {
                 if ("--token".equals(args[i])) {
                     token = args[i + 1].trim();
                 } else if ("--token-file".equals(args[i])) {
-                    token = readTokenFile(args[i + 1]);
+                    tokenFilePath = args[i + 1];
+                    token = readTokenFile(tokenFilePath);
                 }
             }
-            runTcpServer(port, token);
+            runTcpServer(port, token, tokenFilePath);
             return;
         }
 

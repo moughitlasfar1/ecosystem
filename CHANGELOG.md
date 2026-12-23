@@ -2,6 +2,16 @@
 
 All notable changes to Ecosystem are documented in this file.
 
+## [1.8.1] - 2026-12-08
+
+### End-to-End Phone Remote Control & WebSocket Reliability Audit Fixes
+- **TV `LocalPeerServer.kt` Frame & FastInput Stability:** Guarded WebSocket Ping->Pong (`0x9` -> `0xA`) and handshake frames with `activeClient.writeLock`, split loopback `FastInputDaemon` (`:8905`) into separate fire-and-forget vs request/reply sockets (eliminating `mouse_hide` reply desync), moved TV `key_action` / `media_control` onto a dedicated `inputExecutor` (eliminating 3.5s `dumpsys` stalls on the WebSocket reader thread), and mapped `Delete` (`67`) and `ForwardDelete` (`112`).
+- **Phone Remote UI, Background Fallback & Resume Recovery (`ws_client.dart`, `mobile_home.dart`, `remote_screen.dart`, `touchpad_screen.dart`, `MainActivity.kt`):** Fixed `AppLifecycleState.resumed` stale-socket blackholes via `forceReconnect()`, preferred direct `_tvWs` for TV media controls, added instant fallback from Flutter WebSocket to the persistent `EcosystemClipboardService` background link (plus a compact offline banner with one-tap reconnect when offline), fixed TV Keyboard Bar Backspace (`Backspace`) and explicit `target` (`tv`/`pc`) routing across D-Pad, keyboard, and quick-launch apps, and avoided killing healthy background sockets during `savePeerConfig`.
+- **Phone Control from PC Hub & Desktop Widget (`tv_adb_bridge.rs`, `lib.rs`, `network_listener.rs`, `EcosystemClipboardService.kt`, `FastInputClient.kt`, `EcosystemNotificationListener.kt`, `FastInputDaemon.java`):**
+  - Added automatic `adb mdns services` Phone wireless ADB reconnection (`_adb-tls-connect._tcp` priority + separate `adb_known_phone_hosts.json`) so PC <-> Phone ADB recovers automatically after reboots and DHCP leases.
+  - Enabled Phone background WebSocket remote control (`remote_pointer`, `key_action`, `text_input`, `mouse_*`, `launch_app`, `expand_notifications`) over shell-privileged `:8905` `FastInputDaemon` (dynamic `--token-file` reload on auth, BAL-free app launching, UTF-8 text injection) with **zero Accessibility Service** and eliminated ADB+WS double-firing in `lib.rs` / `network_listener.rs`.
+  - Upgraded Phone media controls to drive active external `MediaController.transportControls` directly via `EcosystemNotificationListener` before `AudioManager` fallback, and surfaced offline errors cleanly in PC Hub & Desktop Widget UI.
+
 ## [1.8.0] - 2026-12-08
 
 ### Slideable Up/Down Now Playing & Floating PC Desktop Companion Widget

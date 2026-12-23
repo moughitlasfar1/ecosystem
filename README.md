@@ -1,4 +1,4 @@
-# Ecosystem Workspace (`v1.8.0`)
+# Ecosystem Workspace (`v1.8.1`)
 
 A unified multi-platform LAN continuity suite connecting **Linux / Windows PC Hub**, **Android Phone**, and **Android TV** over zero-config mDNS (`_ecosystem._tcp.local.`), mutual-auth Ed25519 + X25519 + ChaCha20-Poly1305 AEAD WebSockets (`:8900`), and Bearer-authenticated HTTP media & guest services (`:8901`).
 
@@ -23,7 +23,7 @@ A unified multi-platform LAN continuity suite connecting **Linux / Windows PC Hu
 ```text
 ecosystem-workspace/
 ├── AGENTS.md                       # Antigravity workspace rules & invariants
-├── CHANGELOG.md                    # Release changelog (through v1.8.0)
+├── CHANGELOG.md                    # Release changelog (through v1.8.1)
 ├── SECURITY.md                     # Cryptographic & permission model summary
 ├── THREAT_MODEL.md                 # Security boundaries & threat model
 ├── .agents/rules/                  # Schema-first protocol contract rule

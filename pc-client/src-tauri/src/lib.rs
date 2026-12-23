@@ -576,14 +576,32 @@ fn control_tv_media(
     action: String,
     volume: Option<f32>,
 ) -> Result<(), String> {
-    tv_adb_bridge::control_tv_media(
-        &action,
-        volume,
-        &ctx.service_state.adb_tx,
-        &ctx.service_state.tv_media,
-    )?;
-    ctx.service_state.tv_media_refresh.notify_one();
-    Ok(())
+    if tv_adb_bridge::find_serial_for_target(DeviceTarget::Tv).is_some() {
+        tv_adb_bridge::control_tv_media(
+            &action,
+            volume,
+            &ctx.service_state.adb_tx,
+            &ctx.service_state.tv_media,
+        )?;
+        ctx.service_state.tv_media_refresh.notify_one();
+        return Ok(());
+    }
+    if has_connected_ws_peer(&ctx, "tv") {
+        let env = WireEnvelope::new(
+            ctx.device_id.clone(),
+            EcosystemEvent::MediaControl {
+                action,
+                volume,
+                target: Some("tv".to_string()),
+            },
+        );
+        let json = serde_json::to_string(&env).map_err(|e| e.to_string())?;
+        ctx.outbound_tx
+            .send(json)
+            .map_err(|e| format!("Failed to send TV media control: {}", e))?;
+        return Ok(());
+    }
+    Err("Android TV is offline (neither ADB nor WebSocket peer connected)".to_string())
 }
 
 #[tauri::command]
@@ -592,6 +610,9 @@ fn control_phone_media(
     action: String,
     volume: Option<f32>,
 ) -> Result<(), String> {
+    if !has_connected_ws_peer(&ctx, "phone") {
+        return Err("Phone is offline (not connected over WebSocket)".to_string());
+    }
     let env = WireEnvelope::new(
         ctx.device_id.clone(),
         EcosystemEvent::MediaControl {
@@ -970,12 +991,84 @@ fn universal_control_set_pos(ctx: State<'_, AppContext>, x: f32, y: f32) -> Univ
     info
 }
 
+fn has_connected_ws_peer(ctx: &AppContext, target: &str) -> bool {
+    let active_ids: Vec<String> = ctx
+        .service_state
+        .connected_peers
+        .lock()
+        .map(|m| {
+            m.iter()
+                .filter(|(_, count)| **count > 0)
+                .map(|(id, _)| id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    if active_ids.is_empty() {
+        return false;
+    }
+    let peers = ctx.service_state.pairing.list_peers();
+    active_ids.iter().any(|id| {
+        if let Some(p) = peers.iter().find(|p| p.device_id == *id) {
+            p.device_type.eq_ignore_ascii_case(target)
+        } else if target.eq_ignore_ascii_case("phone") {
+            id.starts_with("phone-") || id.starts_with("mobile-")
+        } else if target.eq_ignore_ascii_case("tv") {
+            id.starts_with("tv-")
+        } else {
+            false
+        }
+    })
+}
+
+fn dispatch_device_command_or_ws(
+    ctx: &AppContext,
+    dev: DeviceTarget,
+    cmd: DeviceCommand,
+    ws_event: Option<EcosystemEvent>,
+) -> Result<(), String> {
+    if tv_adb_bridge::find_serial_for_target(dev).is_some() {
+        ctx.service_state
+            .adb_tx
+            .send(cmd)
+            .map_err(|e| format!("ADB command queue error: {}", e))?;
+        return Ok(());
+    }
+    if let Some(ev) = ws_event {
+        if has_connected_ws_peer(ctx, dev.as_str()) {
+            let env = WireEnvelope::new(ctx.device_id.clone(), ev);
+            let json = serde_json::to_string(&env).map_err(|e| e.to_string())?;
+            ctx.outbound_tx
+                .send(json)
+                .map_err(|e| format!("WebSocket broadcast error: {}", e))?;
+            return Ok(());
+        }
+    }
+    let label = if dev == DeviceTarget::Phone {
+        "Phone"
+    } else {
+        "Android TV"
+    };
+    Err(format!(
+        "{} is offline (neither ADB nor WebSocket peer connected)",
+        label
+    ))
+}
+
 #[tauri::command]
 fn universal_control_click(ctx: State<'_, AppContext>, width: u32, height: u32) {
     let info = ctx.service_state.universal_control.status();
-    let env = WireEnvelope::new(
-        ctx.device_id.clone(),
-        EcosystemEvent::RemotePointer {
+    let dev = DeviceTarget::from_str(&info.target);
+    let px = (info.cursor_x * width.max(1) as f32).round() as i32;
+    let py = (info.cursor_y * height.max(1) as f32).round() as i32;
+    let _ = dispatch_device_command_or_ws(
+        &ctx,
+        dev,
+        DeviceCommand::Tap {
+            target: dev,
+            x: px,
+            y: py,
+        },
+        Some(EcosystemEvent::RemotePointer {
             action: "tap".to_string(),
             target: info.target.clone(),
             x: Some(info.cursor_x),
@@ -985,21 +1078,8 @@ fn universal_control_click(ctx: State<'_, AppContext>, width: u32, height: u32) 
             duration_ms: None,
             key: None,
             text: None,
-        },
+        }),
     );
-    if let Ok(json) = serde_json::to_string(&env) {
-        let _ = ctx.outbound_tx.send(json);
-    }
-    // Use ADB tap for Android TV (or when Accessibility isn't used on TV)
-    if info.target == "tv" {
-        let dev = DeviceTarget::from_str(&info.target);
-        let px = (info.cursor_x * width.max(1) as f32).round() as i32;
-        let py = (info.cursor_y * height.max(1) as f32).round() as i32;
-        let _ = ctx
-            .service_state
-            .adb_tx
-            .send(DeviceCommand::Tap { target: dev, x: px, y: py });
-    }
 }
 
 #[tauri::command]
@@ -1015,9 +1095,21 @@ fn universal_control_swipe(
 ) {
     let info = ctx.service_state.universal_control.status();
     let dur = duration_ms.unwrap_or(220).clamp(50, 2000);
-    let env = WireEnvelope::new(
-        ctx.device_id.clone(),
-        EcosystemEvent::RemotePointer {
+    let dev = DeviceTarget::from_str(&info.target);
+    let w = width.max(1) as f32;
+    let h = height.max(1) as f32;
+    let _ = dispatch_device_command_or_ws(
+        &ctx,
+        dev,
+        DeviceCommand::Swipe {
+            target: dev,
+            x1: (x1.clamp(0.0, 1.0) * w).round() as i32,
+            y1: (y1.clamp(0.0, 1.0) * h).round() as i32,
+            x2: (x2.clamp(0.0, 1.0) * w).round() as i32,
+            y2: (y2.clamp(0.0, 1.0) * h).round() as i32,
+            duration_ms: dur,
+        },
+        Some(EcosystemEvent::RemotePointer {
             action: "swipe".to_string(),
             target: info.target.clone(),
             x: Some(x1.clamp(0.0, 1.0)),
@@ -1027,24 +1119,8 @@ fn universal_control_swipe(
             duration_ms: Some(dur),
             key: None,
             text: None,
-        },
+        }),
     );
-    if let Ok(json) = serde_json::to_string(&env) {
-        let _ = ctx.outbound_tx.send(json);
-    }
-    if info.target == "tv" {
-        let dev = DeviceTarget::from_str(&info.target);
-        let w = width.max(1) as f32;
-        let h = height.max(1) as f32;
-        let _ = ctx.service_state.adb_tx.send(DeviceCommand::Swipe {
-            target: dev,
-            x1: (x1.clamp(0.0, 1.0) * w).round() as i32,
-            y1: (y1.clamp(0.0, 1.0) * h).round() as i32,
-            x2: (x2.clamp(0.0, 1.0) * w).round() as i32,
-            y2: (y2.clamp(0.0, 1.0) * h).round() as i32,
-            duration_ms: dur,
-        });
-    }
 }
 
 #[tauri::command]
@@ -1059,11 +1135,44 @@ fn send_device_key(
     key: String,
     long_press: Option<bool>,
 ) -> Result<(), String> {
-    let env = WireEnvelope::new(
-        ctx.device_id.clone(),
+    let dev = DeviceTarget::from_str(&target);
+    let clean_target = dev.as_str().to_string();
+    let is_long_press = long_press.unwrap_or(false);
+    if key == "Notifications" {
+        return dispatch_device_command_or_ws(
+            &ctx,
+            dev,
+            DeviceCommand::ExpandNotifications { target: dev },
+            Some(EcosystemEvent::RemotePointer {
+                action: "key".to_string(),
+                target: clean_target,
+                x: None,
+                y: None,
+                x2: None,
+                y2: None,
+                duration_ms: None,
+                key: Some(key),
+                text: None,
+            }),
+        );
+    }
+    let code = tv_adb_bridge::tv_key_to_android_keycode(&key)
+        .ok_or_else(|| format!("Unknown remote key: {}", key))?;
+    let cmd = if is_long_press {
+        DeviceCommand::LongPressKeyCode { target: dev, code }
+    } else {
+        DeviceCommand::KeyCode { target: dev, code }
+    };
+    let ws_event = if is_long_press {
+        EcosystemEvent::KeyAction {
+            key: key.clone(),
+            long_press: true,
+            target: Some(clean_target),
+        }
+    } else {
         EcosystemEvent::RemotePointer {
             action: "key".to_string(),
-            target: target.clone(),
+            target: clean_target,
             x: None,
             y: None,
             x2: None,
@@ -1071,27 +1180,9 @@ fn send_device_key(
             duration_ms: None,
             key: Some(key.clone()),
             text: None,
-        },
-    );
-    if let Ok(json) = serde_json::to_string(&env) {
-        let _ = ctx.outbound_tx.send(json);
-    }
-    let dev = DeviceTarget::from_str(&target);
-    if key == "Notifications" {
-        let _ = ctx
-            .service_state
-            .adb_tx
-            .send(DeviceCommand::ExpandNotifications { target: dev });
-        return Ok(());
-    }
-    let code = tv_adb_bridge::tv_key_to_android_keycode(&key)
-        .ok_or_else(|| format!("Unknown remote key: {}", key))?;
-    let cmd = if long_press.unwrap_or(false) {
-        DeviceCommand::LongPressKeyCode { target: dev, code }
-    } else {
-        DeviceCommand::KeyCode { target: dev, code }
+        }
     };
-    let _ = ctx.service_state.adb_tx.send(cmd);
+    dispatch_device_command_or_ws(&ctx, dev, cmd, Some(ws_event))?;
     if dev == DeviceTarget::Tv && (key.starts_with("Volume") || key.starts_with("Media")) {
         ctx.service_state.tv_media_refresh.notify_one();
     }
@@ -1099,38 +1190,64 @@ fn send_device_key(
 }
 
 #[tauri::command]
-fn send_device_text(ctx: State<'_, AppContext>, target: String, text: String) {
-    let env = WireEnvelope::new(
-        ctx.device_id.clone(),
-        EcosystemEvent::RemotePointer {
+fn send_device_text(
+    ctx: State<'_, AppContext>,
+    target: String,
+    text: String,
+) -> Result<(), String> {
+    let dev = DeviceTarget::from_str(&target);
+    let clean_target = dev.as_str().to_string();
+    dispatch_device_command_or_ws(
+        &ctx,
+        dev,
+        DeviceCommand::Text {
+            target: dev,
+            text: text.clone(),
+        },
+        Some(EcosystemEvent::RemotePointer {
             action: "text".to_string(),
-            target: target.clone(),
+            target: clean_target,
             x: None,
             y: None,
             x2: None,
             y2: None,
             duration_ms: None,
             key: None,
-            text: Some(text.clone()),
-        },
-    );
-    if let Ok(json) = serde_json::to_string(&env) {
-        let _ = ctx.outbound_tx.send(json);
-    }
-    let dev = DeviceTarget::from_str(&target);
-    let _ = ctx
-        .service_state
-        .adb_tx
-        .send(DeviceCommand::Text { target: dev, text });
+            text: Some(text),
+        }),
+    )
 }
 
 #[tauri::command]
-fn send_device_tap(ctx: State<'_, AppContext>, target: String, x: i32, y: i32) {
+fn send_device_tap(
+    ctx: State<'_, AppContext>,
+    target: String,
+    x: i32,
+    y: i32,
+) -> Result<(), String> {
     let dev = DeviceTarget::from_str(&target);
-    let _ = ctx
-        .service_state
-        .adb_tx
-        .send(DeviceCommand::Tap { target: dev, x, y });
+    let clean_target = dev.as_str().to_string();
+    let (w, h) = if dev == DeviceTarget::Tv {
+        (1920.0_f32, 1080.0_f32)
+    } else {
+        (1008.0_f32, 2244.0_f32)
+    };
+    dispatch_device_command_or_ws(
+        &ctx,
+        dev,
+        DeviceCommand::Tap { target: dev, x, y },
+        Some(EcosystemEvent::RemotePointer {
+            action: "tap".to_string(),
+            target: clean_target,
+            x: Some((x as f32 / w).clamp(0.0, 1.0)),
+            y: Some((y as f32 / h).clamp(0.0, 1.0)),
+            x2: None,
+            y2: None,
+            duration_ms: None,
+            key: None,
+            text: None,
+        }),
+    )
 }
 
 fn dispatch_device_mouse(
@@ -1241,25 +1358,60 @@ fn send_device_swipe(
     x2: i32,
     y2: i32,
     duration_ms: u32,
-) {
+) -> Result<(), String> {
     let dev = DeviceTarget::from_str(&target);
-    let _ = ctx.service_state.adb_tx.send(DeviceCommand::Swipe {
-        target: dev,
-        x1,
-        y1,
-        x2,
-        y2,
-        duration_ms,
-    });
+    let clean_target = dev.as_str().to_string();
+    let (w, h) = if dev == DeviceTarget::Tv {
+        (1920.0_f32, 1080.0_f32)
+    } else {
+        (1008.0_f32, 2244.0_f32)
+    };
+    dispatch_device_command_or_ws(
+        &ctx,
+        dev,
+        DeviceCommand::Swipe {
+            target: dev,
+            x1,
+            y1,
+            x2,
+            y2,
+            duration_ms,
+        },
+        Some(EcosystemEvent::RemotePointer {
+            action: "swipe".to_string(),
+            target: clean_target,
+            x: Some((x1 as f32 / w).clamp(0.0, 1.0)),
+            y: Some((y1 as f32 / h).clamp(0.0, 1.0)),
+            x2: Some((x2 as f32 / w).clamp(0.0, 1.0)),
+            y2: Some((y2 as f32 / h).clamp(0.0, 1.0)),
+            duration_ms: Some(duration_ms.clamp(10, 5000)),
+            key: None,
+            text: None,
+        }),
+    )
 }
 
 #[tauri::command]
-fn launch_device_app(ctx: State<'_, AppContext>, target: String, package_name: String) {
+fn launch_device_app(
+    ctx: State<'_, AppContext>,
+    target: String,
+    package_name: String,
+) -> Result<(), String> {
     let dev = DeviceTarget::from_str(&target);
-    let _ = ctx.service_state.adb_tx.send(DeviceCommand::LaunchApp {
-        target: dev,
-        package_name,
-    });
+    let clean_target = dev.as_str().to_string();
+    dispatch_device_command_or_ws(
+        &ctx,
+        dev,
+        DeviceCommand::LaunchApp {
+            target: dev,
+            package_name: package_name.clone(),
+        },
+        Some(EcosystemEvent::LaunchApp {
+            package_name,
+            app_name: None,
+            target: Some(clean_target),
+        }),
+    )
 }
 
 #[tauri::command]

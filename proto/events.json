@@ -90,7 +90,7 @@
         "type": { "const": "mouse_move" },
         "dx": { "type": "number", "description": "Relative horizontal delta" },
         "dy": { "type": "number", "description": "Relative vertical delta" },
-        "target": { "type": "string", "enum": ["pc", "tv"] }
+        "target": { "type": "string", "enum": ["pc", "tv", "phone"] }
       },
       "required": ["dx", "dy"]
     },
@@ -99,7 +99,7 @@
         "type": { "const": "mouse_click" },
         "button": { "type": "string", "enum": ["left", "right", "middle"] },
         "state": { "type": "string", "enum": ["click", "down", "up"] },
-        "target": { "type": "string", "enum": ["pc", "tv"] }
+        "target": { "type": "string", "enum": ["pc", "tv", "phone"] }
       },
       "required": ["button", "state"]
     },
@@ -108,7 +108,7 @@
         "type": { "const": "mouse_scroll" },
         "dx": { "type": "number", "default": 0 },
         "dy": { "type": "number" },
-        "target": { "type": "string", "enum": ["pc", "tv"] }
+        "target": { "type": "string", "enum": ["pc", "tv", "phone"] }
       },
       "required": ["dy"]
     },
@@ -116,7 +116,7 @@
       "properties": {
         "type": { "const": "text_input" },
         "text": { "type": "string" },
-        "target": { "type": "string", "enum": ["pc", "tv"] }
+        "target": { "type": "string", "enum": ["pc", "tv", "phone"] }
       },
       "required": ["text"]
     },
@@ -136,7 +136,8 @@
           "type": "string",
           "description": "e.g., Return, Backspace, Escape, Space, LeftArrow, RightArrow, UpArrow, DownArrow, DpadUp, DpadDown, DpadLeft, DpadRight, DpadCenter, Back, Home, MediaPlayPause"
         },
-        "long_press": { "type": "boolean", "default": false }
+        "long_press": { "type": "boolean", "default": false },
+        "target": { "type": "string", "enum": ["pc", "tv", "phone"] }
       },
       "required": ["key"]
     },
@@ -286,7 +287,8 @@
       "properties": {
         "type": { "const": "launch_app" },
         "package_name": { "type": "string", "minLength": 1 },
-        "app_name": { "type": "string" }
+        "app_name": { "type": "string" },
+        "target": { "type": "string", "enum": ["pc", "tv", "phone"] }
       },
       "required": ["package_name"]
     },
@@ -421,7 +423,7 @@
           ]
         },
         "volume": { "type": "number", "minimum": 0, "maximum": 1 },
-        "target": { "type": "string", "enum": ["pc", "tv"] }
+        "target": { "type": "string", "enum": ["pc", "tv", "phone"] }
       },
       "required": ["action"]
     },

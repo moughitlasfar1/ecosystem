@@ -848,7 +848,9 @@
                   invoke('launch_device_app', {
                     target: remoteTarget,
                     packageName: app.pkg,
-                  }).then(() => showToast(`Opened ${app.name}`))}
+                  })
+                    .then(() => showToast(`Opened ${app.name}`))
+                    .catch((e) => showToast(String(e)))}
               >{app.name}</button>
             {/each}
           </div>

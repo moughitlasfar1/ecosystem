@@ -989,14 +989,22 @@
   async function sendText() {
     const t = remoteText.trim();
     if (!t) return;
-    await invoke('send_device_text', { target: activeTarget, text: t });
-    remoteText = '';
-    showToast(`Sent text to ${activeTarget === 'tv' ? 'Android TV' : 'Phone'}`);
+    try {
+      await invoke('send_device_text', { target: activeTarget, text: t });
+      remoteText = '';
+      showToast(`Sent text to ${activeTarget === 'tv' ? 'Android TV' : 'Phone'}`);
+    } catch (err) {
+      showToast(String(err));
+    }
   }
 
   async function launchApp(pkg: string, name: string) {
-    await invoke('launch_device_app', { target: activeTarget, packageName: pkg });
-    showToast(`Opening ${name}`);
+    try {
+      await invoke('launch_device_app', { target: activeTarget, packageName: pkg });
+      showToast(`Opening ${name}`);
+    } catch (err) {
+      showToast(String(err));
+    }
   }
 
   async function openMirror() {
@@ -1039,17 +1047,21 @@
     if (!dragStart) return;
     const end = mapImgCoords(e);
     const dist = Math.hypot(end.x - dragStart.x, end.y - dragStart.y);
-    if (dist < 24) {
-      await invoke('send_device_tap', { target: activeTarget, x: end.x, y: end.y });
-    } else {
-      await invoke('send_device_swipe', {
-        target: activeTarget,
-        x1: dragStart.x,
-        y1: dragStart.y,
-        x2: end.x,
-        y2: end.y,
-        durationMs: 200,
-      });
+    try {
+      if (dist < 24) {
+        await invoke('send_device_tap', { target: activeTarget, x: end.x, y: end.y });
+      } else {
+        await invoke('send_device_swipe', {
+          target: activeTarget,
+          x1: dragStart.x,
+          y1: dragStart.y,
+          x2: end.x,
+          y2: end.y,
+          durationMs: 200,
+        });
+      }
+    } catch (err) {
+      showToast(String(err));
     }
     dragStart = null;
     setTimeout(refreshSnapshot, 320);

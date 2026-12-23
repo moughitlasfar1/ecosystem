@@ -3,7 +3,7 @@ import 'package:uuid/uuid.dart';
 
 const int kProtocolMajor = 1;
 const int kProtocolMinor = 1;
-const String kAppVersion = '1.8.0';
+const String kAppVersion = '1.8.1';
 const String kSupportedProtocolRange = '1.0..1.1';
 
 const List<String> kBaselineV10Caps = ['cast', 'clipboard', 'input'];
@@ -182,6 +182,7 @@ class EcosystemMessage {
     String deviceId,
     String key, {
     bool longPress = false,
+    String? target,
     int? seq,
   }) =>
       EcosystemMessage(
@@ -192,6 +193,7 @@ class EcosystemMessage {
         fields: {
           'key': key,
           if (longPress) 'long_press': true,
+          if (target != null) 'target': target,
         },
       );
 
@@ -759,6 +761,7 @@ class EcosystemMessage {
     String deviceId,
     String packageName, {
     String? appName,
+    String? target,
   }) =>
       EcosystemMessage(
         type: 'launch_app',
@@ -768,6 +771,7 @@ class EcosystemMessage {
         fields: {
           'package_name': packageName,
           if (appName != null) 'app_name': appName,
+          if (target != null) 'target': target,
         },
       );
 

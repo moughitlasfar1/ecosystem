@@ -15,6 +15,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.Log
 import android.view.KeyEvent
 import android.widget.Toast
 import org.json.JSONArray
@@ -55,6 +56,7 @@ class LocalPeerServer(
     private val deviceType: String = "tv"
 ) {
     companion object {
+        private const val TAG = "LocalPeerServer"
         const val WS_PORT = 8900
         const val HTTP_PORT = 8901
         private const val WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -93,6 +95,8 @@ class LocalPeerServer(
             "WakeUp" to 224,
             "Return" to 66,
             "Backspace" to 67,
+            "Delete" to 67,
+            "ForwardDelete" to 112,
             "Num0" to 7,
             "Num1" to 8,
             "Num2" to 9,
@@ -153,7 +157,13 @@ class LocalPeerServer(
 
     private val executor = Executors.newCachedThreadPool()
     @Volatile
-    private var mouseExecutor = Executors.newSingleThreadExecutor()
+    private var mouseExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "LocalPeerMouse").apply { isDaemon = true }
+    }
+    @Volatile
+    private var inputExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "LocalPeerInput").apply { isDaemon = true }
+    }
     private val mainHandler = Handler(Looper.getMainLooper())
     private val activeClients = CopyOnWriteArrayList<ActiveClient>()
     private var volumeObserver: ContentObserver? = null
@@ -169,10 +179,17 @@ class LocalPeerServer(
     private var registrationListener: NsdManager.RegistrationListener? = null
     private val mdnsLock = Any()
 
-    private val fastLock = Any()
-    private var fastSocket: Socket? = null
-    private var fastReader: java.io.BufferedReader? = null
-    private var fastWriter: PrintWriter? = null
+    // Dedicated TCP connection for fire-and-forget commands (key, longpress, mouse_move, etc.)
+    private val fastWriteLock = Any()
+    private var fastWriteSocket: Socket? = null
+    private var fastWriteReader: java.io.BufferedReader? = null
+    private var fastWriteWriter: PrintWriter? = null
+
+    // Dedicated TCP connection for request/reply commands (query_media, query_focus, launch, view, search, mouse_hide, etc.)
+    private val fastReqLock = Any()
+    private var fastReqSocket: Socket? = null
+    private var fastReqReader: java.io.BufferedReader? = null
+    private var fastReqWriter: PrintWriter? = null
 
     @Volatile
     private var latestTvMediaJson: String? = null
@@ -184,7 +201,14 @@ class LocalPeerServer(
         if (running) return
         running = true
         if (mouseExecutor.isShutdown) {
-            mouseExecutor = Executors.newSingleThreadExecutor()
+            mouseExecutor = Executors.newSingleThreadExecutor { r ->
+                Thread(r, "LocalPeerMouse").apply { isDaemon = true }
+            }
+        }
+        if (inputExecutor.isShutdown) {
+            inputExecutor = Executors.newSingleThreadExecutor { r ->
+                Thread(r, "LocalPeerInput").apply { isDaemon = true }
+            }
         }
         persistFastInputTokenFile()
         executor.execute { runWsServer() }
@@ -200,9 +224,13 @@ class LocalPeerServer(
         tvMediaPollerThread?.interrupt()
         tvMediaPollerThread = null
         mouseExecutor.shutdownNow()
+        inputExecutor.shutdownNow()
         try { wsServerSocket?.close() } catch (_: Exception) {}
-        synchronized(fastLock) {
-            closeFastInputLocked()
+        synchronized(fastWriteLock) {
+            closeFastWriteLocked()
+        }
+        synchronized(fastReqLock) {
+            closeFastReqLocked()
         }
         for (c in activeClients) {
             try { c.socket.close() } catch (_: Exception) {}
@@ -511,7 +539,6 @@ class LocalPeerServer(
             output.flush()
 
             val activeClient = ActiveClient(socket, output, session)
-            activeClients.add(activeClient)
             var pushedInitialMedia = false
 
             // 1) Announce device metadata with real SHA-256 fingerprint
@@ -524,9 +551,8 @@ class LocalPeerServer(
                 .put("ip", getLocalIpv4())
                 .put("port", WS_PORT)
                 .put("fingerprint", security.fingerprint())
-                .put("app_version", "1.8.0")
+                .put("app_version", "1.8.1")
                 .toString()
-            writeWsText(output, beacon)
 
             // 2) Mutual-auth challenge binding serverHelloHash (proto 1.1 + caps)
             val srvSig = security.signServerHandshake(
@@ -542,10 +568,14 @@ class LocalPeerServer(
                 .put("server_signature", srvSig)
                 .put("proto", JSONObject().put("major", 1).put("minor", 1))
                 .put("caps", JSONArray(defaultTvCaps))
-                .put("app_version", "1.8.0")
+                .put("app_version", "1.8.1")
             security.myCertificateJson(deviceId)?.let { challengeJson.put("device_cert", it) }
             val challenge = challengeJson.toString()
-            writeWsText(output, challenge)
+            synchronized(activeClient.writeLock) {
+                writeWsText(output, beacon)
+                writeWsText(output, challenge)
+            }
+            activeClients.add(activeClient)
 
             while (running && !socket.isClosed) {
                 val frame = readWsFrame(input) ?: break
@@ -611,7 +641,9 @@ class LocalPeerServer(
                                             .put("supported_range", "1.0..1.1")
                                             .put("retryable", false)
                                             .toString()
-                                        writeWsText(output, verErr)
+                                        synchronized(activeClient.writeLock) {
+                                            writeWsText(output, verErr)
+                                        }
                                         break
                                     }
                                     val capsArr = outer.optJSONArray("caps")
@@ -644,20 +676,24 @@ class LocalPeerServer(
                                     .put("status", "error")
                                     .put("error", "encryption_required")
                                     .toString()
-                                writeWsText(output, errAck)
+                                synchronized(activeClient.writeLock) {
+                                    writeWsText(output, errAck)
+                                }
                             }
                             continue
                         }
 
                         // Phase B: Encrypted AEAD channel active — reject any unencrypted frame
                         if (outer.optString("type") != "encrypted_frame") {
+                            Log.w(TAG, "Closing peer ${session.authenticatedDeviceId ?: "?"}: unencrypted frame ${outer.optString("type")}")
                             break
                         }
                         val counter = outer.optLong("counter", -1L)
                         val ciphertext = outer.optString("ciphertext", "")
                         val decrypted = try {
                             activeCh.decryptText(counter, ciphertext)
-                        } catch (_: Exception) {
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Decrypt failed from peer ${session.authenticatedDeviceId ?: "?"}: ${e.message}")
                             break
                         }
 
@@ -681,10 +717,15 @@ class LocalPeerServer(
                         }
                     }
                     0x8 -> break // Close
-                    0x9 -> writeWsFrame(output, 0xA, frame.second) // Ping -> Pong
+                    0x9 -> synchronized(activeClient.writeLock) {
+                        writeWsFrame(output, 0xA, frame.second) // Ping -> Pong
+                    }
                 }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (running) {
+                Log.w(TAG, "WS client loop ended: ${e.javaClass.simpleName}: ${e.message}")
+            }
         } finally {
             try { session.activeBulkFile?.close() } catch (_: Exception) {}
             security.policy.revokeSessionToken(session.sessionToken)
@@ -763,6 +804,7 @@ class LocalPeerServer(
                         .put("negotiated_caps", JSONArray(session.negotiatedCaps))
                         .toString()
                 } else {
+                    Log.w(TAG, "Auth rejected for device_id=$sourceDeviceId")
                     JSONObject()
                         .put("type", "auth_result")
                         .put("device_id", deviceId)
@@ -935,7 +977,7 @@ class LocalPeerServer(
                 val key = obj.optString("key", "")
                 val longPress = obj.optBoolean("long_press", false)
                 if (key.isNotEmpty()) {
-                    dispatchTvKey(key, longPress)
+                    inputExecutor.execute { dispatchTvKey(key, longPress) }
                     forwardToFlutter(raw)
                 }
             }
@@ -969,7 +1011,7 @@ class LocalPeerServer(
 
             "remote_pointer" -> {
                 if (obj.optString("action", "") == "mouse_hide") {
-                    mouseExecutor.execute { sendToFastInput("mouse_hide") }
+                    mouseExecutor.execute { sendFastInputRequest("mouse_hide", 1500) }
                 } else {
                     forwardToFlutter(raw)
                 }
@@ -978,35 +1020,37 @@ class LocalPeerServer(
             "media_control" -> {
                 val action = obj.optString("action", "")
                 val vol = if (obj.has("volume") && !obj.isNull("volume")) obj.optDouble("volume", Double.NaN) else Double.NaN
-                val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                when (action) {
-                    "play_pause" -> dispatchTvKey("MediaPlayPause", false)
-                    "play" -> dispatchTvKey("MediaPlay", false)
-                    "pause" -> dispatchTvKey("MediaPause", false)
-                    "next" -> dispatchTvKey("MediaNext", false)
-                    "previous" -> dispatchTvKey("MediaPrev", false)
-                    "stop" -> dispatchTvKey("MediaStop", false)
-                    "rewind" -> dispatchTvKey("MediaRewind", false)
-                    "fast_forward" -> dispatchTvKey("MediaFastForward", false)
-                    "volume_up" -> audio.adjustStreamVolume(
-                        AudioManager.STREAM_MUSIC,
-                        AudioManager.ADJUST_RAISE,
-                        AudioManager.FLAG_SHOW_UI
-                    )
-                    "volume_down" -> audio.adjustStreamVolume(
-                        AudioManager.STREAM_MUSIC,
-                        AudioManager.ADJUST_LOWER,
-                        AudioManager.FLAG_SHOW_UI
-                    )
-                    "volume_mute" -> audio.adjustStreamVolume(
-                        AudioManager.STREAM_MUSIC,
-                        AudioManager.ADJUST_TOGGLE_MUTE,
-                        AudioManager.FLAG_SHOW_UI
-                    )
-                    "set_volume" -> if (!vol.isNaN()) {
-                        val maxVol = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-                        val idx = (vol.coerceIn(0.0, 1.0) * maxVol).toInt().coerceIn(0, maxVol)
-                        audio.setStreamVolume(AudioManager.STREAM_MUSIC, idx, AudioManager.FLAG_SHOW_UI)
+                inputExecutor.execute {
+                    val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                    when (action) {
+                        "play_pause" -> dispatchTvKey("MediaPlayPause", false)
+                        "play" -> dispatchTvKey("MediaPlay", false)
+                        "pause" -> dispatchTvKey("MediaPause", false)
+                        "next" -> dispatchTvKey("MediaNext", false)
+                        "previous" -> dispatchTvKey("MediaPrev", false)
+                        "stop" -> dispatchTvKey("MediaStop", false)
+                        "rewind" -> dispatchTvKey("MediaRewind", false)
+                        "fast_forward" -> dispatchTvKey("MediaFastForward", false)
+                        "volume_up" -> audio.adjustStreamVolume(
+                            AudioManager.STREAM_MUSIC,
+                            AudioManager.ADJUST_RAISE,
+                            AudioManager.FLAG_SHOW_UI
+                        )
+                        "volume_down" -> audio.adjustStreamVolume(
+                            AudioManager.STREAM_MUSIC,
+                            AudioManager.ADJUST_LOWER,
+                            AudioManager.FLAG_SHOW_UI
+                        )
+                        "volume_mute" -> audio.adjustStreamVolume(
+                            AudioManager.STREAM_MUSIC,
+                            AudioManager.ADJUST_TOGGLE_MUTE,
+                            AudioManager.FLAG_SHOW_UI
+                        )
+                        "set_volume" -> if (!vol.isNaN()) {
+                            val maxVol = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                            val idx = (vol.coerceIn(0.0, 1.0) * maxVol).toInt().coerceIn(0, maxVol)
+                            audio.setStreamVolume(AudioManager.STREAM_MUSIC, idx, AudioManager.FLAG_SHOW_UI)
+                        }
                     }
                 }
             }
@@ -1344,76 +1388,116 @@ class LocalPeerServer(
         }
     }
 
-    private fun closeFastInputLocked() {
-        try { fastReader?.close() } catch (_: Exception) {}
-        try { fastWriter?.close() } catch (_: Exception) {}
-        try { fastSocket?.close() } catch (_: Exception) {}
-        fastSocket = null
-        fastReader = null
-        fastWriter = null
-    }
+    private data class FastConn(
+        val socket: Socket,
+        val reader: java.io.BufferedReader,
+        val writer: PrintWriter
+    )
 
-    private fun ensureFastInputLocked(): Pair<java.io.BufferedReader, PrintWriter> {
-        val sock = fastSocket
-        val r = fastReader
-        val w = fastWriter
-        if (sock != null && !sock.isClosed && r != null && w != null) {
-            return r to w
-        }
+    private fun openAuthenticatedFastInput(timeoutMs: Int): FastConn {
         val s = Socket("127.0.0.1", FAST_INPUT_TCP_PORT)
         s.tcpNoDelay = true
-        s.soTimeout = 1500
+        s.soTimeout = timeoutMs
         val reader = s.getInputStream().bufferedReader(Charsets.UTF_8)
         val writer = PrintWriter(java.io.OutputStreamWriter(s.getOutputStream(), Charsets.UTF_8), true)
-        val banner = reader.readLine() ?: throw IllegalStateException("EOF")
+        val banner = reader.readLine() ?: throw IllegalStateException("FastInput EOF")
         if (banner.startsWith("READY_AUTH_REQUIRED")) {
             writer.println("auth ${security.getOrCreateFastInputToken()}")
             val authResp = reader.readLine()
             if (authResp != "OK") {
-                throw SecurityException("FastInputDaemon auth rejected")
+                try { s.close() } catch (_: Exception) {}
+                throw SecurityException("FastInputDaemon auth rejected: $authResp")
             }
         }
-        fastSocket = s
-        fastReader = reader
-        fastWriter = writer
-        return reader to writer
+        return FastConn(s, reader, writer)
+    }
+
+    private fun closeFastWriteLocked() {
+        try { fastWriteReader?.close() } catch (_: Exception) {}
+        try { fastWriteWriter?.close() } catch (_: Exception) {}
+        try { fastWriteSocket?.close() } catch (_: Exception) {}
+        fastWriteSocket = null
+        fastWriteReader = null
+        fastWriteWriter = null
+    }
+
+    private fun closeFastReqLocked() {
+        try { fastReqReader?.close() } catch (_: Exception) {}
+        try { fastReqWriter?.close() } catch (_: Exception) {}
+        try { fastReqSocket?.close() } catch (_: Exception) {}
+        fastReqSocket = null
+        fastReqReader = null
+        fastReqWriter = null
+    }
+
+    private fun ensureFastWriteLocked(): PrintWriter {
+        val sock = fastWriteSocket
+        val w = fastWriteWriter
+        if (sock != null && !sock.isClosed && w != null) {
+            return w
+        }
+        val conn = openAuthenticatedFastInput(1500)
+        fastWriteSocket = conn.socket
+        fastWriteReader = conn.reader
+        fastWriteWriter = conn.writer
+        return conn.writer
+    }
+
+    private fun ensureFastReqLocked(timeoutMs: Int): Pair<java.io.BufferedReader, PrintWriter> {
+        val sock = fastReqSocket
+        val r = fastReqReader
+        val w = fastReqWriter
+        if (sock != null && !sock.isClosed && r != null && w != null) {
+            return r to w
+        }
+        val conn = openAuthenticatedFastInput(timeoutMs)
+        fastReqSocket = conn.socket
+        fastReqReader = conn.reader
+        fastReqWriter = conn.writer
+        return conn.reader to conn.writer
     }
 
     private fun sendFastInputRequest(command: String, timeoutMs: Int = 3000): String? {
-        synchronized(fastLock) {
+        synchronized(fastReqLock) {
             for (attempt in 0..1) {
                 try {
-                    val (reader, writer) = ensureFastInputLocked()
-                    fastSocket?.soTimeout = timeoutMs
+                    val (reader, writer) = ensureFastReqLocked(timeoutMs)
+                    fastReqSocket?.soTimeout = timeoutMs
                     writer.println(command)
                     if (writer.checkError()) {
-                        throw java.io.IOException("FastInput write error")
+                        throw java.io.IOException("FastInput req write error")
                     }
                     val line = reader.readLine()
-                    fastSocket?.soTimeout = 1500
+                    fastReqSocket?.soTimeout = 1500
                     if (line != null) {
                         return line
                     }
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    if (attempt == 1) {
+                        Log.w(TAG, "FastInput request failed ($command): ${e.message}")
+                    }
                 }
-                closeFastInputLocked()
+                closeFastReqLocked()
             }
         }
         return null
     }
 
     private fun sendToFastInput(command: String): Boolean {
-        synchronized(fastLock) {
+        synchronized(fastWriteLock) {
             for (attempt in 0..1) {
                 try {
-                    val (_, writer) = ensureFastInputLocked()
+                    val writer = ensureFastWriteLocked()
                     writer.println(command)
                     if (!writer.checkError()) {
                         return true
                     }
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    if (attempt == 1) {
+                        Log.w(TAG, "FastInput write failed: ${e.message}")
+                    }
                 }
-                closeFastInputLocked()
+                closeFastWriteLocked()
             }
         }
         return false

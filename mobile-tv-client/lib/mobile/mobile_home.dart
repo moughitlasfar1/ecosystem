@@ -91,6 +91,9 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   bool _universalControlOptIn = false;
   bool _accessibilityEnabled = false;
   bool _phoneStateGranted = false;
+  bool _nativePcConnected = false;
+  bool _nativeTvConnected = false;
+  DateTime? _pausedAt;
 
   StreamSubscription? _peersSub;
   StreamSubscription? _pcConnSub;
@@ -113,12 +116,78 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      _refreshPermissionsAndReconnect();
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive) {
+      _pausedAt ??= DateTime.now();
+    } else if (state == AppLifecycleState.resumed) {
+      final pausedDuration = _pausedAt != null
+          ? DateTime.now().difference(_pausedAt!)
+          : Duration.zero;
+      _pausedAt = null;
+      _refreshPermissionsAndReconnect(pausedDuration: pausedDuration);
     }
   }
 
-  Future<void> _refreshPermissionsAndReconnect() async {
+  Future<void> _syncNativePeerStatus() async {
+    final status = await widget.platformBridge.getNativePeerStatus();
+    if (!mounted) return;
+    setState(() {
+      _nativePcConnected = status['pc'] == true;
+      _nativeTvConnected = status['tv'] == true;
+    });
+  }
+
+  void _forceReconnectTarget(String target) {
+    unawaited(widget.platformBridge.ensureNativePeersConnected());
+    if (target == 'pc') {
+      if (_pcPeer != null) {
+        if (_pcWs.currentUri != null) {
+          _pcWs.forceReconnect();
+        } else {
+          _pcWs.connect(_pcPeer!.wsUri);
+        }
+      }
+    } else {
+      if (_tvPeer != null) {
+        if (_tvWs.currentUri != null) {
+          _tvWs.forceReconnect();
+        } else {
+          _tvWs.connect(_tvPeer!.wsUri);
+        }
+      }
+      if (_pcPeer != null && (!_pcWs.isConnected || !_pcAuthenticated)) {
+        if (_pcWs.currentUri != null) {
+          _pcWs.forceReconnect();
+        } else {
+          _pcWs.connect(_pcPeer!.wsUri);
+        }
+      }
+    }
+    Future<void>.delayed(const Duration(milliseconds: 500), _syncNativePeerStatus);
+  }
+
+  Future<bool> _sendRemoteMessage(
+    EcosystemMessage msg, {
+    required String target,
+  }) async {
+    final EcosystemWsClient? primaryWs = target == 'pc'
+        ? (_pcAuthenticated ? _pcWs : null)
+        : (_tvAuthenticated ? _tvWs : (_pcAuthenticated ? _pcWs : null));
+    if (primaryWs != null && primaryWs.send(msg)) {
+      return true;
+    }
+    final ok = await widget.platformBridge.sendNativeRemoteMessage(
+      target,
+      msg.toJson(),
+    );
+    // Keep UI socket fresh in background whenever direct Flutter WS wasn't ready.
+    _forceReconnectTarget(target);
+    return ok;
+  }
+
+  Future<void> _refreshPermissionsAndReconnect({
+    Duration pausedDuration = Duration.zero,
+  }) async {
     final enabled = await widget.platformBridge.isNotificationAccessEnabled();
     final ucOptIn = await widget.platformBridge.getUniversalControlEnabled();
     var accEnabled = await widget.platformBridge.isAccessibilityEnabled();
@@ -136,8 +205,25 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
         _phoneStateGranted = phoneStateOk;
       });
     }
-    if (_pcPeer != null && !_pcWs.isConnected) _pcWs.connect(_pcPeer!.wsUri);
-    if (_tvPeer != null && !_tvWs.isConnected) _tvWs.connect(_tvPeer!.wsUri);
+    await widget.platformBridge.ensureNativePeersConnected();
+    await _syncNativePeerStatus();
+    final staleResume = pausedDuration > const Duration(seconds: 25);
+    if (_pcPeer != null &&
+        (!_pcWs.isConnected || !_pcAuthenticated || staleResume)) {
+      if (_pcWs.currentUri != null) {
+        _pcWs.forceReconnect();
+      } else {
+        _pcWs.connect(_pcPeer!.wsUri);
+      }
+    }
+    if (_tvPeer != null &&
+        (!_tvWs.isConnected || !_tvAuthenticated || staleResume)) {
+      if (_tvWs.currentUri != null) {
+        _tvWs.forceReconnect();
+      } else {
+        _tvWs.connect(_tvPeer!.wsUri);
+      }
+    }
   }
 
   bool _isPeerRecognized(DiscoveredPeer peer) {
@@ -335,6 +421,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     }
 
     if (mounted) setState(() {});
+    await _syncNativePeerStatus();
     await _discovery.start();
   }
 
@@ -774,27 +861,30 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   }
 
   void _sendMediaControl(String action, {double? volume}) {
-    if (!_pcAuthenticated) return;
     HapticFeedback.selectionClick();
-    _pcWs.send(
-      EcosystemMessage.mediaControl(
-        deviceId: _deviceId,
-        action: action,
-        volume: volume,
+    unawaited(
+      _sendRemoteMessage(
+        EcosystemMessage.mediaControl(
+          deviceId: _deviceId,
+          action: action,
+          volume: volume,
+          target: 'pc',
+        ),
+        target: 'pc',
       ),
     );
   }
 
   void _sendTvMediaControl(String action, {double? volume}) {
-    final targetWs =
-        _pcAuthenticated ? _pcWs : (_tvAuthenticated ? _tvWs : null);
-    if (targetWs == null) return;
     HapticFeedback.selectionClick();
-    targetWs.send(
-      EcosystemMessage.mediaControl(
-        deviceId: _deviceId,
-        action: action,
-        volume: volume,
+    unawaited(
+      _sendRemoteMessage(
+        EcosystemMessage.mediaControl(
+          deviceId: _deviceId,
+          action: action,
+          volume: volume,
+          target: 'tv',
+        ),
         target: 'tv',
       ),
     );
@@ -2572,8 +2662,12 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                             deviceId: _deviceId,
                             wsClient: _pcWs,
                             tvWsClient: tvRemoteSocket,
-                            pcConnected: _pcAuthenticated,
-                            tvConnected: _tvAuthenticated || _pcAuthenticated,
+                            pcConnected: _pcAuthenticated || _nativePcConnected,
+                            tvConnected: _tvAuthenticated ||
+                                _pcAuthenticated ||
+                                _nativeTvConnected,
+                            onSendMessage: (msg, {required String target}) =>
+                                _sendRemoteMessage(msg, target: target),
                             showKeyboardBar: _keyboardBarOpen,
                             onCloseKeyboard: () =>
                                 setState(() => _keyboardBarOpen = false),
@@ -2586,9 +2680,15 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                             onControlTvMedia: _sendTvMediaControl,
                             onControlPcMedia: _sendMediaControl,
                             platformBridge: widget.platformBridge,
-                            pcConnected: _pcAuthenticated,
+                            pcConnected: _pcAuthenticated || _nativePcConnected,
+                            isTargetConnected: _tvAuthenticated ||
+                                _pcAuthenticated ||
+                                _nativeTvConnected,
+                            onReconnect: () => _forceReconnectTarget('tv'),
+                            onSendMessage: (msg, {required String target}) =>
+                                _sendRemoteMessage(msg, target: target),
                             onSendPcVoiceMessage: (m) {
-                              if (_pcAuthenticated) _pcWs.send(m);
+                              unawaited(_sendRemoteMessage(m, target: 'pc'));
                             },
                             openVoiceSeq: _openVoiceSeq,
                             showKeyboardBar: _keyboardBarOpen,

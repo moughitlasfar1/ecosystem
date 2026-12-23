@@ -68,7 +68,8 @@ object QuickActionHelpers {
         deviceId: String,
         timestampMs: Long,
         key: String,
-        longPress: Boolean = false
+        longPress: Boolean = false,
+        target: String? = "tv"
     ): String {
         val sb = StringBuilder()
         sb.append("{\"type\":\"key_action\",\"device_id\":\"").append(escapeJson(deviceId)).append('"')
@@ -76,6 +77,9 @@ object QuickActionHelpers {
         sb.append(",\"key\":\"").append(escapeJson(key)).append('"')
         if (longPress) {
             sb.append(",\"long_press\":true")
+        }
+        if (!target.isNullOrBlank()) {
+            sb.append(",\"target\":\"").append(escapeJson(target)).append('"')
         }
         sb.append('}')
         return sb.toString()
@@ -196,5 +200,85 @@ object QuickActionHelpers {
             "fast_forward" -> 90 // KeyEvent.KEYCODE_MEDIA_FAST_FORWARD
             else -> null
         }
+    }
+
+    private val ANDROID_KEYCODE_MAP = mapOf(
+        "DpadUp" to 19,
+        "UpArrow" to 19,
+        "DpadDown" to 20,
+        "DownArrow" to 20,
+        "DpadLeft" to 21,
+        "LeftArrow" to 21,
+        "DpadRight" to 22,
+        "RightArrow" to 22,
+        "DpadCenter" to 23,
+        "Select" to 23,
+        "Return" to 66,
+        "Enter" to 66,
+        "Back" to 4,
+        "Escape" to 111,
+        "Home" to 3,
+        "Recents" to 187,
+        "AppSwitch" to 187,
+        "Menu" to 82,
+        "Settings" to 176,
+        "Search" to 84,
+        "Voice" to 231,
+        "VoiceAssist" to 231,
+        "Assistant" to 219,
+        "VolumeUp" to 24,
+        "VolumeDown" to 25,
+        "VolumeMute" to 164,
+        "Mute" to 164,
+        "ChannelUp" to 166,
+        "ChannelDown" to 167,
+        "MediaPlayPause" to 85,
+        "MediaPlay" to 126,
+        "MediaPause" to 127,
+        "MediaStop" to 86,
+        "MediaRewind" to 89,
+        "MediaFastForward" to 90,
+        "MediaNext" to 87,
+        "MediaPrev" to 88,
+        "MediaPrevious" to 88,
+        "Info" to 165,
+        "Captions" to 175,
+        "Guide" to 172,
+        "TvInput" to 178,
+        "Power" to 26,
+        "WakeUp" to 224,
+        "Sleep" to 223,
+        "Backspace" to 67,
+        "Delete" to 67,
+        "ForwardDelete" to 112,
+        "Space" to 62,
+        "Tab" to 61,
+        "PageUp" to 92,
+        "PageDown" to 93,
+        "Num0" to 7,
+        "0" to 7,
+        "Num1" to 8,
+        "1" to 8,
+        "Num2" to 9,
+        "2" to 9,
+        "Num3" to 10,
+        "3" to 10,
+        "Num4" to 11,
+        "4" to 11,
+        "Num5" to 12,
+        "5" to 12,
+        "Num6" to 13,
+        "6" to 13,
+        "Num7" to 14,
+        "7" to 14,
+        "Num8" to 15,
+        "8" to 15,
+        "Num9" to 16,
+        "9" to 16
+    )
+
+    fun mapKeyNameToAndroidKeyCode(key: String): Int? {
+        return ANDROID_KEYCODE_MAP[key]
+            ?: ANDROID_KEYCODE_MAP.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }?.value
     }
 }

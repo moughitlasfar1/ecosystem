@@ -47,6 +47,10 @@ class RemoteScreen extends StatefulWidget {
   final void Function(int direction)? onControlPhoneVolume;
   final PlatformBridge? platformBridge;
   final bool pcConnected;
+  final bool isTargetConnected;
+  final VoidCallback? onReconnect;
+  final Future<bool> Function(EcosystemMessage msg, {required String target})?
+      onSendMessage;
   final void Function(EcosystemMessage msg)? onSendPcVoiceMessage;
   final int openVoiceSeq;
   final String? target;
@@ -65,6 +69,9 @@ class RemoteScreen extends StatefulWidget {
     this.onControlPhoneVolume,
     this.platformBridge,
     this.pcConnected = false,
+    this.isTargetConnected = true,
+    this.onReconnect,
+    this.onSendMessage,
     this.onSendPcVoiceMessage,
     this.openVoiceSeq = 0,
     this.target,
@@ -331,6 +338,56 @@ class _RemoteScreenState extends State<RemoteScreen> {
     } catch (_) {}
   }
 
+  DateTime? _lastOfflineToastAt;
+
+  void _notifyOfflineAndReconnect(String target) {
+    final now = DateTime.now();
+    if (_lastOfflineToastAt != null &&
+        now.difference(_lastOfflineToastAt!) < const Duration(seconds: 3)) {
+      return;
+    }
+    _lastOfflineToastAt = now;
+    widget.onReconnect?.call();
+    if (!mounted) return;
+    final label = target == 'pc' ? 'PC Hub' : 'Android TV';
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text('Reconnecting to $label…'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+  }
+
+  void _dispatchMessage(EcosystemMessage msg, {String? targetOverride}) {
+    final effectiveTarget = targetOverride ?? (_target == 'pc' ? 'pc' : 'tv');
+    final cb = widget.onSendMessage;
+    if (cb != null) {
+      unawaited(
+        cb(msg, target: effectiveTarget).then((ok) {
+          if (!ok && mounted) {
+            _notifyOfflineAndReconnect(effectiveTarget);
+          }
+        }),
+      );
+      return;
+    }
+    if (widget.wsClient.send(msg)) return;
+    final bridge = widget.platformBridge;
+    if (bridge != null) {
+      unawaited(
+        bridge.sendNativeRemoteMessage(effectiveTarget, msg.toJson()).then((ok) {
+          if (!ok && mounted) {
+            _notifyOfflineAndReconnect(effectiveTarget);
+          }
+        }),
+      );
+    } else {
+      _notifyOfflineAndReconnect(effectiveTarget);
+    }
+  }
+
   void _sendKey(String key, {bool longPress = false}) {
     if (longPress) {
       HapticFeedback.heavyImpact();
@@ -338,8 +395,13 @@ class _RemoteScreenState extends State<RemoteScreen> {
     } else {
       HapticFeedback.lightImpact();
     }
-    widget.wsClient.send(
-      EcosystemMessage.keyAction(widget.deviceId, key, longPress: longPress),
+    _dispatchMessage(
+      EcosystemMessage.keyAction(
+        widget.deviceId,
+        key,
+        longPress: longPress,
+        target: _target == 'pc' ? 'pc' : 'tv',
+      ),
     );
   }
 
@@ -360,7 +422,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
       widget.onControlTvMedia!(action, volume: volume);
       return;
     }
-    widget.wsClient.send(
+    _dispatchMessage(
       EcosystemMessage.mediaControl(
         deviceId: widget.deviceId,
         action: action,
@@ -418,12 +480,13 @@ class _RemoteScreenState extends State<RemoteScreen> {
         widget.onControlPcMedia!(action);
         return;
       }
-      widget.wsClient.send(
+      _dispatchMessage(
         EcosystemMessage.mediaControl(
           deviceId: widget.deviceId,
           action: action,
           target: 'pc',
         ),
+        targetOverride: 'pc',
       );
       return;
     }
@@ -433,12 +496,13 @@ class _RemoteScreenState extends State<RemoteScreen> {
       widget.onControlTvMedia!(action);
       return;
     }
-    widget.wsClient.send(
+    _dispatchMessage(
       EcosystemMessage.mediaControl(
         deviceId: widget.deviceId,
         action: action,
         target: 'tv',
       ),
+      targetOverride: 'tv',
     );
   }
 
@@ -589,7 +653,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
     final clean = raw.trim();
     if (clean.isEmpty) return;
     HapticFeedback.mediumImpact();
-    widget.wsClient.send(
+    _dispatchMessage(
       EcosystemMessage.tvVoiceSearch(
         deviceId: widget.deviceId,
         action: 'submit',
@@ -632,7 +696,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
     }
     HapticFeedback.selectionClick();
     final payload = pressEnter && !raw.endsWith('\n') ? '$raw\n' : raw;
-    widget.wsClient.send(
+    _dispatchMessage(
       EcosystemMessage.textInput(
         widget.deviceId,
         payload,
@@ -695,11 +759,12 @@ class _RemoteScreenState extends State<RemoteScreen> {
 
   void _launchApp(_AppShortcut app) {
     HapticFeedback.mediumImpact();
-    widget.wsClient.send(
+    _dispatchMessage(
       EcosystemMessage.launchApp(
         widget.deviceId,
         app.packageName,
         appName: app.name,
+        target: _target == 'pc' ? 'pc' : 'tv',
       ),
     );
   }
@@ -794,6 +859,49 @@ class _RemoteScreenState extends State<RemoteScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          if (!widget.isTargetConnected) ...[
+            Material(
+              key: const Key('remote_offline_banner'),
+              color: cs.errorContainer,
+              borderRadius: BorderRadius.circular(18),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(18),
+                onTap: () {
+                  HapticFeedback.selectionClick();
+                  widget.onReconnect?.call();
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  child: Row(
+                    children: [
+                      Icon(Icons.wifi_off_rounded,
+                          size: 18, color: cs.onErrorContainer),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '${_target == 'pc' ? 'PC Hub' : 'Android TV'} not connected · Tap to reconnect',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w800,
+                            color: cs.onErrorContainer,
+                          ),
+                        ),
+                      ),
+                      Text(
+                        'Reconnect',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w900,
+                          color: cs.onErrorContainer,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+          ],
           // Favorite TV Apps Strip
           SizedBox(
             height: 44,
@@ -2108,7 +2216,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
                 tooltip: 'Backspace on TV',
                 visualDensity: VisualDensity.compact,
                 icon: Icon(Icons.backspace_outlined, size: 18, color: cs.onSurface),
-                onPressed: () => _sendKey('Delete'),
+                onPressed: () => _sendKey('Backspace'),
               ),
               IconButton(
                 tooltip: 'Close keyboard',
@@ -2267,7 +2375,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
 
   void _flushMouseDeltas() {
     if (_pendingMouseDx.abs() > 0.05 || _pendingMouseDy.abs() > 0.05) {
-      widget.wsClient.send(
+      _dispatchMessage(
         EcosystemMessage.mouseMove(
           widget.deviceId,
           _pendingMouseDx,
@@ -2280,7 +2388,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
     }
     if (_pendingMouseScrollDx.abs() > 0.01 ||
         _pendingMouseScrollDy.abs() > 0.01) {
-      widget.wsClient.send(
+      _dispatchMessage(
         EcosystemMessage.mouseScroll(
           widget.deviceId,
           _pendingMouseScrollDy,
@@ -2310,7 +2418,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
     _mouseFlushTimer?.cancel();
     _mouseFlushTimer = null;
     _flushMouseDeltas();
-    widget.wsClient.send(
+    _dispatchMessage(
       EcosystemMessage.mouseClick(
         widget.deviceId,
         button: button,
@@ -2337,7 +2445,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
 
   void _hideTvCursor() {
     HapticFeedback.selectionClick();
-    widget.wsClient.send(
+    _dispatchMessage(
       EcosystemMessage.remotePointer(
         deviceId: widget.deviceId,
         action: 'mouse_hide',

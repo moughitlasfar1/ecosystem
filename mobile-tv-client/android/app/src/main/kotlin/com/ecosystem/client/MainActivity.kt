@@ -606,6 +606,26 @@ class MainActivity : FlutterActivity() {
                     result.success(EcosystemClipboardService.isCircleRevoked(this, devId))
                 }
 
+                "sendNativeRemoteMessage" -> {
+                    val targetRole = call.argument<String>("targetRole") ?: "pc"
+                    val msgJson = call.argument<String>("messageJson") ?: ""
+                    val ok = if (msgJson.isNotEmpty()) {
+                        EcosystemClipboardService.sendEncryptedMessage(targetRole, msgJson)
+                    } else {
+                        false
+                    }
+                    result.success(ok)
+                }
+
+                "getNativePeerStatus" -> {
+                    result.success(EcosystemClipboardService.getPeerConnectionStatus())
+                }
+
+                "ensureNativePeersConnected" -> {
+                    EcosystemClipboardService.ensureConnectedNow()
+                    result.success(true)
+                }
+
                 else -> result.notImplemented()
             }
         }

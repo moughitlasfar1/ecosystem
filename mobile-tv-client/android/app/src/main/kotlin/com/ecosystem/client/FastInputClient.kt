@@ -19,7 +19,7 @@ class FastInputClient(private val context: Context) {
         const val FAST_INPUT_TCP_PORT = 8905
         private const val CONNECT_TIMEOUT_MS = 400
         private const val DEFAULT_READ_TIMEOUT_MS = 1500
-        private const val RETRY_BACKOFF_MS = 10_000L
+        private const val RETRY_BACKOFF_MS = 5_000L
 
         @JvmStatic
         fun decodeClipGetReply(reply: String?): String? {
@@ -92,15 +92,32 @@ class FastInputClient(private val context: Context) {
         }
     }
 
+    // Dedicated socket for request/reply commands (`clip_get`, `clip_set`, `launch`, `expand_notifications`, `mouse_hide`, etc.)
     private val lock = Any()
     private var socket: Socket? = null
     private var reader: BufferedReader? = null
     private var writer: PrintWriter? = null
     private var lastFailedConnectMs: Long = 0L
 
+    // Separate socket for fire-and-forget commands (`key`, `longpress`, `tap`, `swipe`, `mouse_*`, `text`)
+    private val writeLock = Any()
+    private var writeSocket: Socket? = null
+    private var writeReader: BufferedReader? = null
+    private var writeWriter: PrintWriter? = null
+    private var lastFailedWriteConnectMs: Long = 0L
+
+    private data class ConnTriple(
+        val socket: Socket,
+        val reader: BufferedReader,
+        val writer: PrintWriter
+    )
+
     fun close() {
         synchronized(lock) {
             closeLocked()
+        }
+        synchronized(writeLock) {
+            closeWriteLocked()
         }
     }
 
@@ -113,17 +130,16 @@ class FastInputClient(private val context: Context) {
         writer = null
     }
 
-    private fun ensureConnectedLocked(): Pair<BufferedReader, PrintWriter> {
-        val sock = socket
-        val r = reader
-        val w = writer
-        if (sock != null && !sock.isClosed && r != null && w != null) {
-            return r to w
-        }
-        val now = System.currentTimeMillis()
-        if (lastFailedConnectMs > 0L && now - lastFailedConnectMs < RETRY_BACKOFF_MS) {
-            throw IllegalStateException("FastInputDaemon backoff active")
-        }
+    private fun closeWriteLocked() {
+        try { writeReader?.close() } catch (_: Exception) {}
+        try { writeWriter?.close() } catch (_: Exception) {}
+        try { writeSocket?.close() } catch (_: Exception) {}
+        writeSocket = null
+        writeReader = null
+        writeWriter = null
+    }
+
+    private fun openAuthenticatedConn(): ConnTriple {
         val s = Socket()
         try {
             s.connect(InetSocketAddress("127.0.0.1", FAST_INPUT_TCP_PORT), CONNECT_TIMEOUT_MS)
@@ -140,16 +156,76 @@ class FastInputClient(private val context: Context) {
                     throw SecurityException("FastInputDaemon auth rejected")
                 }
             }
-            lastFailedConnectMs = 0L
-            socket = s
-            reader = br
-            writer = pw
-            return br to pw
+            return ConnTriple(s, br, pw)
         } catch (t: Throwable) {
-            lastFailedConnectMs = System.currentTimeMillis()
             try { s.close() } catch (_: Exception) {}
             throw t
         }
+    }
+
+    private fun ensureConnectedLocked(): Pair<BufferedReader, PrintWriter> {
+        val sock = socket
+        val r = reader
+        val w = writer
+        if (sock != null && !sock.isClosed && r != null && w != null) {
+            return r to w
+        }
+        val now = System.currentTimeMillis()
+        if (lastFailedConnectMs > 0L && now - lastFailedConnectMs < RETRY_BACKOFF_MS) {
+            throw IllegalStateException("FastInputDaemon backoff active")
+        }
+        try {
+            val conn = openAuthenticatedConn()
+            lastFailedConnectMs = 0L
+            socket = conn.socket
+            reader = conn.reader
+            writer = conn.writer
+            return conn.reader to conn.writer
+        } catch (t: Throwable) {
+            lastFailedConnectMs = System.currentTimeMillis()
+            throw t
+        }
+    }
+
+    private fun ensureWriteConnectedLocked(): PrintWriter {
+        val sock = writeSocket
+        val w = writeWriter
+        if (sock != null && !sock.isClosed && w != null) {
+            return w
+        }
+        val now = System.currentTimeMillis()
+        if (lastFailedWriteConnectMs > 0L && now - lastFailedWriteConnectMs < RETRY_BACKOFF_MS) {
+            throw IllegalStateException("FastInputDaemon write backoff active")
+        }
+        try {
+            val conn = openAuthenticatedConn()
+            lastFailedWriteConnectMs = 0L
+            writeSocket = conn.socket
+            writeReader = conn.reader
+            writeWriter = conn.writer
+            return conn.writer
+        } catch (t: Throwable) {
+            lastFailedWriteConnectMs = System.currentTimeMillis()
+            throw t
+        }
+    }
+
+    fun sendCommand(command: String): Boolean {
+        if (command.isBlank()) return false
+        synchronized(writeLock) {
+            for (attempt in 0..1) {
+                try {
+                    val pw = ensureWriteConnectedLocked()
+                    pw.println(command)
+                    if (!pw.checkError()) {
+                        return true
+                    }
+                } catch (_: Exception) {
+                }
+                closeWriteLocked()
+            }
+        }
+        return false
     }
 
     fun request(command: String, readTimeoutMs: Int = DEFAULT_READ_TIMEOUT_MS): String? {
@@ -171,6 +247,76 @@ class FastInputClient(private val context: Context) {
             }
         }
         return null
+    }
+
+    fun sendKey(keycode: Int, longPress: Boolean = false): Boolean {
+        val cmd = if (longPress) "longpress $keycode" else "key $keycode"
+        return sendCommand(cmd)
+    }
+
+    fun sendTap(x: Int, y: Int): Boolean {
+        return sendCommand("tap $x $y")
+    }
+
+    fun sendSwipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int = 220): Boolean {
+        return sendCommand("swipe $x1 $y1 $x2 $y2 ${durationMs.coerceIn(10, 5000)}")
+    }
+
+    fun sendMouseMove(dx: Double, dy: Double): Boolean {
+        val cmd = formatMouseMoveCommand(dx, dy) ?: return false
+        return sendCommand(cmd)
+    }
+
+    fun sendMouseClick(button: String?, state: String?): Boolean {
+        val cmd = formatMouseClickCommand(button, state) ?: return false
+        return sendCommand(cmd)
+    }
+
+    fun sendMouseScroll(dx: Double, dy: Double): Boolean {
+        val cmd = formatMouseScrollCommand(dx, dy) ?: return false
+        return sendCommand(cmd)
+    }
+
+    fun hideMouse(): Boolean {
+        return request("mouse_hide", DEFAULT_READ_TIMEOUT_MS) == "OK"
+    }
+
+    fun injectText(text: String): Boolean {
+        if (text.isEmpty()) return false
+        val submitEnter = text.endsWith("\n")
+        val clean = text.trimEnd('\r', '\n')
+        if (clean.isEmpty()) {
+            return if (submitEnter) sendKey(66) else false
+        }
+        val isSingleLinePrintableAscii = clean.all { it.code in 0x20..0x7E }
+        if (isSingleLinePrintableAscii) {
+            val ok = sendCommand("text $clean")
+            if (ok && submitEnter) {
+                sendKey(66)
+            }
+            return ok
+        }
+        if (!setClipboardText(clean)) {
+            return false
+        }
+        try {
+            Thread.sleep(60L)
+        } catch (_: InterruptedException) {
+        }
+        val pasted = sendKey(279) // KEYCODE_PASTE
+        if (pasted && submitEnter) {
+            sendKey(66)
+        }
+        return pasted
+    }
+
+    fun launchApp(packageName: String): Boolean {
+        if (packageName.isBlank()) return false
+        return request("launch $packageName", 3500) == "OK"
+    }
+
+    fun expandNotifications(): Boolean {
+        return request("expand_notifications", 2500) == "OK"
     }
 
     fun getClipboardText(): String? {

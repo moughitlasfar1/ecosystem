@@ -2535,12 +2535,17 @@ async fn process_envelope_async(
                 }
 
                 EcosystemEvent::TextInput { text, target } => {
-                    if target.as_deref() == Some("tv") {
+                    if target.as_deref() == Some("tv") || target.as_deref() == Some("phone") {
+                        let dev_target = if target.as_deref() == Some("phone") {
+                            DeviceTarget::Phone
+                        } else {
+                            DeviceTarget::Tv
+                        };
                         if text.is_ascii()
-                            && tv_adb_bridge::find_serial_for_target(DeviceTarget::Tv).is_some()
+                            && tv_adb_bridge::find_serial_for_target(dev_target).is_some()
                         {
                             let _ = state.adb_tx.send(DeviceCommand::Text {
-                                target: DeviceTarget::Tv,
+                                target: dev_target,
                                 text,
                             });
                         } else if state.outbound_tx.send(raw_json.to_string()).is_ok() {
@@ -2577,42 +2582,74 @@ async fn process_envelope_async(
                     }
                 }
 
-                EcosystemEvent::KeyAction { key, long_press } => {
-                    if tv_adb_bridge::is_tv_remote_key(&key) {
-                        if let Some(keycode) = tv_adb_bridge::tv_key_to_android_keycode(&key) {
-                            let cmd = if long_press {
-                                DeviceCommand::LongPressKeyCode {
-                                    target: DeviceTarget::Tv,
-                                    code: keycode,
-                                }
-                            } else {
-                                DeviceCommand::KeyCode {
-                                    target: DeviceTarget::Tv,
-                                    code: keycode,
-                                }
-                            };
-                            let _ = state.adb_tx.send(cmd);
+                EcosystemEvent::KeyAction {
+                    key,
+                    long_press,
+                    target,
+                } => {
+                    let route_target = match target.as_deref() {
+                        Some("tv") => Some(DeviceTarget::Tv),
+                        Some("phone") => Some(DeviceTarget::Phone),
+                        Some("pc") => None,
+                        _ if tv_adb_bridge::is_tv_remote_key(&key) => Some(DeviceTarget::Tv),
+                        _ => None,
+                    };
+                    if let Some(dev_target) = route_target {
+                        let has_adb = tv_adb_bridge::find_serial_for_target(dev_target).is_some();
+                        if has_adb {
+                            if let Some(keycode) = tv_adb_bridge::tv_key_to_android_keycode(&key) {
+                                let cmd = if long_press {
+                                    DeviceCommand::LongPressKeyCode {
+                                        target: dev_target,
+                                        code: keycode,
+                                    }
+                                } else {
+                                    DeviceCommand::KeyCode {
+                                        target: dev_target,
+                                        code: keycode,
+                                    }
+                                };
+                                let _ = state.adb_tx.send(cmd);
+                            }
+                        } else {
+                            let _ = state.outbound_tx.send(raw_json.to_string());
                         }
-                        if key.starts_with("Volume")
-                            || key.starts_with("Media")
-                            || key == "DpadCenter"
+                        if dev_target == DeviceTarget::Tv
+                            && (key.starts_with("Volume")
+                                || key.starts_with("Media")
+                                || key == "DpadCenter")
                         {
                             state.tv_media_refresh.notify_one();
                         }
-                        let _ = state.outbound_tx.send(raw_json.to_string());
                     } else {
                         let _ = state.input_tx.send(InputCommand::KeyAction { key });
                     }
                 }
 
-                EcosystemEvent::LaunchApp { package_name, .. } => {
-                    println!("[Ecosystem][TV] Launching app on Android TV: {}", package_name);
-                    let _ = state.adb_tx.send(DeviceCommand::LaunchApp {
-                        target: DeviceTarget::Tv,
-                        package_name,
-                    });
-                    state.tv_media_refresh.notify_one();
-                    let _ = state.outbound_tx.send(raw_json.to_string());
+                EcosystemEvent::LaunchApp {
+                    package_name,
+                    target,
+                    ..
+                } => {
+                    let dev_target = match target.as_deref() {
+                        Some("phone") => DeviceTarget::Phone,
+                        _ => DeviceTarget::Tv,
+                    };
+                    println!(
+                        "[Ecosystem][{:?}] Launching app: {}",
+                        dev_target, package_name
+                    );
+                    if tv_adb_bridge::find_serial_for_target(dev_target).is_some() {
+                        let _ = state.adb_tx.send(DeviceCommand::LaunchApp {
+                            target: dev_target,
+                            package_name,
+                        });
+                    } else {
+                        let _ = state.outbound_tx.send(raw_json.to_string());
+                    }
+                    if dev_target == DeviceTarget::Tv {
+                        state.tv_media_refresh.notify_one();
+                    }
                 }
 
                 EcosystemEvent::NotificationMirror {

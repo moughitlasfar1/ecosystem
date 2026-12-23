@@ -162,6 +162,8 @@ pub enum EcosystemEvent {
         key: String,
         #[serde(default, skip_serializing_if = "is_false")]
         long_press: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
     },
 
     #[serde(rename = "discovery_beacon")]
@@ -285,6 +287,8 @@ pub enum EcosystemEvent {
         package_name: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         app_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
     },
 
     #[serde(rename = "transfer_offer")]
@@ -863,6 +867,57 @@ mod tests {
                 assert_eq!(preset_id.as_deref(), Some("cyber_lime"));
             }
             other => panic!("expected ThemeSync event, got {:?}", other),
+        }
+
+        // Roundtrip KeyAction & LaunchApp with optional target (plus legacy omitted target)
+        let key_env = WireEnvelope::new(
+            "phone-1",
+            EcosystemEvent::KeyAction {
+                key: "Backspace".to_string(),
+                long_press: false,
+                target: Some("tv".to_string()),
+            },
+        );
+        let key_json = serde_json::to_string(&key_env).unwrap();
+        let key_dec: WireEnvelope = serde_json::from_str(&key_json).unwrap();
+        match key_dec.event {
+            EcosystemEvent::KeyAction { key, long_press, target } => {
+                assert_eq!(key, "Backspace");
+                assert!(!long_press);
+                assert_eq!(target.as_deref(), Some("tv"));
+            }
+            other => panic!("expected KeyAction, got {:?}", other),
+        }
+
+        let legacy_key: WireEnvelope = serde_json::from_str(
+            r#"{"type":"key_action","device_id":"phone-1","timestamp":1,"key":"Home"}"#,
+        )
+        .unwrap();
+        match legacy_key.event {
+            EcosystemEvent::KeyAction { key, long_press, target } => {
+                assert_eq!(key, "Home");
+                assert!(!long_press);
+                assert_eq!(target, None);
+            }
+            other => panic!("expected legacy KeyAction, got {:?}", other),
+        }
+
+        let launch_env = WireEnvelope::new(
+            "pc-1",
+            EcosystemEvent::LaunchApp {
+                package_name: "com.google.android.youtube".to_string(),
+                app_name: Some("YouTube".to_string()),
+                target: Some("phone".to_string()),
+            },
+        );
+        let launch_dec: WireEnvelope =
+            serde_json::from_str(&serde_json::to_string(&launch_env).unwrap()).unwrap();
+        match launch_dec.event {
+            EcosystemEvent::LaunchApp { package_name, target, .. } => {
+                assert_eq!(package_name, "com.google.android.youtube");
+                assert_eq!(target.as_deref(), Some("phone"));
+            }
+            other => panic!("expected LaunchApp, got {:?}", other),
         }
     }
 }

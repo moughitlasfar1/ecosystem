@@ -28,6 +28,13 @@ impl DeviceTarget {
             _ => Self::Tv,
         }
     }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Phone => "phone",
+            Self::Tv => "tv",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -116,6 +123,7 @@ pub type TvCommand = DeviceCommand;
 
 static CACHED_DEVICES: OnceLock<Arc<RwLock<Vec<AdbDeviceInfo>>>> = OnceLock::new();
 static KNOWN_ADB_HOSTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+static KNOWN_PHONE_ADB_HOSTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
 pub fn is_valid_tcp_adb_endpoint(serial: &str) -> bool {
     let trimmed = serial.trim();
@@ -192,6 +200,40 @@ pub fn save_known_adb_hosts_to(path: &Path, hosts: &[String]) {
 
 fn known_adb_hosts_store() -> &'static Mutex<Vec<String>> {
     KNOWN_ADB_HOSTS.get_or_init(|| Mutex::new(load_known_adb_hosts_from(&known_adb_hosts_path())))
+}
+
+fn known_phone_adb_hosts_path() -> PathBuf {
+    known_adb_hosts_path()
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("adb_known_phone_hosts.json")
+}
+
+fn known_phone_adb_hosts_store() -> &'static Mutex<Vec<String>> {
+    KNOWN_PHONE_ADB_HOSTS
+        .get_or_init(|| Mutex::new(load_known_adb_hosts_from(&known_phone_adb_hosts_path())))
+}
+
+pub fn record_known_phone_adb_host(serial: &str) {
+    let trimmed = serial.trim();
+    if !is_valid_tcp_adb_endpoint(trimmed) {
+        return;
+    }
+    let store = known_phone_adb_hosts_store();
+    if let Ok(mut guard) = store.lock() {
+        if !guard.iter().any(|h| h == trimmed) {
+            guard.push(trimmed.to_string());
+            save_known_adb_hosts_to(&known_phone_adb_hosts_path(), &guard);
+            println!("[Ecosystem][ADB] Persisted Phone TCP ADB host: {}", trimmed);
+        }
+    }
+}
+
+fn snapshot_known_phone_adb_hosts() -> Vec<String> {
+    known_phone_adb_hosts_store()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
 }
 
 pub fn record_known_adb_host(serial: &str) {
@@ -273,6 +315,113 @@ fn reconnect_missing_tv_adb(
     connected_any
 }
 
+/// Parses `adb mdns services` output for candidate phone wireless ADB endpoints,
+/// excluding known TV IPs and preferring TLS-connect over legacy TCP `:5555`.
+pub fn parse_mdns_phone_endpoints(output: &str, excluded_ips: &[String]) -> Vec<String> {
+    let mut tls_eps = Vec::new();
+    let mut tcp_eps = Vec::new();
+    let mut other_eps = Vec::new();
+
+    for line in output.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(_instance) = parts.next() else {
+            continue;
+        };
+        let Some(service_type) = parts.next() else {
+            continue;
+        };
+        let Some(endpoint) = parts.next() else {
+            continue;
+        };
+        if !is_valid_tcp_adb_endpoint(endpoint) {
+            continue;
+        }
+        let Some(ip) = endpoint.split(':').next() else {
+            continue;
+        };
+        if excluded_ips.iter().any(|ex| ex == ip) {
+            continue;
+        }
+        let ep_owned = endpoint.to_string();
+        if service_type.contains("_adb-tls-connect") {
+            if !tls_eps.contains(&ep_owned) {
+                tls_eps.push(ep_owned);
+            }
+        } else if service_type.contains("_adb._tcp") {
+            if !tcp_eps.contains(&ep_owned) {
+                tcp_eps.push(ep_owned);
+            }
+        } else if !other_eps.contains(&ep_owned) {
+            other_eps.push(ep_owned);
+        }
+    }
+
+    let mut out = tls_eps;
+    for ep in tcp_eps.into_iter().chain(other_eps.into_iter()) {
+        if !out.contains(&ep) {
+            out.push(ep);
+        }
+    }
+    out
+}
+
+fn reconnect_missing_phone_adb(
+    current_devices: &[AdbDeviceInfo],
+    last_attempt: &mut HashMap<String, Instant>,
+) -> bool {
+    if current_devices.iter().any(|d| d.target == "phone") {
+        return false;
+    }
+
+    let mut excluded_ips: Vec<String> = current_devices
+        .iter()
+        .filter(|d| d.target == "tv")
+        .filter_map(|d| d.serial.split(':').next().map(|s| s.to_string()))
+        .collect();
+    for tv_host in snapshot_known_adb_hosts() {
+        if let Some(ip) = tv_host.split(':').next() {
+            if !excluded_ips.iter().any(|ex| ex == ip) {
+                excluded_ips.push(ip.to_string());
+            }
+        }
+    }
+
+    let mut candidates = Vec::new();
+    if let Ok(mdns_out) = Command::new("adb").args(["mdns", "services"]).output() {
+        if mdns_out.status.success() {
+            let stdout = String::from_utf8_lossy(&mdns_out.stdout);
+            candidates.extend(parse_mdns_phone_endpoints(&stdout, &excluded_ips));
+        }
+    }
+    for saved in snapshot_known_phone_adb_hosts() {
+        let Some(ip) = saved.split(':').next() else {
+            continue;
+        };
+        if !excluded_ips.iter().any(|ex| ex == ip) && !candidates.contains(&saved) {
+            candidates.push(saved);
+        }
+    }
+
+    let now = Instant::now();
+    for host in candidates {
+        let key = format!("phone:{}", host);
+        let due = last_attempt
+            .get(&key)
+            .map(|t| now.duration_since(*t) >= Duration::from_secs(20))
+            .unwrap_or(true);
+        if !due {
+            continue;
+        }
+        last_attempt.insert(key, now);
+        if try_adb_connect_blocking(&host) {
+            println!("[Ecosystem][ADB] Auto-reconnected Phone ADB at {}", host);
+            record_known_phone_adb_host(&host);
+            return true;
+        }
+    }
+    false
+}
+
 fn spawn_tv_mdns_browser() {
     let _ = std::thread::Builder::new()
         .name("ecosystem-tv-mdns-browser".to_string())
@@ -303,7 +452,9 @@ fn device_cache() -> &'static Arc<RwLock<Vec<AdbDeviceInfo>>> {
         spawn_tv_mdns_browser();
         let mut initial = query_adb_devices_blocking();
         let mut last_reconnect_attempt: HashMap<String, Instant> = HashMap::new();
-        if reconnect_missing_tv_adb(&initial, &mut last_reconnect_attempt) {
+        let tv_reconnected = reconnect_missing_tv_adb(&initial, &mut last_reconnect_attempt);
+        let phone_reconnected = reconnect_missing_phone_adb(&initial, &mut last_reconnect_attempt);
+        if tv_reconnected || phone_reconnected {
             initial = query_adb_devices_blocking();
         }
         let initial_serials: Vec<String> = initial.iter().map(|d| d.serial.clone()).collect();
@@ -320,7 +471,9 @@ fn device_cache() -> &'static Arc<RwLock<Vec<AdbDeviceInfo>>> {
                 loop {
                     std::thread::sleep(Duration::from_secs(6));
                     let mut next = query_adb_devices_blocking();
-                    if reconnect_missing_tv_adb(&next, &mut last_reconnect_attempt) {
+                    let tv_ok = reconnect_missing_tv_adb(&next, &mut last_reconnect_attempt);
+                    let phone_ok = reconnect_missing_phone_adb(&next, &mut last_reconnect_attempt);
+                    if tv_ok || phone_ok {
                         next = query_adb_devices_blocking();
                     }
                     let now = Instant::now();
@@ -376,7 +529,8 @@ pub fn tv_key_to_android_keycode(key: &str) -> Option<u16> {
         "WakeUp" => Some(224),
         "Camera" => Some(27),
         "Return" => Some(66),
-        "Backspace" => Some(67),
+        "Backspace" | "Delete" => Some(67),
+        "ForwardDelete" => Some(112),
         "Num0" => Some(7),
         "Num1" => Some(8),
         "Num2" => Some(9),
@@ -657,6 +811,8 @@ fn query_adb_devices_blocking() -> Vec<AdbDeviceInfo> {
         let target = classify_adb_target(serial, &model);
         if target == "tv" && is_valid_tcp_adb_endpoint(serial) {
             record_known_adb_host(serial);
+        } else if target == "phone" && is_valid_tcp_adb_endpoint(serial) {
+            record_known_phone_adb_host(serial);
         }
         let (width, height) = if target == "tv" {
             (1920, 1080)
@@ -1774,5 +1930,34 @@ AudioPlaybackMonitor:
                 "192.168.1.246:5555".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn parses_mdns_phone_endpoints_excluding_tv_and_prioritizing_tls() {
+        let sample = "\
+List of discovered mdns services
+adb-7199F5D5DB\t_adb._tcp\t192.168.1.245:5555
+adb-48091FDAS00776-2iTftk\t_adb._tcp\t192.168.1.35:5555
+adb-48091FDAS00776-2iTftk\t_adb-tls-connect._tcp\t192.168.1.35:44183
+adb-48091FDAS00776-2iTftk\t_adb-tls-connect._tcp\t192.168.1.35:44183
+adb-bad\t_adb._tcp\t127.0.0.1:5555
+";
+        let excluded = vec!["192.168.1.245".to_string()];
+        let eps = parse_mdns_phone_endpoints(sample, &excluded);
+        assert_eq!(
+            eps,
+            vec![
+                "192.168.1.35:44183".to_string(),
+                "192.168.1.35:5555".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn maps_delete_and_forward_delete_android_keycodes() {
+        assert_eq!(tv_key_to_android_keycode("Backspace"), Some(67));
+        assert_eq!(tv_key_to_android_keycode("Delete"), Some(67));
+        assert_eq!(tv_key_to_android_keycode("ForwardDelete"), Some(112));
+        assert_eq!(tv_key_to_android_keycode("Return"), Some(66));
     }
 }

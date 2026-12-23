@@ -26,10 +26,12 @@ class EcosystemWsClient {
 
   bool _connected = false;
   int _seq = 0;
+  DateTime? _lastMessageAt;
 
   bool get isConnected => _connected;
   bool get isEncrypted => _secureChannel != null;
   Uri? get currentUri => _targetUri;
+  DateTime? get lastMessageAt => _lastMessageAt;
   Stream<EcosystemMessage> get incoming => _incomingController.stream;
   Stream<bool> get connectionState => _connectionController.stream;
 
@@ -41,6 +43,19 @@ class EcosystemWsClient {
     _manualDisconnect = false;
     _targetUri = uri;
     _reconnectDelaySec = 2;
+    _openSocket(uri);
+  }
+
+  void forceReconnect() {
+    final uri = _targetUri;
+    if (uri == null) return;
+    _manualDisconnect = false;
+    _reconnectDelaySec = 2;
+    _reconnectTimer?.cancel();
+    if (_connected) {
+      _connected = false;
+      if (!_connectionController.isClosed) _connectionController.add(false);
+    }
     _openSocket(uri);
   }
 
@@ -72,6 +87,7 @@ class EcosystemWsClient {
 
       _subscription = channel.stream.listen(
         (raw) {
+          _lastMessageAt = DateTime.now();
           if (!_connected) {
             _connected = true;
             _reconnectDelaySec = 2;
@@ -141,10 +157,11 @@ class EcosystemWsClient {
   }
 
   /// Encrypts and sends an operational or authentication message over the active AEAD channel.
-  void send(EcosystemMessage message) {
+  /// Returns `false` if no authenticated encrypted channel is currently active.
+  bool send(EcosystemMessage message) {
     final ch = _channel;
     final sec = _secureChannel;
-    if (ch == null || sec == null) return;
+    if (ch == null || sec == null) return false;
     _sendChain = _sendChain.then((_) async {
       if (_channel != ch || _secureChannel != sec) return;
       try {
@@ -159,6 +176,7 @@ class EcosystemWsClient {
         _handleDisconnect();
       }
     });
+    return true;
   }
 
   void disconnect() {

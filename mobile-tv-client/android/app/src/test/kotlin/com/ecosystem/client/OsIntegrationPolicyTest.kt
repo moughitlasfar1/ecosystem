@@ -84,6 +84,15 @@ class OsIntegrationPolicyTest {
         assertTrue(keyPayload.contains("\"type\":\"key_action\""))
         assertTrue(keyPayload.contains("\"key\":\"DpadCenter\""))
         assertTrue(keyPayload.contains("\"long_press\":true"))
+        assertTrue(keyPayload.contains("\"target\":\"tv\""))
+
+        assertEquals(67, QuickActionHelpers.mapKeyNameToAndroidKeyCode("Backspace"))
+        assertEquals(67, QuickActionHelpers.mapKeyNameToAndroidKeyCode("Delete"))
+        assertEquals(112, QuickActionHelpers.mapKeyNameToAndroidKeyCode("ForwardDelete"))
+        assertEquals(66, QuickActionHelpers.mapKeyNameToAndroidKeyCode("Return"))
+        assertEquals(23, QuickActionHelpers.mapKeyNameToAndroidKeyCode("DpadCenter"))
+        assertEquals(24, QuickActionHelpers.mapKeyNameToAndroidKeyCode("VolumeUp"))
+        assertEquals(85, QuickActionHelpers.mapKeyNameToAndroidKeyCode("MediaPlayPause"))
 
         val tvVol = QuickActionHelpers.buildTvVolumeMediaStatePayload(
             deviceId = "tv-1",

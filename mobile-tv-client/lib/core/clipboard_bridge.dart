@@ -375,6 +375,39 @@ class PlatformBridge {
     } catch (_) {}
   }
 
+  Future<bool> sendNativeRemoteMessage(
+    String targetRole,
+    Map<String, dynamic> message,
+  ) async {
+    try {
+      return await _channel.invokeMethod<bool>('sendNativeRemoteMessage', {
+            'targetRole': targetRole,
+            'messageJson': jsonEncode(message),
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<Map<String, bool>> getNativePeerStatus() async {
+    try {
+      final raw = await _channel.invokeMethod<Map>('getNativePeerStatus');
+      if (raw == null) return const {};
+      return raw.map(
+        (k, v) => MapEntry(k.toString(), v == true),
+      );
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  Future<void> ensureNativePeersConnected() async {
+    try {
+      await _channel.invokeMethod('ensureNativePeersConnected');
+    } catch (_) {}
+  }
+
   Future<Map<String, dynamic>?> adjustLocalVolume(int direction) async {
     try {
       final raw = await _channel.invokeMethod<Map>(

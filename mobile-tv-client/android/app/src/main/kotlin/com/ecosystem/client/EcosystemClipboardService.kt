@@ -31,8 +31,10 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.StatFs
 import android.util.Base64
+import android.util.DisplayMetrics
 import android.util.Log
 import android.view.KeyEvent
+import android.view.WindowManager
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import okhttp3.OkHttpClient
@@ -47,6 +49,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
@@ -404,7 +407,8 @@ class EcosystemClipboardService : Service() {
                     deviceId = currentDeviceId(context),
                     timestampMs = System.currentTimeMillis(),
                     key = key,
-                    longPress = longPress
+                    longPress = longPress,
+                    target = resolvedTarget
                 )
                 if (svc.sendEncrypted(ws, ch, payload)) return true
             }
@@ -429,6 +433,31 @@ class EcosystemClipboardService : Service() {
             } catch (_: Exception) {
             }
             instance?.reconnectIfDisconnected()
+        }
+
+        fun ensureConnectedNow() {
+            instance?.reconnectIfNotAuthenticated()
+        }
+
+        fun getPeerConnectionStatus(): Map<String, Boolean> {
+            val svc = instance
+            val tvDirect = svc?.peers?.get("tv")?.let { it.connected && it.authenticated } == true
+            val pc = svc?.peers?.get("pc")?.let { it.connected && it.authenticated } == true
+            return mapOf(
+                "tv" to (tvDirect || pc),
+                "pc" to pc,
+                "tvDirect" to tvDirect
+            )
+        }
+
+        fun sendEncryptedMessage(targetRole: String, payloadJson: String): Boolean {
+            val svc = instance ?: return false
+            val resolvedRole = if (targetRole == "tv") "tv" else "pc"
+            val peer = resolveDispatchPeer(svc, resolvedRole) ?: return false
+            val ws = peer.socket ?: return false
+            val ch = peer.channel ?: return false
+            if (!peer.connected || !peer.authenticated) return false
+            return svc.sendEncrypted(ws, ch, payloadJson)
         }
 
         fun sendRawJson(json: String): Boolean {
@@ -560,10 +589,16 @@ class EcosystemClipboardService : Service() {
             peerName: String,
             privateSeedB64: String? = null
         ) {
-            syncIdentity(context, deviceId, privateSeedB64)
             val keyRole = if (role == "tv") "tv" else "pc"
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val prevWsUrl = prefs.getString("${keyRole}_ws_url", null)
+            val prevDeviceId = prefs.getString(KEY_DEVICE_ID, null)
+            val svc = instance
+            val beforePub = svc?.securityStore?.publicKeyBase64()
+
+            syncIdentity(context, deviceId, privateSeedB64)
+            val afterPub = svc?.securityStore?.publicKeyBase64()
+            prefs.edit()
                 .putString(KEY_DEVICE_ID, deviceId)
                 .putString("${keyRole}_ws_url", wsUrl)
                 .putString("${keyRole}_host", host)
@@ -577,7 +612,18 @@ class EcosystemClipboardService : Service() {
             } else {
                 context.startService(intent)
             }
-            instance?.reconnectRole(keyRole)
+
+            val peerState = svc?.peers?.get(keyRole)
+            val alreadyAuthedSameTarget = prevWsUrl == wsUrl &&
+                prevDeviceId == deviceId &&
+                beforePub == afterPub &&
+                peerState != null &&
+                peerState.connected &&
+                peerState.authenticated &&
+                peerState.currentUrl == wsUrl
+            if (!alreadyAuthedSameTarget) {
+                svc?.reconnectRole(keyRole)
+            }
         }
 
         fun getSavedPeer(context: Context, role: String): Map<String, Any>? {
@@ -761,6 +807,9 @@ class EcosystemClipboardService : Service() {
     private val peers = ConcurrentHashMap<String, PeerSocketState>()
     private var localServer: LocalPeerServer? = null
     private lateinit var fastInputClient: FastInputClient
+    private val remoteInputExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "BgRemoteInput").apply { isDaemon = true }
+    }
     private var fastClipPollerThread: Thread? = null
     private var audioPlayer: AudioStreamPlayer? = null
     private var cameraStreamer: ContinuityCameraStreamer? = null
@@ -1030,6 +1079,7 @@ class EcosystemClipboardService : Service() {
         if (::fastInputClient.isInitialized) {
             fastInputClient.close()
         }
+        remoteInputExecutor.shutdownNow()
         clipboardManager.removePrimaryClipChangedListener(clipListener)
         for (state in peers.values) {
             state.retryRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -1089,6 +1139,21 @@ class EcosystemClipboardService : Service() {
         }
     }
 
+    fun reconnectIfNotAuthenticated() {
+        mainHandler.post {
+            val roles = if (isRunningOnTv()) listOf("pc") else listOf("pc", "tv")
+            for (role in roles) {
+                val st = peers[role]
+                if (st == null || (!st.connected && !st.connecting)) {
+                    st?.retryDelayMs = 2000L
+                    connectRole(role)
+                } else if (!st.authenticated && !st.connecting) {
+                    reconnectRole(role)
+                }
+            }
+        }
+    }
+
     fun reconnectRole(role: String) {
         val state = peers.computeIfAbsent(role) { PeerSocketState() }
         state.retryRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -1144,7 +1209,7 @@ class EcosystemClipboardService : Service() {
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                handleInboundMessage(webSocket, state, text)
+                handleInboundMessage(role, webSocket, state, text)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -1320,7 +1385,127 @@ class EcosystemClipboardService : Service() {
         poller.start()
     }
 
-    private fun handleInboundMessage(ws: WebSocket, state: PeerSocketState, raw: String) {
+    private fun isMessageTargetedAtThisDevice(target: String?, allowBlank: Boolean): Boolean {
+        val clean = target?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        val myRole = if (isRunningOnTv()) "tv" else "phone"
+        return clean == myRole || (allowBlank && clean == null)
+    }
+
+    private fun getRealScreenSize(): Pair<Int, Int> {
+        val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        if (wm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val b = wm.maximumWindowMetrics.bounds
+            if (b.width() > 0 && b.height() > 0) {
+                return b.width() to b.height()
+            }
+        }
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        wm?.defaultDisplay?.getRealMetrics(dm)
+        if (dm.widthPixels > 0 && dm.heightPixels > 0) {
+            return dm.widthPixels to dm.heightPixels
+        }
+        val resDm = resources.displayMetrics
+        return resDm.widthPixels.coerceAtLeast(1080) to resDm.heightPixels.coerceAtLeast(1920)
+    }
+
+    private fun dispatchAudioMediaFallback(key: String): Boolean {
+        val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+        when (key) {
+            "VolumeUp" -> {
+                audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                return true
+            }
+            "VolumeDown" -> {
+                audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                return true
+            }
+            "VolumeMute", "Mute" -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_TOGGLE_MUTE, AudioManager.FLAG_SHOW_UI)
+                    return true
+                }
+                return false
+            }
+            "MediaPlayPause" -> {
+                if (!EcosystemNotificationListener.dispatchMediaTransportAction(this, "play_pause")) {
+                    audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+                    audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+                }
+                return true
+            }
+            "MediaPlay" -> {
+                if (!EcosystemNotificationListener.dispatchMediaTransportAction(this, "play")) {
+                    audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY))
+                    audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY))
+                }
+                return true
+            }
+            "MediaPause" -> {
+                if (!EcosystemNotificationListener.dispatchMediaTransportAction(this, "pause")) {
+                    audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE))
+                    audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE))
+                }
+                return true
+            }
+            "MediaStop" -> {
+                if (!EcosystemNotificationListener.dispatchMediaTransportAction(this, "stop")) {
+                    audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_STOP))
+                    audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_STOP))
+                }
+                return true
+            }
+            "MediaNext" -> {
+                if (!EcosystemNotificationListener.dispatchMediaTransportAction(this, "next")) {
+                    audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_NEXT))
+                    audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_NEXT))
+                }
+                return true
+            }
+            "MediaPrev", "MediaPrevious" -> {
+                if (!EcosystemNotificationListener.dispatchMediaTransportAction(this, "previous")) {
+                    audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PREVIOUS))
+                    audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PREVIOUS))
+                }
+                return true
+            }
+            "MediaRewind" -> {
+                if (!EcosystemNotificationListener.dispatchMediaTransportAction(this, "rewind")) {
+                    audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_REWIND))
+                    audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_REWIND))
+                }
+                return true
+            }
+            "MediaFastForward" -> {
+                if (!EcosystemNotificationListener.dispatchMediaTransportAction(this, "fast_forward")) {
+                    audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD))
+                    audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD))
+                }
+                return true
+            }
+            else -> return false
+        }
+    }
+
+    private fun dispatchRemoteKeyOnDevice(key: String, longPress: Boolean = false) {
+        if (key.isBlank()) return
+        if (key == "Notifications") {
+            fastInputClient.expandNotifications()
+            return
+        }
+        val code = QuickActionHelpers.mapKeyNameToAndroidKeyCode(key)
+        if (code != null && fastInputClient.sendKey(code, longPress)) {
+            return
+        }
+        if (dispatchAudioMediaFallback(key)) {
+            return
+        }
+        if (isUniversalControlOptIn(this)) {
+            EcosystemAccessibilityService.instance?.performKey(key)
+        }
+    }
+
+    private fun handleInboundMessage(role: String, ws: WebSocket, state: PeerSocketState, raw: String) {
         try {
             val outer = JSONObject(raw)
             val outerType = outer.optString("type")
@@ -1412,7 +1597,7 @@ class EcosystemClipboardService : Service() {
                     .put("client_nonce", CryptoPrimitives.encodeBase64(cliNonce))
                     .put("proto", JSONObject().put("major", 1).put("minor", 1))
                     .put("caps", JSONArray(myCaps))
-                    .put("app_version", "1.8.0")
+                    .put("app_version", "1.8.1")
                     .toString()
                 ws.send(kex)
 
@@ -1452,14 +1637,26 @@ class EcosystemClipboardService : Service() {
                 "auth_result" -> {
                     state.authenticated = obj.optBoolean("authenticated", false)
                     Log.i("EcosystemBg", "auth_result peer=${state.peerName} ok=${state.authenticated}")
+                    if (!state.authenticated) {
+                        val reason = obj.optString("reason", "unknown")
+                        Log.w("EcosystemBg", "Auth rejected peer=${state.peerName} role=$role reason=$reason")
+                        state.connected = false
+                        state.connecting = false
+                        state.channel = null
+                        state.retryDelayMs = state.retryDelayMs.coerceAtLeast(5_000L)
+                        try { ws.close(1008, "auth_rejected") } catch (_: Exception) {}
+                        refreshStatusNotification()
+                        requestQuickTilesRefresh(this)
+                        EcosystemWidgetProvider.refreshAllWidgets(this)
+                        scheduleReconnect(role, state)
+                        return
+                    }
                     refreshStatusNotification()
                     requestQuickTilesRefresh(this)
                     EcosystemWidgetProvider.refreshAllWidgets(this)
-                    if (state.authenticated) {
-                        sendTelemetrySnapshot()
-                        if (!isRunningOnTv()) {
-                            EcosystemNotificationListener.refreshPhoneMediaSnapshot()
-                        }
+                    sendTelemetrySnapshot()
+                    if (!isRunningOnTv()) {
+                        EcosystemNotificationListener.refreshPhoneMediaSnapshot()
                     }
                 }
 
@@ -1684,36 +1881,98 @@ class EcosystemClipboardService : Service() {
 
                 "remote_pointer" -> {
                     if (!state.authenticated) return
-                    if (!isUniversalControlOptIn(this)) {
-                        EcosystemAccessibilityService.disableActiveService()
-                        return
+                    val target = obj.optString("target", "").ifBlank { null }
+                    if (!isMessageTargetedAtThisDevice(target, allowBlank = false)) return
+                    val act = obj.optString("action", "")
+                    val nx = obj.optDouble("x", 0.5).toFloat().coerceIn(0f, 1f)
+                    val ny = obj.optDouble("y", 0.5).toFloat().coerceIn(0f, 1f)
+                    val nx2 = obj.optDouble("x2", 0.5).toFloat().coerceIn(0f, 1f)
+                    val ny2 = obj.optDouble("y2", 0.5).toFloat().coerceIn(0f, 1f)
+                    val durMs = obj.optLong("duration_ms", 220L).coerceIn(10L, 5000L)
+                    val key = obj.optString("key", "")
+                    val txt = obj.optString("text", "")
+                    remoteInputExecutor.execute {
+                        when (act) {
+                            "tap" -> {
+                                val (w, h) = getRealScreenSize()
+                                val px = (nx * w).toInt().coerceIn(0, (w - 1).coerceAtLeast(0))
+                                val py = (ny * h).toInt().coerceIn(0, (h - 1).coerceAtLeast(0))
+                                if (!fastInputClient.sendTap(px, py) && isUniversalControlOptIn(this)) {
+                                    EcosystemAccessibilityService.instance?.performTap(nx, ny)
+                                }
+                            }
+                            "swipe" -> {
+                                val (w, h) = getRealScreenSize()
+                                val px1 = (nx * w).toInt().coerceIn(0, (w - 1).coerceAtLeast(0))
+                                val py1 = (ny * h).toInt().coerceIn(0, (h - 1).coerceAtLeast(0))
+                                val px2 = (nx2 * w).toInt().coerceIn(0, (w - 1).coerceAtLeast(0))
+                                val py2 = (ny2 * h).toInt().coerceIn(0, (h - 1).coerceAtLeast(0))
+                                if (!fastInputClient.sendSwipe(px1, py1, px2, py2, durMs.toInt()) &&
+                                    isUniversalControlOptIn(this)
+                                ) {
+                                    EcosystemAccessibilityService.instance?.performSwipe(nx, ny, nx2, ny2, durMs)
+                                }
+                            }
+                            "key" -> dispatchRemoteKeyOnDevice(key, longPress = false)
+                            "text" -> {
+                                if (txt.isNotEmpty() &&
+                                    !fastInputClient.injectText(txt) &&
+                                    isUniversalControlOptIn(this)
+                                ) {
+                                    EcosystemAccessibilityService.instance?.inputText(txt)
+                                }
+                            }
+                            "mouse_hide" -> fastInputClient.hideMouse()
+                        }
                     }
-                    val target = obj.optString("target", "")
-                    val myRole = if (isRunningOnTv()) "tv" else "phone"
-                    if (target.isNotEmpty() && target != myRole) return
-                    val svc = EcosystemAccessibilityService.instance ?: return
-                    when (obj.optString("action", "")) {
-                        "tap" -> svc.performTap(
-                            obj.optDouble("x", 0.5).toFloat(),
-                            obj.optDouble("y", 0.5).toFloat()
-                        )
-                        "swipe" -> svc.performSwipe(
-                            obj.optDouble("x", 0.5).toFloat(),
-                            obj.optDouble("y", 0.5).toFloat(),
-                            obj.optDouble("x2", 0.5).toFloat(),
-                            obj.optDouble("y2", 0.5).toFloat(),
-                            obj.optLong("duration_ms", 220L)
-                        )
-                        "key" -> svc.performKey(obj.optString("key", ""))
-                        "text" -> svc.inputText(obj.optString("text", ""))
+                }
+
+                "key_action" -> {
+                    if (!state.authenticated) return
+                    val target = obj.optString("target", "").ifBlank { null }
+                    if (!isMessageTargetedAtThisDevice(target, allowBlank = isRunningOnTv())) return
+                    val key = obj.optString("key", "")
+                    val longPress = obj.optBoolean("long_press", false)
+                    if (key.isNotEmpty()) {
+                        remoteInputExecutor.execute { dispatchRemoteKeyOnDevice(key, longPress) }
                     }
+                }
+
+                "mouse_move" -> {
+                    if (!state.authenticated) return
+                    val target = obj.optString("target", "").ifBlank { null }
+                    if (!isMessageTargetedAtThisDevice(target, allowBlank = false)) return
+                    val dx = obj.optDouble("dx", 0.0)
+                    val dy = obj.optDouble("dy", 0.0)
+                    remoteInputExecutor.execute { fastInputClient.sendMouseMove(dx, dy) }
+                }
+
+                "mouse_click" -> {
+                    if (!state.authenticated) return
+                    val target = obj.optString("target", "").ifBlank { null }
+                    if (!isMessageTargetedAtThisDevice(target, allowBlank = false)) return
+                    val button = obj.optString("button", "left")
+                    val btnState = obj.optString("state", "click")
+                    remoteInputExecutor.execute { fastInputClient.sendMouseClick(button, btnState) }
+                }
+
+                "mouse_scroll" -> {
+                    if (!state.authenticated) return
+                    val target = obj.optString("target", "").ifBlank { null }
+                    if (!isMessageTargetedAtThisDevice(target, allowBlank = false)) return
+                    val dx = obj.optDouble("dx", 0.0)
+                    val dy = obj.optDouble("dy", 0.0)
+                    remoteInputExecutor.execute { fastInputClient.sendMouseScroll(dx, dy) }
                 }
 
                 "media_control" -> {
                     if (!state.authenticated || isRunningOnTv()) return
-                    val target = obj.optString("target", "phone")
-                    if (target.isNotEmpty() && target != "phone") return
+                    val target = obj.optString("target", "phone").ifBlank { "phone" }
+                    if (!isMessageTargetedAtThisDevice(target, allowBlank = true)) return
                     val action = obj.optString("action", "")
+                    if (EcosystemNotificationListener.dispatchMediaTransportAction(this, action)) {
+                        return
+                    }
                     val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
                     val keyCode = QuickActionHelpers.mapMediaControlActionToKeyCode(action)
                     if (keyCode != null) {
@@ -1867,17 +2126,26 @@ class EcosystemClipboardService : Service() {
                 }
 
                 "text_input" -> {
-                    if (!state.authenticated || !isRunningOnTv()) return
+                    if (!state.authenticated) return
+                    val target = obj.optString("target", "").ifBlank { null }
+                    if (!isMessageTargetedAtThisDevice(target, allowBlank = isRunningOnTv())) return
                     val text = obj.optString("text", "")
                     if (text.isNotEmpty()) {
-                        Thread {
-                            localServer?.injectRemoteText(text)
-                        }.start()
+                        remoteInputExecutor.execute {
+                            val srv = localServer
+                            if (isRunningOnTv() && srv != null) {
+                                srv.injectRemoteText(text)
+                            } else {
+                                fastInputClient.injectText(text)
+                            }
+                        }
                     }
                 }
 
                 "launch_app" -> {
                     if (!state.authenticated) return
+                    val target = obj.optString("target", "").ifBlank { null }
+                    if (!isMessageTargetedAtThisDevice(target, allowBlank = true)) return
                     val pkg = obj.optString("package_name", "")
                     if (pkg.isNotEmpty() && pkg.contains('.') &&
                         pkg.all { it.isLetterOrDigit() || it == '.' || it == '_' }
@@ -1886,12 +2154,19 @@ class EcosystemClipboardService : Service() {
                         if (isRunningOnTv() && srv != null) {
                             srv.launchAppOnDevice(pkg)
                         } else {
-                            mainHandler.post {
-                                val launch = packageManager.getLeanbackLaunchIntentForPackage(pkg)
-                                    ?: packageManager.getLaunchIntentForPackage(pkg)
-                                if (launch != null) {
-                                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    startActivity(launch)
+                            remoteInputExecutor.execute {
+                                if (!fastInputClient.launchApp(pkg)) {
+                                    mainHandler.post {
+                                        val launch = packageManager.getLeanbackLaunchIntentForPackage(pkg)
+                                            ?: packageManager.getLaunchIntentForPackage(pkg)
+                                        if (launch != null) {
+                                            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            try {
+                                                startActivity(launch)
+                                            } catch (_: Exception) {
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

@@ -18,6 +18,8 @@ class TouchpadScreen extends StatefulWidget {
   final bool tvConnected;
   final String initialTarget;
   final ValueChanged<String>? onTargetChanged;
+  final Future<bool> Function(EcosystemMessage msg, {required String target})?
+      onSendMessage;
   final bool showKeyboardBar;
   final VoidCallback? onCloseKeyboard;
 
@@ -30,6 +32,7 @@ class TouchpadScreen extends StatefulWidget {
     this.tvConnected = false,
     this.initialTarget = 'pc',
     this.onTargetChanged,
+    this.onSendMessage,
     this.showKeyboardBar = false,
     this.onCloseKeyboard,
   });
@@ -73,6 +76,15 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
 
   String? get _wireTarget => _target == 'tv' ? 'tv' : null;
 
+  void _dispatchMessage(EcosystemMessage msg) {
+    final cb = widget.onSendMessage;
+    if (cb != null) {
+      unawaited(cb(msg, target: _target));
+      return;
+    }
+    _activeClient.send(msg);
+  }
+
   void _setTarget(String next) {
     if (_target == next) return;
     HapticFeedback.selectionClick();
@@ -80,7 +92,7 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
     _flushTimer = null;
     _flushDeltas();
     if (_leftDragLocked) {
-      _activeClient.send(
+      _dispatchMessage(
         EcosystemMessage.mouseClick(
           widget.deviceId,
           button: 'left',
@@ -96,7 +108,7 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
 
   void _hideTvCursor() {
     HapticFeedback.selectionClick();
-    _activeClient.send(
+    _dispatchMessage(
       EcosystemMessage.remotePointer(
         deviceId: widget.deviceId,
         action: 'mouse_hide',
@@ -128,7 +140,7 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
 
   void _flushDeltas() {
     if (_pendingMoveDx.abs() > 0.05 || _pendingMoveDy.abs() > 0.05) {
-      _activeClient.send(
+      _dispatchMessage(
         EcosystemMessage.mouseMove(
           widget.deviceId,
           _pendingMoveDx,
@@ -140,7 +152,7 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
       _pendingMoveDy = 0;
     }
     if (_pendingScrollDx.abs() > 0.01 || _pendingScrollDy.abs() > 0.01) {
-      _activeClient.send(
+      _dispatchMessage(
         EcosystemMessage.mouseScroll(
           widget.deviceId,
           _pendingScrollDy,
@@ -171,7 +183,7 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
     _flushTimer?.cancel();
     _flushTimer = null;
     _flushDeltas();
-    _activeClient.send(
+    _dispatchMessage(
       EcosystemMessage.mouseClick(
         widget.deviceId,
         button: button,
@@ -198,14 +210,20 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
 
   void _sendKey(String key) {
     HapticFeedback.lightImpact();
-    _activeClient.send(EcosystemMessage.keyAction(widget.deviceId, key));
+    _dispatchMessage(
+      EcosystemMessage.keyAction(
+        widget.deviceId,
+        key,
+        target: _wireTarget,
+      ),
+    );
   }
 
   void _submitText() {
     final text = _textController.text;
     if (text.isEmpty) return;
     HapticFeedback.lightImpact();
-    _activeClient.send(
+    _dispatchMessage(
       EcosystemMessage.textInput(
         widget.deviceId,
         text,

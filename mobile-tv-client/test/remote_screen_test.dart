@@ -7,10 +7,13 @@ import 'package:ecosystem_mobile_tv_client/mobile/touchpad_screen.dart';
 
 class _FakeWsClient extends EcosystemWsClient {
   final List<EcosystemMessage> sent = [];
+  bool allowSend = true;
 
   @override
-  void send(EcosystemMessage message) {
+  bool send(EcosystemMessage message) {
+    if (!allowSend) return false;
     sent.add(message);
+    return true;
   }
 }
 
@@ -569,5 +572,55 @@ void main() {
         tester.getRect(find.byKey(const Key('unified_media_player_card')));
     final restoredOkRect = tester.getRect(find.text('OK'));
     expect(restoredCardRect.bottom, lessThan(restoredOkRect.top));
+  });
+
+  testWidgets(
+      'RemoteScreen sends explicit target on keyboard Backspace/OK and shows offline banner with fallback/reconnect',
+      (tester) async {
+    final ws = _FakeWsClient()..allowSend = false;
+    final dispatched = <(EcosystemMessage, String)>[];
+    var reconnectCount = 0;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: RemoteScreen(
+            deviceId: 'phone-test',
+            wsClient: ws,
+            showKeyboardBar: true,
+            isTargetConnected: false,
+            onReconnect: () => reconnectCount++,
+            onSendMessage: (msg, {required String target}) async {
+              dispatched.add((msg, target));
+              return target == 'tv';
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.byKey(const Key('remote_offline_banner')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('remote_offline_banner')));
+    await tester.pump();
+    expect(reconnectCount, 1);
+
+    await tester.ensureVisible(find.byKey(const Key('tv_keyboard_backspace')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('tv_keyboard_backspace')));
+    await tester.pump();
+    expect(dispatched.isNotEmpty, isTrue);
+    expect(dispatched.last.$1.type, 'key_action');
+    expect(dispatched.last.$1.fields['key'], 'Backspace');
+    expect(dispatched.last.$1.fields['target'], 'tv');
+    expect(dispatched.last.$2, 'tv');
+
+    await tester.ensureVisible(find.text('OK'));
+    await tester.pump();
+    await tester.tap(find.text('OK'));
+    await tester.pump();
+    expect(dispatched.last.$1.type, 'key_action');
+    expect(dispatched.last.$1.fields['key'], 'DpadCenter');
+    expect(dispatched.last.$1.fields['target'], 'tv');
   });
 }
