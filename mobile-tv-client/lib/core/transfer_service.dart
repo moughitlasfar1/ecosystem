@@ -460,6 +460,273 @@ class TransferService {
     }
   }
 
+  /// Receives an incoming PC → Phone `transfer_offer { direction: 'download' }` over a
+  /// dedicated authenticated AEAD bulk WebSocket on `:8900`, verifies SHA-256, and hands the
+  /// completed temp file to [onSaveToDownloads] (Android `MediaStore.Downloads`).
+  Future<TransferJob> receiveDownloadOffer({
+    required DiscoveredPeer peer,
+    required String transferId,
+    required String fileName,
+    required int totalBytes,
+    required int chunkSize,
+    required Future<String?> Function(String tempPath, String fileName)
+        onSaveToDownloads,
+  }) async {
+    final existing = _findJob(transferId);
+    if (existing != null) return existing;
+
+    final safeName = fileName.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_').trim();
+    final finalName = safeName.isEmpty ? 'file.bin' : safeName;
+    final tempFile = File('${Directory.systemTemp.path}/eco_dl_$transferId.part');
+    final job = TransferJob(
+      transferId: transferId,
+      filePath: tempFile.path,
+      fileName: finalName,
+      totalBytes: totalBytes,
+      peer: peer,
+      status: TransferJobStatus.active,
+    );
+    jobs.insert(0, job);
+    _emit();
+
+    IOWebSocketChannel? ws;
+    StreamIterator? iterator;
+    IOSink? sink;
+    try {
+      ws = IOWebSocketChannel.connect(
+        peer.wsUri,
+        connectTimeout: const Duration(seconds: 5),
+      );
+      await ws.ready;
+      iterator = StreamIterator(ws.stream);
+
+      EcosystemMessage? chMsg;
+      for (var i = 0; i < 6; i++) {
+        if (!await iterator.moveNext()) {
+          throw StateError('Download socket closed before auth_challenge');
+        }
+        final raw = iterator.current;
+        if (raw is! String) continue;
+        final candidate = EcosystemMessage.fromJson(
+          jsonDecode(raw) as Map<String, dynamic>,
+        );
+        if (candidate.type == 'auth_challenge') {
+          chMsg = candidate;
+          break;
+        }
+        if (candidate.type == 'error') {
+          throw StateError('${candidate.fields['code']}: ${candidate.fields['message']}');
+        }
+      }
+      if (chMsg == null) {
+        throw StateError('Missing auth_challenge on download socket');
+      }
+
+      final srvNonce = base64Decode(chMsg.fields['nonce'] as String);
+      final srvEph = base64Decode(chMsg.fields['ephemeral_pubkey'] as String);
+      final srvPubB64 = chMsg.fields['server_pubkey'] as String;
+      final srvPub = base64Decode(srvPubB64);
+      final srvSig = chMsg.fields['server_signature'] as String;
+
+      final srvProto = ProtocolVersion.tryFromJson(chMsg.fields['proto']);
+      final srvCaps = (chMsg.fields['caps'] as List?)?.cast<String>();
+      final srvHelloHash = (srvProto != null && srvCaps != null)
+          ? await SecureChannelDart.helloCapsHash(srvProto, srvCaps)
+          : null;
+
+      final okSig = await SecureChannelDart.verifyServerHandshake(
+        serverDeviceId: chMsg.deviceId,
+        serverPubKeyB64: srvPubB64,
+        serverNonce: srvNonce,
+        serverEphemeralPub: srvEph,
+        serverSignatureB64: srvSig,
+        serverHelloHash: srvHelloHash,
+      );
+      if (!okSig) throw StateError('Download server handshake signature failed');
+
+      final pinned = await pairing.getPinnedPeerPublicKey(chMsg.deviceId);
+      if (pinned != null && pinned != srvPubB64) {
+        throw StateError('Download server identity key mismatch');
+      }
+
+      const bulkCaps = ['files.v2'];
+      final cliHelloHash = await SecureChannelDart.helloCapsHash(
+        ProtocolVersion.current,
+        bulkCaps,
+      );
+      final (sec, cliEphB64, cliNonceB64) =
+          await SecureChannelDart.establishClientChannel(
+        serverDeviceId: chMsg.deviceId,
+        serverEd25519Pub: srvPub,
+        serverNonce: srvNonce,
+        serverX25519Pub: srvEph,
+        serverHelloHash: srvHelloHash,
+        clientHelloHash: srvHelloHash != null ? cliHelloHash : null,
+      );
+
+      ws.sink.add(
+        EcosystemMessage.keyExchange(
+          deviceId: deviceId,
+          ephemeralPubkey: cliEphB64,
+          clientNonce: cliNonceB64,
+          proto: ProtocolVersion.current,
+          caps: bulkCaps,
+        ).encode(),
+      );
+
+      Future<void> sendEnc(EcosystemMessage msg) async {
+        final (c, ct) = await sec.encryptText(msg.encode());
+        ws!.sink.add(
+          EcosystemMessage.encryptedFrame(
+            deviceId: deviceId,
+            counter: c,
+            ciphertext: ct,
+          ).encode(),
+        );
+      }
+
+      final sig = await pairing.signBytesBase64(sec.channelBinding);
+      await sendEnc(
+        EcosystemMessage.authResponse(deviceId: deviceId, signature: sig),
+      );
+
+      var authenticated = false;
+      final authDeadline = DateTime.now().add(const Duration(seconds: 20));
+      while (!authenticated && DateTime.now().isBefore(authDeadline)) {
+        final rem = authDeadline.difference(DateTime.now());
+        if (!await iterator.moveNext().timeout(rem)) {
+          throw StateError('Download socket closed during authentication');
+        }
+        final raw = iterator.current;
+        if (raw is! String) continue;
+        final outer = EcosystemMessage.fromJson(
+          jsonDecode(raw) as Map<String, dynamic>,
+        );
+        if (outer.type != 'encrypted_frame') continue;
+        final pt = await sec.decryptText(
+          (outer.fields['counter'] as num).toInt(),
+          outer.fields['ciphertext'] as String,
+        );
+        final inner = EcosystemMessage.fromJson(
+          jsonDecode(pt) as Map<String, dynamic>,
+        );
+        if (inner.type == 'auth_result') {
+          if (inner.fields['authenticated'] != true) {
+            throw StateError('Download authentication rejected');
+          }
+          authenticated = true;
+        } else if (inner.type == 'error') {
+          throw StateError('${inner.fields['code']}: ${inner.fields['message']}');
+        }
+      }
+      if (!authenticated) {
+        throw TimeoutException('Timed out authenticating download socket');
+      }
+
+      await sendEnc(
+        EcosystemMessage.transferOpen(
+          deviceId: deviceId,
+          transferId: transferId,
+          direction: 'download',
+          offset: 0,
+        ),
+      );
+
+      sink = tempFile.openWrite();
+      final hashSink = _sha256.newHashSink();
+      String? expectedSha;
+      var receivedDone = false;
+
+      while (!receivedDone && await iterator.moveNext().timeout(const Duration(seconds: 60))) {
+        if (_cancelledIds[transferId] == true) {
+          job.status = TransferJobStatus.cancelled;
+          _emit();
+          return job;
+        }
+        final item = iterator.current;
+        if (item is List<int>) {
+          final frame = item is Uint8List ? item : Uint8List.fromList(item);
+          if (frame.length < 4) continue;
+          final counter = ByteData.sublistView(frame, 0, 4).getUint32(0, Endian.big);
+          final ct = frame.sublist(4);
+          final chunk = await sec.openBytes(counter, ct);
+          sink.add(chunk);
+          hashSink.add(chunk);
+          job.bytesTransferred += chunk.length;
+          _emit();
+        } else if (item is String) {
+          final outer = EcosystemMessage.fromJson(
+            jsonDecode(item) as Map<String, dynamic>,
+          );
+          if (outer.type != 'encrypted_frame') continue;
+          final pt = await sec.decryptText(
+            (outer.fields['counter'] as num).toInt(),
+            outer.fields['ciphertext'] as String,
+          );
+          final msg = EcosystemMessage.fromJson(
+            jsonDecode(pt) as Map<String, dynamic>,
+          );
+          if (msg.type == 'transfer_done' && msg.fields['transfer_id'] == transferId) {
+            expectedSha = msg.fields['sha256'] as String?;
+            receivedDone = true;
+          } else if (msg.type == 'error') {
+            throw StateError('${msg.fields['code']}: ${msg.fields['message']}');
+          }
+        }
+      }
+
+      await sink.flush();
+      await sink.close();
+      sink = null;
+      hashSink.close();
+
+      if (!receivedDone) {
+        throw StateError('Download stream ended before transfer_done');
+      }
+
+      final digest = await hashSink.hash();
+      final actualSha = digest.bytes
+          .map((b) => b.toRadixString(16).padLeft(2, '0'))
+          .join();
+      final zeroSha = '0' * 64;
+      if (expectedSha != null &&
+          expectedSha.isNotEmpty &&
+          expectedSha != zeroSha &&
+          expectedSha.toLowerCase() != actualSha.toLowerCase()) {
+        throw StateError('Download SHA-256 verification failed');
+      }
+
+      final saved = await onSaveToDownloads(tempFile.path, finalName);
+      if (saved == null || saved.isEmpty) {
+        throw StateError('Failed to save file to Downloads/Ecosystem');
+      }
+      job.status = TransferJobStatus.completed;
+      job.bytesTransferred = totalBytes > 0 ? totalBytes : job.bytesTransferred;
+      _emit();
+      return job;
+    } catch (err) {
+      if (job.status != TransferJobStatus.cancelled) {
+        job.status = TransferJobStatus.failed;
+        job.errorMessage = err.toString();
+        _emit();
+      }
+      return job;
+    } finally {
+      try {
+        await sink?.close();
+      } catch (_) {}
+      try {
+        if (await tempFile.exists()) await tempFile.delete();
+      } catch (_) {}
+      try {
+        await iterator?.cancel();
+      } catch (_) {}
+      try {
+        await ws?.sink.close();
+      } catch (_) {}
+    }
+  }
+
   Future<void> dispose() async {
     await _jobsController.close();
   }

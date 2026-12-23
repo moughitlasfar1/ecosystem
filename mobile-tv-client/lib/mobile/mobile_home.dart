@@ -1048,7 +1048,9 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
       }
       if (pinnedKey != null && pinnedKey != srvPubB64) {
         ws.disconnect();
-        _showToast('Security alert: server identity key changed!');
+        _showToast(
+          'Server key changed — remove this device from Trusted Devices and re-pair via QR/PIN',
+        );
         return;
       }
       if (pinnedKey != null) {
@@ -1168,8 +1170,61 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           });
         }
         _showToast('Paired & encrypted link active');
+        final activePeer = isTv ? _tvPeer : _pcPeer;
+        if (activePeer != null) {
+          await widget.platformBridge.configureBackgroundLink(
+            peer: activePeer,
+            deviceId: _deviceId,
+            privateSeedB64: _privateSeed,
+            role: isTv ? 'tv' : 'pc',
+          );
+          await widget.platformBridge.ensureNativePeersConnected();
+        }
       } else if (!accepted && reason != null && reason.isNotEmpty) {
         _showToast('Pairing failed: $reason');
+      }
+    } else if (msg.type == 'clipboard_sync' && !isTv) {
+      final mime = (msg.fields['mime_type'] as String?) ?? 'text/plain';
+      final payload = (msg.fields['payload'] as String?) ?? '';
+      if (!mime.startsWith('image/') && payload.isNotEmpty) {
+        await widget.platformBridge.applyRemoteClipboard(payload);
+      }
+    } else if (msg.type == 'transfer_offer' &&
+        (msg.fields['direction'] as String?) == 'download') {
+      final peer = isTv ? _tvPeer : _pcPeer;
+      final transferId = msg.fields['transfer_id'] as String?;
+      final name = (msg.fields['name'] as String?) ?? 'file.bin';
+      final size = (msg.fields['size'] as num?)?.toInt() ?? 0;
+      final chunkSize = (msg.fields['chunk_size'] as num?)?.toInt() ?? (256 * 1024);
+      final transferSvc = _transferService;
+      if (peer != null &&
+          transferSvc != null &&
+          transferId != null &&
+          transferId.isNotEmpty) {
+        _showToast('Receiving "$name" from ${peer.name}…');
+        unawaited(
+          transferSvc
+              .receiveDownloadOffer(
+                peer: peer,
+                transferId: transferId,
+                fileName: name,
+                totalBytes: size,
+                chunkSize: chunkSize,
+                onSaveToDownloads: (tempPath, finalName) =>
+                    widget.platformBridge.saveFileToDownloads(
+                  sourcePath: tempPath,
+                  fileName: finalName,
+                ),
+              )
+              .then((job) {
+            if (!mounted) return;
+            if (job.status == TransferJobStatus.completed) {
+              _showToast('Saved "$name" to Downloads/Ecosystem');
+            } else if (job.status == TransferJobStatus.failed) {
+              _showToast('Receive failed: ${job.errorMessage ?? 'unknown error'}');
+            }
+          }),
+        );
       }
     } else if (msg.type == 'media_state') {
       final target = (msg.fields['target'] as String?) ?? (isTv ? 'tv' : 'pc');

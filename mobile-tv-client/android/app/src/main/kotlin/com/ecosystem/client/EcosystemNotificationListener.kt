@@ -19,6 +19,8 @@ import android.os.Looper
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import org.json.JSONObject
+import java.security.MessageDigest
+import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -32,6 +34,9 @@ class EcosystemNotificationListener : NotificationListenerService() {
         private const val PREFS = "ecosystem_notif_filter"
         private const val KEY_ALLOWED = "allowed_packages"
         private const val KEY_DENIED = "denied_packages"
+        private const val MAX_SEEN_ENTRIES = 200
+        private const val SAME_CONTENT_THROTTLE_MS = 1_500L
+        private const val SAME_KEY_MIN_INTERVAL_MS = 500L
 
         private val DEFAULT_BLOCKED_KEYWORDS = listOf(
             "bank", "wallet", "pay", "paypal", "revolut", "wise", "monzo", "chase", "wellsfargo",
@@ -169,6 +174,53 @@ class EcosystemNotificationListener : NotificationListenerService() {
     private val watchedControllers = mutableListOf<Pair<MediaController, MediaController.Callback>>()
     @Volatile
     private var lastPhoneMediaSignature: String? = null
+    @Volatile
+    private var sessionConnectedAtMs: Long = 0L
+
+    private val seenLock = Any()
+    private val seenNotificationKeys = object : LinkedHashMap<String, Long>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean {
+            return size > MAX_SEEN_ENTRIES
+        }
+    }
+    private val lastForwardedByKey = object : LinkedHashMap<String, Pair<Long, String>>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, String>>?): Boolean {
+            return size > MAX_SEEN_ENTRIES
+        }
+    }
+
+    private fun notificationContentHash(title: String, body: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("$title\u0000$body".toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }.take(24)
+    }
+
+    private fun extractTitleBody(sbn: StatusBarNotification): Pair<String, String> {
+        val extras = sbn.notification.extras
+        val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim() ?: ""
+        val body = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim()
+            ?: extras?.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim()
+            ?: ""
+        return title to body
+    }
+
+    private fun seedExistingNotifications() {
+        val existing = try {
+            activeNotifications
+        } catch (_: SecurityException) {
+            null
+        } catch (_: Exception) {
+            null
+        } ?: return
+
+        synchronized(seenLock) {
+            for (sbn in existing) {
+                val (title, body) = extractTitleBody(sbn)
+                val hash = notificationContentHash(title, body)
+                seenNotificationKeys["${sbn.key}|${sbn.postTime}|$hash"] = sbn.postTime
+            }
+        }
+    }
 
     private fun isTvUiMode(): Boolean {
         val uiMode = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager ?: return false
@@ -178,11 +230,14 @@ class EcosystemNotificationListener : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         instance = this
+        sessionConnectedAtMs = System.currentTimeMillis()
+        seedExistingNotifications()
         startPhoneMediaWatcher()
     }
 
     override fun onListenerDisconnected() {
         stopPhoneMediaWatcher()
+        sessionConnectedAtMs = 0L
         if (instance === this) instance = null
         super.onListenerDisconnected()
     }
@@ -375,15 +430,29 @@ class EcosystemNotificationListener : NotificationListenerService() {
         if (sbn == null) return
         if (sbn.packageName == packageName) return
         if (sbn.isOngoing) return
+        if ((sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
         if (!isPackageAllowed(this, sbn.packageName)) return
 
-        val extras = sbn.notification.extras
-        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim() ?: ""
-        val body = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim()
-            ?: extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim()
-            ?: ""
+        val cutoff = sessionConnectedAtMs
+        if (cutoff > 0L && sbn.postTime > 0L && sbn.postTime < cutoff) return
 
+        val (title, body) = extractTitleBody(sbn)
         if (title.isEmpty() && body.isEmpty()) return
+
+        val contentHash = notificationContentHash(title, body)
+        val seenKey = "${sbn.key}|${sbn.postTime}|$contentHash"
+        val nowMs = System.currentTimeMillis()
+        synchronized(seenLock) {
+            if (seenNotificationKeys.containsKey(seenKey)) return
+            val prev = lastForwardedByKey[sbn.key]
+            if (prev != null) {
+                val elapsed = nowMs - prev.first
+                if (elapsed < SAME_KEY_MIN_INTERVAL_MS) return
+                if (prev.second == contentHash && elapsed < SAME_CONTENT_THROTTLE_MS) return
+            }
+            seenNotificationKeys[seenKey] = nowMs
+            lastForwardedByKey[sbn.key] = nowMs to contentHash
+        }
 
         // Inspect actions for inline RemoteInput (Quick Reply)
         var canReply = false
@@ -427,6 +496,9 @@ class EcosystemNotificationListener : NotificationListenerService() {
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         if (sbn == null || sbn.packageName == packageName) return
         replyActions.remove(sbn.key)
+        synchronized(seenLock) {
+            lastForwardedByKey.remove(sbn.key)
+        }
         if (!isPackageAllowed(this, sbn.packageName)) return
         val json = JSONObject()
             .put("type", "notification_mirror")

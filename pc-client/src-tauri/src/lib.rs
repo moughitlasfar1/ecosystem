@@ -1500,11 +1500,87 @@ async fn pick_local_file() -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
-async fn send_file_to_device(target: String, file_path: String) -> Result<String, String> {
+async fn send_file_to_device(
+    ctx: State<'_, AppContext>,
+    target: String,
+    file_path: String,
+) -> Result<String, String> {
     let dev = DeviceTarget::from_str(&target);
-    tauri::async_runtime::spawn_blocking(move || tv_adb_bridge::push_file_to_device(dev, &file_path))
-        .await
-        .map_err(|e| format!("File send task error: {}", e))?
+    let preferred_type = match dev {
+        DeviceTarget::Phone => "phone",
+        DeviceTarget::Tv => "tv",
+    };
+
+    // Prefer encrypted `:8900` files.v2 download offer when a paired peer of this type exists
+    // (especially for Phone, where ADB may not be attached on Windows or second phones).
+    if let Ok(peer_id) = ctx
+        .service_state
+        .resolve_session_target(None, Some(preferred_type))
+    {
+        if dev == DeviceTarget::Phone {
+            let path = PathBuf::from(&file_path);
+            let (transfer_id, name, size) = ctx
+                .service_state
+                .transfers
+                .register_outgoing_file(&peer_id, path)?;
+            let env = WireEnvelope::new(
+                ctx.device_id.clone(),
+                EcosystemEvent::TransferOffer {
+                    transfer_id,
+                    name: name.clone(),
+                    size,
+                    chunk_size: crate::transfer::DEFAULT_CHUNK_SIZE,
+                    direction: "download".to_string(),
+                },
+            );
+            let json = serde_json::to_string(&env).map_err(|e| e.to_string())?;
+            let _ = ctx.outbound_tx.send(json);
+            return Ok(format!(
+                "Offering \"{}\" ({} bytes) to Phone over encrypted link…",
+                name, size
+            ));
+        }
+    }
+
+    let path_for_adb = file_path.clone();
+    match tauri::async_runtime::spawn_blocking(move || {
+        tv_adb_bridge::push_file_to_device(dev, &path_for_adb)
+    })
+    .await
+    .map_err(|e| format!("File send task error: {}", e))?
+    {
+        Ok(msg) => Ok(msg),
+        Err(adb_err) => {
+            // If ADB fails for TV and a paired TV peer exists on `:8900`, offer over encrypted link.
+            if let Ok(peer_id) = ctx
+                .service_state
+                .resolve_session_target(None, Some(preferred_type))
+            {
+                let path = PathBuf::from(&file_path);
+                let (transfer_id, name, size) = ctx
+                    .service_state
+                    .transfers
+                    .register_outgoing_file(&peer_id, path)?;
+                let env = WireEnvelope::new(
+                    ctx.device_id.clone(),
+                    EcosystemEvent::TransferOffer {
+                        transfer_id,
+                        name: name.clone(),
+                        size,
+                        chunk_size: crate::transfer::DEFAULT_CHUNK_SIZE,
+                        direction: "download".to_string(),
+                    },
+                );
+                let json = serde_json::to_string(&env).map_err(|e| e.to_string())?;
+                let _ = ctx.outbound_tx.send(json);
+                return Ok(format!(
+                    "Offering \"{}\" ({} bytes) over encrypted link…",
+                    name, size
+                ));
+            }
+            Err(adb_err)
+        }
+    }
 }
 
 #[tauri::command]

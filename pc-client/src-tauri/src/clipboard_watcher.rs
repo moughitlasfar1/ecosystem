@@ -169,6 +169,41 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+/// Normalizes Windows CRLF line endings to LF before hashing so cross-platform
+/// clipboard sync (`Windows <-> Linux/Android`) does not echo back on `\r\n` drift.
+pub fn normalize_text_for_hash(text: &str) -> Cow<'_, str> {
+    if text.contains('\r') {
+        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+pub fn text_content_hash(text: &str) -> String {
+    sha256_hex(normalize_text_for_hash(text).as_bytes())
+}
+
+fn with_clipboard_retry<F>(clipboard: &Arc<Mutex<Option<Clipboard>>>, mut op: F) -> bool
+where
+    F: FnMut(&mut Clipboard) -> Result<(), arboard::Error>,
+{
+    for attempt in 0..3 {
+        if let Ok(mut guard) = clipboard.lock() {
+            if let Some(ref mut cb) = *guard {
+                if op(cb).is_ok() {
+                    return true;
+                }
+            } else {
+                return false;
+            }
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    false
+}
+
 /// Encodes raw RGBA pixels from `arboard::ImageData` into PNG (or downscaled JPEG if PNG is too big).
 /// Returns `(mime_type, base64_payload, sha256_hex)`.
 pub fn encode_rgba_for_clipboard(
@@ -430,7 +465,7 @@ pub fn set_clipboard_text_suppressed(
     last_remote_hash: &Arc<Mutex<Option<String>>>,
     text: &str,
 ) -> bool {
-    let hash = sha256_hex(text.as_bytes());
+    let hash = text_content_hash(text);
     if let Ok(mut last) = last_remote_hash.lock() {
         *last = Some(hash);
     }
@@ -438,12 +473,8 @@ pub fn set_clipboard_text_suppressed(
     if wayland_set_bytes("text/plain;charset=utf-8", text.as_bytes()) {
         return true;
     }
-    if let Ok(mut guard) = clipboard.lock() {
-        if let Some(ref mut cb) = *guard {
-            return cb.set_text(text.to_string()).is_ok();
-        }
-    }
-    false
+    let owned = text.to_string();
+    with_clipboard_retry(clipboard, |cb| cb.set_text(owned.clone()))
 }
 
 /// Clears the local clipboard safely without triggering an echo sync.
@@ -551,21 +582,23 @@ pub fn apply_remote_clipboard(
 
     let hash = declared_hash
         .map(String::from)
-        .unwrap_or_else(|| sha256_hex(payload.as_bytes()));
+        .unwrap_or_else(|| text_content_hash(payload));
+    let normalized_hash = text_content_hash(payload);
     if let Ok(mut last) = last_remote_hash.lock() {
-        *last = Some(hash);
+        *last = Some(if hash == normalized_hash {
+            hash
+        } else {
+            format!("{}|{}", hash, normalized_hash)
+        });
     }
     #[cfg(target_os = "linux")]
     if wayland_set_bytes("text/plain;charset=utf-8", payload.as_bytes()) {
         println!("[Ecosystem] Synced remote text payload to Wayland PC clipboard");
         return;
     }
-    if let Ok(mut guard) = clipboard.lock() {
-        if let Some(ref mut cb) = *guard {
-            if cb.set_text(payload.to_string()).is_ok() {
-                println!("[Ecosystem] Synced remote text payload to PC clipboard");
-            }
-        }
+    let owned = payload.to_string();
+    if with_clipboard_retry(clipboard, |cb| cb.set_text(owned.clone())) {
+        println!("[Ecosystem] Synced remote text payload to PC clipboard");
     }
 }
 
@@ -616,25 +649,30 @@ pub async fn start_clipboard_watcher(
         let (current_text, current_image) = if wayland_snapshot.0.is_some() || wayland_snapshot.1.is_some() {
             wayland_snapshot
         } else {
-            let Ok(mut guard) = clipboard.lock() else {
-                continue;
-            };
-            let Some(ref mut cb) = *guard else {
-                continue;
-            };
-            let text = cb.get_text().ok().filter(|t| !t.is_empty());
-            let image = if text.is_none() {
-                cb.get_image()
-                    .ok()
-                    .map(|img| (img.width, img.height, img.bytes.into_owned()))
-            } else {
-                None
-            };
-            (text, image)
+            let cb_clone = Arc::clone(&clipboard);
+            tokio::task::spawn_blocking(move || {
+                let Ok(mut guard) = cb_clone.lock() else {
+                    return (None, None);
+                };
+                let Some(ref mut cb) = *guard else {
+                    return (None, None);
+                };
+                let text = cb.get_text().ok().filter(|t| !t.is_empty());
+                let image = if text.is_none() {
+                    cb.get_image()
+                        .ok()
+                        .map(|img| (img.width, img.height, img.bytes.into_owned()))
+                } else {
+                    None
+                };
+                (text, image)
+            })
+            .await
+            .unwrap_or((None, None))
         };
 
         if let Some(text) = current_text {
-            let text_hash = sha256_hex(text.as_bytes());
+            let text_hash = text_content_hash(&text);
             if text_hash != last_seen_text_hash {
                 last_seen_text_hash = text_hash.clone();
                 if !is_remote_hash_echo(&last_remote_clipboard, &text_hash) {
@@ -734,5 +772,16 @@ mod tests {
         let remaining = store.list_summaries();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, h_pin);
+    }
+
+    #[test]
+    fn crlf_and_lf_text_share_echo_suppression_hash() {
+        let lf = "line1\nline2\nline3";
+        let crlf = "line1\r\nline2\r\nline3";
+        assert_eq!(text_content_hash(lf), text_content_hash(crlf));
+
+        let last = Arc::new(Mutex::new(Some(text_content_hash(lf))));
+        assert!(is_remote_hash_echo(&last, &text_content_hash(crlf)));
+        assert!(!is_remote_hash_echo(&last, &text_content_hash("different")));
     }
 }

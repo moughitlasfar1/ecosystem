@@ -9,6 +9,7 @@ use arboard::Clipboard;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio_tungstenite::accept_hdr_async_with_config;
@@ -45,7 +46,24 @@ use crate::tv_voice::TvVoiceManager;
 use crate::universal_control::UniversalControlManager;
 
 const MAX_RECENT_NOTIFICATIONS: usize = 25;
+const MAX_SEEN_NOTIFICATIONS: usize = 200;
 const MAX_RECENT_HANDOFFS: usize = 10;
+
+/// Records `key` in a bounded FIFO/LRU-style seen cache.
+/// Returns `true` if `key` is new, `false` if already seen (duplicate).
+pub(crate) fn record_seen_notification(cache: &Mutex<VecDeque<String>>, key: &str) -> bool {
+    let Ok(mut guard) = cache.lock() else {
+        return true;
+    };
+    if guard.iter().any(|existing| existing == key) {
+        return false;
+    }
+    if guard.len() >= MAX_SEEN_NOTIFICATIONS {
+        guard.pop_front();
+    }
+    guard.push_back(key.to_string());
+    true
+}
 /// Maximum WebSocket control/bulk message size (1 MiB, explicitly capped below tungstenite's 64 MiB default).
 pub const MAX_WS_MESSAGE_BYTES: usize = 1024 * 1024;
 /// Maximum concurrent unauthenticated sockets allowed at once.
@@ -209,6 +227,7 @@ pub struct ServiceState {
     pub pre_auth_timeout: Duration,
     pub outbound_tx: broadcast::Sender<String>,
     pub notifications: Mutex<VecDeque<MirroredNotification>>,
+    seen_notifications: Mutex<VecDeque<String>>,
     pub handoffs: Mutex<VecDeque<HandoffItem>>,
     pub peer_telemetry: Mutex<HashMap<String, DeviceTelemetryInfo>>,
     pub low_battery_notified: Mutex<HashSet<String>>,
@@ -322,6 +341,7 @@ impl ServiceState {
             pre_auth_timeout: Duration::from_secs(PRE_AUTH_DEADLINE_SECS),
             outbound_tx,
             notifications: Mutex::new(VecDeque::with_capacity(MAX_RECENT_NOTIFICATIONS)),
+            seen_notifications: Mutex::new(VecDeque::with_capacity(MAX_SEEN_NOTIFICATIONS)),
             handoffs: Mutex::new(VecDeque::with_capacity(MAX_RECENT_HANDOFFS)),
             peer_telemetry: Mutex::new(HashMap::new()),
             low_battery_notified: Mutex::new(HashSet::new()),
@@ -393,6 +413,7 @@ impl ServiceState {
             pre_auth_timeout: Duration::from_secs(PRE_AUTH_DEADLINE_SECS),
             outbound_tx,
             notifications: Mutex::new(VecDeque::with_capacity(MAX_RECENT_NOTIFICATIONS)),
+            seen_notifications: Mutex::new(VecDeque::with_capacity(MAX_SEEN_NOTIFICATIONS)),
             handoffs: Mutex::new(VecDeque::with_capacity(MAX_RECENT_HANDOFFS)),
             peer_telemetry: Mutex::new(HashMap::new()),
             low_battery_notified: Mutex::new(HashSet::new()),
@@ -466,6 +487,7 @@ impl ServiceState {
             pre_auth_timeout: Duration::from_secs(PRE_AUTH_DEADLINE_SECS),
             outbound_tx,
             notifications: Mutex::new(VecDeque::with_capacity(MAX_RECENT_NOTIFICATIONS)),
+            seen_notifications: Mutex::new(VecDeque::with_capacity(MAX_SEEN_NOTIFICATIONS)),
             handoffs: Mutex::new(VecDeque::with_capacity(MAX_RECENT_HANDOFFS)),
             peer_telemetry: Mutex::new(HashMap::new()),
             low_battery_notified: Mutex::new(HashSet::new()),
@@ -1252,6 +1274,7 @@ async fn handle_connection(
                                             match state.transfers.open_bulk_download(&authed_id, transfer_id, offset) {
                                                 Ok((mut file, total_size, chunk_size)) => {
                                                     let ch = auth.channel.as_mut().unwrap();
+                                                    let mut hasher = Sha256::new();
                                                     let mut buf = vec![0u8; chunk_size as usize];
                                                     loop {
                                                         let n = match file.read(&mut buf) {
@@ -1259,6 +1282,7 @@ async fn handle_connection(
                                                             Ok(n) => n,
                                                             Err(_) => break,
                                                         };
+                                                        hasher.update(&buf[..n]);
                                                         let (c, ct) = match ch.seal_bytes(&buf[..n]) {
                                                             Ok(v) => v,
                                                             Err(_) => break,
@@ -1268,20 +1292,13 @@ async fn handle_connection(
                                                         frame.extend_from_slice(&ct);
                                                         ws_write.send(Message::Binary(frame)).await?;
                                                     }
-                                                    // Compute full file SHA-256 and send transfer_done
-                                                    let sha = state
-                                                        .transfers
-                                                        .list_transfers()
-                                                        .into_iter()
-                                                        .find(|t| t.transfer_id == *transfer_id)
-                                                        .and_then(|_| None::<String>);
-                                                    let _ = sha;
+                                                    let sha = hex::encode(hasher.finalize());
                                                     let done = WireEnvelope::new(
                                                         state.device_id.clone(),
                                                         EcosystemEvent::TransferDone {
                                                             transfer_id: transfer_id.clone(),
                                                             total_bytes: total_size,
-                                                            sha256: "0".repeat(64),
+                                                            sha256: sha,
                                                         },
                                                     );
                                                     if let Ok(dj) = serde_json::to_string(&done) {
@@ -2546,26 +2563,50 @@ async fn process_envelope_async(
                     can_reply,
                     reply_label,
                 } => {
-                    if let Ok(mut q) = state.notifications.lock() {
-                        if dismissed {
+                    let mut is_duplicate = false;
+                    if dismissed {
+                        if let Ok(mut q) = state.notifications.lock() {
                             q.retain(|item| item.notification_id != notification_id);
-                        } else {
-                            q.retain(|item| item.notification_id != notification_id);
-                            if q.len() >= MAX_RECENT_NOTIFICATIONS {
-                                q.pop_back();
+                        }
+                    } else {
+                        let content_hash = clipboard_watcher::sha256_hex(
+                            format!("{}\0{}", title, body).as_bytes(),
+                        );
+                        let dedupe_key = format!(
+                            "{}|{}|{}|{}",
+                            source_device_id, notification_id, timestamp, content_hash
+                        );
+                        if !record_seen_notification(&state.seen_notifications, &dedupe_key) {
+                            is_duplicate = true;
+                        } else if let Ok(mut q) = state.notifications.lock() {
+                            if let Some(latest) = q.iter().find(|item| {
+                                item.device_id == source_device_id
+                                    && item.notification_id == notification_id
+                            }) {
+                                if latest.title == title && latest.body == body {
+                                    is_duplicate = true;
+                                }
                             }
-                            q.push_front(MirroredNotification {
-                                notification_id: notification_id.clone(),
-                                device_id: source_device_id.clone(),
-                                package_name,
-                                app_name: app_name.clone(),
-                                title: title.clone(),
-                                body: body.clone(),
-                                category,
-                                timestamp,
-                                can_reply,
-                                reply_label,
-                            });
+                            if !is_duplicate {
+                                q.retain(|item| item.notification_id != notification_id);
+                                if q.len() >= MAX_RECENT_NOTIFICATIONS {
+                                    q.pop_back();
+                                }
+                                q.push_front(MirroredNotification {
+                                    notification_id: notification_id.clone(),
+                                    device_id: source_device_id.clone(),
+                                    package_name,
+                                    app_name: app_name.clone(),
+                                    title: title.clone(),
+                                    body: body.clone(),
+                                    category,
+                                    timestamp,
+                                    can_reply,
+                                    reply_label,
+                                });
+                            }
+                        }
+                        if !is_duplicate {
                             println!("[Ecosystem][Notify] {}: {} - {}", app_name, title, body);
                             if state.native_notify {
                                 desktop_notify::notify_phone_alert(
@@ -2579,7 +2620,9 @@ async fn process_envelope_async(
                             }
                         }
                     }
-                    let _ = state.outbound_tx.send(raw_json.to_string());
+                    if !is_duplicate {
+                        let _ = state.outbound_tx.send(raw_json.to_string());
+                    }
                 }
 
                 EcosystemEvent::HandoffActivity {
@@ -4955,5 +4998,24 @@ mod tests {
         assert_eq!(cached.position_ms, Some(12000));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notification_mirror_dedupes_and_bounds_seen_cache() {
+        let cache = Mutex::new(VecDeque::with_capacity(MAX_SEEN_NOTIFICATIONS));
+        assert!(record_seen_notification(&cache, "phone|k1|100|abc"));
+        // Exact duplicate suppressed
+        assert!(!record_seen_notification(&cache, "phone|k1|100|abc"));
+        // Distinct key accepted
+        assert!(record_seen_notification(&cache, "phone|k2|101|def"));
+
+        for i in 0..260 {
+            let key = format!("phone|k{}|{}|h{}", i, 200 + i, i);
+            let _ = record_seen_notification(&cache, &key);
+        }
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.len(), MAX_SEEN_NOTIFICATIONS);
+        assert!(guard.iter().any(|k| k == "phone|k259|459|h259"));
+        assert!(!guard.iter().any(|k| k == "phone|k1|100|abc"));
     }
 }

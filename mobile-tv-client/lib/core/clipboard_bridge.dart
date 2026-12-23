@@ -250,6 +250,22 @@ class PlatformBridge {
     } catch (_) {}
   }
 
+  Future<String?> saveFileToDownloads({
+    required String sourcePath,
+    required String fileName,
+    String? mimeType,
+  }) async {
+    try {
+      return await _channel.invokeMethod<String>('saveFileToDownloads', {
+        'sourcePath': sourcePath,
+        'fileName': fileName,
+        if (mimeType != null) 'mimeType': mimeType,
+      });
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<bool> startContinuityCamera({String facing = 'back'}) async {
     try {
       return await _channel.invokeMethod<bool>(

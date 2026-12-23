@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.UiModeManager
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -14,12 +15,15 @@ import android.content.res.Configuration
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Base64
+import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -183,10 +187,30 @@ class MainActivity : FlutterActivity() {
 
                 "setClipboardText" -> {
                     val text = call.argument<String>("text") ?: ""
+                    val hash = computeSha256Hex(text)
                     EcosystemClipboardService.lastRemoteText = text
+                    EcosystemClipboardService.lastRemoteHash = hash
+                    EcosystemClipboardService.lastObservedLocalClipHash = hash
+                    lastAutoSyncedClipboardHash = hash
                     val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     clipboard.setPrimaryClip(ClipData.newPlainText("EcosystemSync", text))
                     result.success(true)
+                }
+
+                "saveFileToDownloads" -> {
+                    val sourcePath = call.argument<String>("sourcePath") ?: ""
+                    val rawName = call.argument<String>("fileName") ?: "file.bin"
+                    val declaredMime = call.argument<String>("mimeType")
+                    Thread {
+                        val saved = saveFileToDownloadsDir(sourcePath, rawName, declaredMime)
+                        uiHandler.post {
+                            if (saved != null) {
+                                result.success(saved)
+                            } else {
+                                result.error("SAVE_FAILED", "Could not save file to Downloads/Ecosystem", null)
+                            }
+                        }
+                    }.start()
                 }
 
                 "openNotificationListenerSettings" -> {
@@ -897,5 +921,68 @@ class MainActivity : FlutterActivity() {
             }
         }
         return Pair(name, size)
+    }
+
+    private fun sanitizeDownloadName(raw: String): String {
+        val cleaned = raw.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().trimStart('.')
+        return cleaned.ifEmpty { "file.bin" }.take(180)
+    }
+
+    private fun saveFileToDownloadsDir(
+        sourcePath: String,
+        rawFileName: String,
+        declaredMime: String?
+    ): String? {
+        val src = File(sourcePath)
+        if (!src.isFile) return null
+        val fileName = sanitizeDownloadName(rawFileName)
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        val mime = declaredMime?.takeIf { it.isNotBlank() }
+            ?: if (ext.isNotEmpty()) MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) else null
+            ?: "application/octet-stream"
+
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, mime)
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/Ecosystem")
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: return null
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    src.inputStream().use { input -> input.copyTo(out) }
+                } ?: run {
+                    contentResolver.delete(uri, null, null)
+                    return null
+                }
+                val ready = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                contentResolver.update(uri, ready, null, null)
+                "Downloads/Ecosystem/$fileName"
+            } else {
+                @Suppress("DEPRECATION")
+                val dir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    "Ecosystem"
+                ).apply { mkdirs() }
+                var dest = File(dir, fileName)
+                if (dest.exists()) {
+                    val base = fileName.substringBeforeLast('.', fileName)
+                    val dotExt = if (fileName.contains('.')) ".${fileName.substringAfterLast('.')}" else ""
+                    var idx = 1
+                    while (dest.exists() && idx < 1000) {
+                        dest = File(dir, "${base}_$idx$dotExt")
+                        idx++
+                    }
+                }
+                src.inputStream().use { input ->
+                    FileOutputStream(dest).use { out -> input.copyTo(out) }
+                }
+                dest.absolutePath
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 }

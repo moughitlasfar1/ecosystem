@@ -124,6 +124,75 @@ pub fn evaluate_lan_health(
     }
 }
 
+pub fn evaluate_windows_firewall_output(
+    profile_out: Option<&str>,
+    rules_out: Option<&str>,
+) -> (&'static str, String, Option<String>) {
+    let is_public = profile_out
+        .map(|s| s.to_ascii_lowercase().contains("public"))
+        .unwrap_or(false);
+    let rules_text = rules_out.unwrap_or("");
+    let has_8900 = rules_text.contains("8900");
+    let has_8901 = rules_text.contains("8901");
+    let has_5353 = rules_text.contains("5353");
+
+    let mut missing = Vec::new();
+    if !has_8900 || !has_8901 {
+        missing.push("TCP 8900-8901");
+    }
+    if !has_5353 {
+        missing.push("UDP 5353 (mDNS)");
+    }
+
+    if is_public || !missing.is_empty() {
+        let mut reasons = Vec::new();
+        if is_public {
+            reasons.push("network profile is set to Public".to_string());
+        }
+        if !missing.is_empty() {
+            reasons.push(format!("missing allow rule(s) for {}", missing.join(", ")));
+        }
+        let fix = "Set-NetConnectionProfile -NetworkCategory Private; New-NetFirewallRule -DisplayName 'Ecosystem TCP' -Direction Inbound -Protocol TCP -LocalPort 8900-8901 -Action Allow -Profile Private; New-NetFirewallRule -DisplayName 'Ecosystem mDNS' -Direction Inbound -Protocol UDP -LocalPort 5353 -Action Allow -Profile Private".to_string();
+        return (
+            "warn",
+            format!(
+                "Windows Firewall may block linking/transfers ({}) — run the PowerShell fix as Administrator or use manual IP/QR pairing.",
+                reasons.join(" and ")
+            ),
+            Some(fix),
+        );
+    }
+
+    (
+        "ok",
+        "Windows Firewall is Private and allows TCP 8900/8901 & UDP 5353 (mDNS)".to_string(),
+        None,
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_firewall_status() -> (Option<String>, Option<String>) {
+    let profile_out = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "Get-NetConnectionProfile | Select-Object -ExpandProperty NetworkCategory",
+        ])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+    let rules_out = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "Get-NetFirewallRule -Enabled True -Direction Inbound -Action Allow | Get-NetFirewallPortFilter | Where-Object { $_.LocalPort -match '8900|8901|5353' } | Select-Object -ExpandProperty LocalPort",
+        ])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+    (profile_out, rules_out)
+}
+
 fn read_ufw_status() -> Option<String> {
     if !has_bin("ufw") {
         return None;
@@ -374,11 +443,18 @@ pub fn run_diagnostics(
         },
     });
 
-    // 10. Firewall Ports (8900 / 8901)
-    let ufw_out = read_ufw_status();
-    let fw_out = read_firewalld_ports();
-    let (fw_status, fw_detail, fw_fix) =
-        evaluate_firewall_output(ufw_out.as_deref(), fw_out.as_deref());
+    // 10. Firewall Ports (8900 / 8901 / 5353)
+    #[cfg(target_os = "windows")]
+    let (fw_status, fw_detail, fw_fix) = {
+        let (prof_out, rules_out) = read_windows_firewall_status();
+        evaluate_windows_firewall_output(prof_out.as_deref(), rules_out.as_deref())
+    };
+    #[cfg(not(target_os = "windows"))]
+    let (fw_status, fw_detail, fw_fix) = {
+        let ufw_out = read_ufw_status();
+        let fw_out = read_firewalld_ports();
+        evaluate_firewall_output(ufw_out.as_deref(), fw_out.as_deref())
+    };
     checks.push(DoctorCheck {
         id: "firewall_ports".to_string(),
         name: "Local Firewall (Ports 8900 & 8901)".to_string(),
@@ -466,6 +542,27 @@ mod tests {
         let (st_ok, detail_ok, fix_ok) = evaluate_lan_health(Some("192.168.1.10"), 2, true);
         assert_eq!(st_ok, "ok");
         assert!(detail_ok.contains("192.168.1.10"));
+        assert!(fix_ok.is_none());
+    }
+
+    #[test]
+    fn windows_firewall_evaluator_flags_public_profile_and_missing_ports() {
+        let (st_pub, detail_pub, fix_pub) =
+            evaluate_windows_firewall_output(Some("Public\r\n"), Some("8900\r\n8901\r\n5353\r\n"));
+        assert_eq!(st_pub, "warn");
+        assert!(detail_pub.contains("Public"));
+        assert!(fix_pub.unwrap().contains("Set-NetConnectionProfile"));
+
+        let (st_ports, detail_ports, fix_ports) =
+            evaluate_windows_firewall_output(Some("Private\r\n"), Some(""));
+        assert_eq!(st_ports, "warn");
+        assert!(detail_ports.contains("8900-8901"));
+        assert!(detail_ports.contains("5353"));
+        assert!(fix_ports.unwrap().contains("New-NetFirewallRule"));
+
+        let (st_ok, _, fix_ok) =
+            evaluate_windows_firewall_output(Some("Private\r\n"), Some("8900\r\n8901\r\n5353\r\n"));
+        assert_eq!(st_ok, "ok");
         assert!(fix_ok.is_none());
     }
 }
