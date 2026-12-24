@@ -412,7 +412,7 @@ impl GooglePhotosManager {
 
     pub fn spawn_background_worker(self: &Arc<Self>) {
         let mgr = Arc::clone(self);
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 let batch_paths: Vec<PathBuf> = {

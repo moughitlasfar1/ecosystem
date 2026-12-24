@@ -59,7 +59,7 @@ pub fn start_gallery_ipc_server(
     app: tauri::AppHandle,
     uploader: Arc<GooglePhotosManager>,
 ) {
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         let path = gallery_socket_path();
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -87,7 +87,7 @@ pub fn start_gallery_ipc_server(
             };
             let app_clone = app.clone();
             let uploader_clone = Arc::clone(&uploader);
-            tokio::spawn(async move {
+            tauri::async_runtime::spawn(async move {
                 let (reader_half, mut writer_half) = stream.into_split();
                 let mut reader = TokioBufReader::new(reader_half);
                 let mut line = String::new();

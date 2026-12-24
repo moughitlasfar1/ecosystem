@@ -307,3 +307,44 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running ecosystem-gallery");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageBuffer, Rgb};
+
+    #[test]
+    fn thumb_protocol_serves_thumbnail_and_full_image() {
+        let dir = std::env::temp_dir().join(format!("eco-gal-proto-{}", std::process::id()));
+        let cache = dir.join("cache");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let src = dir.join("sample.png");
+        let img = ImageBuffer::from_pixel(320, 200, Rgb([40u8, 120u8, 200u8]));
+        img.save(&src).unwrap();
+
+        let encoded = url::form_urlencoded::byte_serialize(src.to_string_lossy().as_bytes())
+            .collect::<String>();
+
+        let thumb_uri = format!("thumb://localhost/?path={}&tier=large", encoded);
+        let thumb_resp = handle_thumb_protocol(&cache, &thumb_uri);
+        assert_eq!(thumb_resp.status(), 200);
+        assert_eq!(
+            thumb_resp.headers().get("Content-Type").and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        assert!(!thumb_resp.body().is_empty());
+
+        let full_uri = format!("thumb://localhost/?path={}&full=1", encoded);
+        let full_resp = handle_thumb_protocol(&cache, &full_uri);
+        assert_eq!(full_resp.status(), 200);
+        assert_eq!(
+            full_resp.headers().get("Content-Type").and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+        assert!(full_resp.body().len() >= thumb_resp.body().len());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

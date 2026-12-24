@@ -86,12 +86,18 @@ export interface TrashResult {
   errors: string[];
 }
 
+function thumbOrigin(): string {
+  const isWindows =
+    typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent);
+  return isWindows ? 'http://thumb.localhost' : 'thumb://localhost';
+}
+
 export function thumbUrl(path: string, tier: 'normal' | 'large' = 'large'): string {
-  return `http://thumb.localhost/?path=${encodeURIComponent(path)}&tier=${tier}`;
+  return `${thumbOrigin()}/?path=${encodeURIComponent(path)}&tier=${tier}`;
 }
 
 export function fullImageUrl(path: string): string {
-  return `http://thumb.localhost/?path=${encodeURIComponent(path)}&full=1`;
+  return `${thumbOrigin()}/?path=${encodeURIComponent(path)}&full=1`;
 }
 
 export function formatBytes(bytes: number): string {
