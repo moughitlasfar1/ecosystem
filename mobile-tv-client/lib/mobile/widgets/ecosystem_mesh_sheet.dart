@@ -61,6 +61,7 @@ class EcosystemMeshSheet extends StatefulWidget {
   final Future<void> Function(String scene) onActivateScene;
   final VoidCallback onOpenNotificationSettings;
   final VoidCallback onRequestKeepAlive;
+  final VoidCallback? onOpenSetupChecklist;
 
   const EcosystemMeshSheet({
     super.key,
@@ -107,6 +108,7 @@ class EcosystemMeshSheet extends StatefulWidget {
     required this.onActivateScene,
     required this.onOpenNotificationSettings,
     required this.onRequestKeepAlive,
+    this.onOpenSetupChecklist,
   });
 
   static bool _isPlaceholderFingerprint(String fp) =>
@@ -622,6 +624,43 @@ class _EcosystemMeshSheetState extends State<EcosystemMeshSheet> {
                   },
                 ),
             ],
+          ),
+        ],
+        if (widget.onOpenSetupChecklist != null) ...[
+          const SizedBox(height: 10),
+          Material(
+            color: inner,
+            borderRadius: BorderRadius.circular(18),
+            child: ListTile(
+              key: const Key('mesh_setup_checklist_btn'),
+              dense: true,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(18),
+              ),
+              leading: Icon(Icons.checklist_rounded, color: cs.primary),
+              title: Text(
+                'Setup Checklist',
+                style: TextStyle(
+                  fontWeight: FontWeight.w800,
+                  fontSize: 14,
+                  color: cs.onSurface,
+                ),
+              ),
+              subtitle: Text(
+                'Review pairing & background permissions',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+              ),
+              trailing: Icon(
+                Icons.chevron_right_rounded,
+                color: cs.onSurfaceVariant,
+              ),
+              onTap: () {
+                Navigator.pop(context);
+                widget.onOpenSetupChecklist?.call();
+              },
+            ),
           ),
         ],
       ],

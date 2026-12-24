@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../core/clipboard_bridge.dart';
 import '../core/discovery_service.dart';
 import '../core/l10n.dart';
@@ -11,6 +12,7 @@ import '../core/secure_channel.dart';
 import '../core/theme_manager.dart';
 import '../core/ui_tokens.dart';
 import '../core/ws_client.dart';
+import '../mobile/widgets/setup_checklist_card.dart';
 import 'media_receiver_screen.dart';
 
 /// Minimal 10-foot Android Smart TV UI:
@@ -39,7 +41,9 @@ class TvHomeScreen extends StatefulWidget {
   State<TvHomeScreen> createState() => _TvHomeScreenState();
 }
 
-class _TvHomeScreenState extends State<TvHomeScreen> {
+class _TvHomeScreenState extends State<TvHomeScreen>
+    with WidgetsBindingObserver {
+  static const _tvSetupDismissedKey = 'ecosystem_tv_setup_dismissed_v1';
   final DiscoveryService _discovery = DiscoveryService();
   final PairingService _pairing = PairingService();
   final EcosystemWsClient _wsClient = EcosystemWsClient();
@@ -65,6 +69,10 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
   double _volume = 0.5;
   bool _muted = false;
   bool _autoEnabledUnpairedPairing = false;
+  bool _tvNotifAccessEnabled = false;
+  bool _tvAccessibilityEnabled = false;
+  bool _setupDismissed = false;
+  bool _forceShowSetup = false;
   StreamSubscription? _incomingSub;
   StreamSubscription? _localPeerSub;
   StreamSubscription? _peersSub;
@@ -73,10 +81,42 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _bootstrap();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _controlNodes[_focusedIndex].requestFocus();
     });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_refreshTvPermissions());
+    }
+  }
+
+  Future<void> _refreshTvPermissions() async {
+    final notif = await widget.platformBridge.isNotificationAccessEnabled();
+    final acc = await widget.platformBridge.isAccessibilityEnabled();
+    if (!mounted) return;
+    setState(() {
+      _tvNotifAccessEnabled = notif;
+      _tvAccessibilityEnabled = acc;
+    });
+  }
+
+  Future<void> _dismissTvSetup() async {
+    if (mounted) {
+      setState(() {
+        _setupDismissed = true;
+        _forceShowSetup = false;
+      });
+    }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_tvSetupDismissedKey, true);
+    } catch (_) {}
+    if (mounted) _controlNodes[_focusedIndex].requestFocus();
   }
 
   Future<void> _bootstrap() async {
@@ -87,6 +127,15 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
       deviceId: _deviceId,
       privateSeedB64: _privateSeed,
     );
+    await _refreshTvPermissions();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (mounted) {
+        setState(() {
+          _setupDismissed = prefs.getBool(_tvSetupDismissedKey) ?? false;
+        });
+      }
+    } catch (_) {}
     await _refreshLocalServerInfo();
     _pinPollTimer = Timer.periodic(
       const Duration(seconds: 2),
@@ -554,6 +603,7 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _pinPollTimer?.cancel();
     _incomingSub?.cancel();
     _localPeerSub?.cancel();
@@ -571,7 +621,16 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final isLinked = _authenticated || _phoneActive;
-    final showUnpairedOverlay = !_authenticated && !_phoneActive && _hub == null;
+    final isPaired = _authenticated || _phoneActive || _hub != null;
+    final allTvStepsComplete =
+        isPaired && _tvNotifAccessEnabled && _tvAccessibilityEnabled;
+    final showSetupOverlay = shouldShowTvChecklist(
+      isPaired: isPaired,
+      notifAccessEnabled: _tvNotifAccessEnabled,
+      accessibilityEnabled: _tvAccessibilityEnabled,
+      dismissed: _setupDismissed,
+      forceOpen: _forceShowSetup,
+    );
 
     final status = (_remoteMedia?['status'] as String?) ?? 'stopped';
     final isPlaying = status == 'playing';
@@ -630,6 +689,30 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
                             ],
                           ),
                         ),
+                        if (!allTvStepsComplete && !showSetupOverlay) ...[
+                          const SizedBox(width: 14),
+                          ActionChip(
+                            key: const Key('tv_reopen_setup_btn'),
+                            backgroundColor: cs.surfaceContainerHigh,
+                            side: BorderSide.none,
+                            avatar: Icon(
+                              Icons.checklist_rounded,
+                              size: 18,
+                              color: cs.primary,
+                            ),
+                            label: Text(
+                              'Setup',
+                              style: TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w700,
+                                color: cs.onSurface,
+                              ),
+                            ),
+                            onPressed: () {
+                              setState(() => _forceShowSetup = true);
+                            },
+                          ),
+                        ],
                       ],
                     ),
 
@@ -781,84 +864,25 @@ class _TvHomeScreenState extends State<TvHomeScreen> {
             ),
           ),
 
-          // Minimal centered pairing overlay — ONLY when unpaired/untrusted
-          if (showUnpairedOverlay)
+          // Minimal 3-step setup checklist overlay — ONLY when incomplete
+          if (showSetupOverlay)
             Positioned.fill(
-              child: ColoredBox(
-                color: cs.surface.withValues(alpha: 0.90),
-                child: Center(
-                  child: Container(
-                    width: 480,
-                    padding: const EdgeInsets.all(36),
-                    decoration: BoxDecoration(
-                      color: cs.surfaceContainerHigh,
-                      borderRadius: BorderRadius.circular(32),
-                      border: Border.all(color: cs.cardBorder),
-                    ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          'Pair this TV',
-                          style: TextStyle(
-                            fontSize: 28,
-                            fontWeight: FontWeight.w900,
-                            color: cs.onSurface,
-                          ),
-                        ),
-                        const SizedBox(height: 14),
-                        Text(
-                          _formatPin(_localPin),
-                          style: TextStyle(
-                            fontSize: 52,
-                            fontWeight: FontWeight.w900,
-                            letterSpacing: 6,
-                            fontFeatures: const [FontFeature.tabularFigures()],
-                            color: cs.primary,
-                          ),
-                        ),
-                        if (_localFingerprint.isNotEmpty) ...[
-                          const SizedBox(height: 10),
-                          Text(
-                            'SHA-256 ${middleTruncate(_localFingerprint, maxChars: 18)}',
-                            style: TextStyle(
-                              fontFamily: 'monospace',
-                              fontSize: 16,
-                              color: cs.onSurfaceVariant,
-                            ),
-                          ),
-                        ],
-                        if (_localPairingOpen && _localPairingRemaining > 0) ...[
-                          const SizedBox(height: 6),
-                          Text(
-                            '${_localPairingRemaining}s remaining',
-                            style: TextStyle(
-                              fontSize: 15,
-                              color: cs.onSurfaceVariant,
-                            ),
-                          ),
-                        ],
-                        const SizedBox(height: 22),
-                        FilledButton(
-                          onPressed: _showManualConnectDialog,
-                          child: const Padding(
-                            padding: EdgeInsets.symmetric(
-                              horizontal: 18,
-                              vertical: 12,
-                            ),
-                            child: Text(
-                              'Pair PC by IP/PIN',
-                              style: TextStyle(
-                                fontSize: 18,
-                                fontWeight: FontWeight.w800,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
+              child: TvSetupChecklistOverlay(
+                isPaired: isPaired,
+                notifAccessEnabled: _tvNotifAccessEnabled,
+                accessibilityEnabled: _tvAccessibilityEnabled,
+                pinDisplay: _formatPin(_localPin),
+                fingerprint: _localFingerprint,
+                pairingRemainingSecs: _localPairingRemaining,
+                pairingOpen: _localPairingOpen,
+                onPairByIpPin: _showManualConnectDialog,
+                onOpenNotificationSettings: () {
+                  widget.platformBridge.openNotificationListenerSettings();
+                },
+                onOpenAccessibilitySettings: () {
+                  widget.platformBridge.openAccessibilitySettings();
+                },
+                onDismiss: _dismissTvSetup,
               ),
             ),
         ],

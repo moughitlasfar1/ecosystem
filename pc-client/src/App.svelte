@@ -6,7 +6,13 @@
   import UnifiedMediaCard from './components/UnifiedMediaCard.svelte';
   import ClipboardQuickDrop from './components/ClipboardQuickDrop.svelte';
   import AdvancedDrawer from './components/AdvancedDrawer.svelte';
+  import SetupChecklistCard from './components/SetupChecklistCard.svelte';
   import { middleTruncate } from './lib/format';
+  import {
+    loadPcSetupDismissed,
+    savePcSetupDismissed,
+    shouldShowPcSetupChecklist,
+  } from './lib/onboarding';
   import {
     applyThemeToDocument,
     findPresetById,
@@ -44,6 +50,8 @@
   let drawerOpen = $state(false);
   let dragHovering = $state(false);
   let popoverShortcut = $state('Super+E');
+  let setupDismissed = $state<boolean>(loadPcSetupDismissed());
+  let forceSetupOpen = $state(false);
   let toastText = $state('');
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -104,6 +112,25 @@
   const attentionCount = $derived(
     (status?.pending_pairs?.length ?? 0) + (status?.pending_transfers?.length ?? 0),
   );
+
+  const showSetupChecklist = $derived(
+    shouldShowPcSetupChecklist({
+      hasPairedPeer: (status?.paired_peers?.length ?? 0) > 0,
+      dismissed: setupDismissed,
+      forceOpen: forceSetupOpen,
+    }),
+  );
+
+  function dismissSetupChecklist() {
+    setupDismissed = true;
+    forceSetupOpen = false;
+    savePcSetupDismissed(true);
+  }
+
+  function reopenSetupChecklist() {
+    drawerOpen = false;
+    forceSetupOpen = true;
+  }
 
   function showToast(msg: string) {
     toastText = msg;
@@ -385,6 +412,17 @@
   />
 
   <main class="zones">
+    {#if showSetupChecklist && status}
+      <SetupChecklistCard
+        {status}
+        {popoverShortcut}
+        onDismiss={dismissSetupChecklist}
+        onOpenNetworkDrawer={() => (drawerOpen = true)}
+        onRefresh={refreshAll}
+        onToast={showToast}
+      />
+    {/if}
+
     {#if (status?.pending_transfers?.length ?? 0) > 0}
       {@const prompt = status!.pending_transfers![0]}
       <div class="urgent-bar" role="alert">
@@ -429,6 +467,7 @@
     {themeConfig}
     {themeSyncEnabled}
     onClose={() => (drawerOpen = false)}
+    onOpenSetupChecklist={reopenSetupChecklist}
     onToggleThemeSync={handleToggleThemeSync}
     onChangeThemeMode={handleChangeThemeMode}
     onSelectThemePreset={handleSelectThemePreset}
@@ -462,6 +501,7 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
+    overflow-y: auto;
   }
 
   .urgent-bar {

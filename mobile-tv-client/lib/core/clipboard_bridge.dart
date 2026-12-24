@@ -214,6 +214,35 @@ class PlatformBridge {
     } catch (_) {}
   }
 
+  Future<bool> isIgnoringBatteryOptimizations() async {
+    try {
+      return await _channel
+              .invokeMethod<bool>('isIgnoringBatteryOptimizations') ??
+          true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<bool> isPostNotificationsGranted() async {
+    try {
+      return await _channel.invokeMethod<bool>('isPostNotificationsGranted') ??
+          true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<bool> requestPostNotificationsPermission() async {
+    try {
+      return await _channel
+              .invokeMethod<bool>('requestPostNotificationsPermission') ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Opens the system document picker and stages the selected file in `cacheDir/shared_inbox/`
   /// so Dart's AEAD-encrypted `TransferService` (`files.v2`) can stream it directly over `:8900`.
   Future<Map<String, dynamic>?> pickFileToCache() async {

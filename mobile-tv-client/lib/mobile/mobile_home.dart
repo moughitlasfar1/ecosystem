@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../core/clipboard_bridge.dart';
 import '../core/discovery_service.dart';
 import '../core/l10n.dart';
@@ -20,6 +21,7 @@ import 'sidecar_screen.dart';
 import 'touchpad_screen.dart';
 import 'widgets/ecosystem_mesh_sheet.dart';
 import 'widgets/one_handed_home_sheet.dart';
+import 'widgets/setup_checklist_card.dart';
 
 /// Material 3 Expressive Phone shell powered by ThemeManager & Dynamic Color.
 class MobileHomeScreen extends StatefulWidget {
@@ -99,6 +101,10 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   bool _universalControlOptIn = false;
   bool _accessibilityEnabled = false;
   bool _phoneStateGranted = false;
+  bool _ignoringBatteryOptimizations = true;
+  bool _postNotifGranted = true;
+  bool _setupChecklistDismissed = false;
+  static const _setupDismissedPrefKey = 'ecosystem_phone_setup_dismissed_v1';
   bool _nativePcConnected = false;
   bool _nativeTvConnected = false;
   DateTime? _pausedAt;
@@ -211,12 +217,18 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     }
     final phoneStateOk =
         await widget.platformBridge.isPhoneStatePermissionGranted();
+    final batteryOk =
+        await widget.platformBridge.isIgnoringBatteryOptimizations();
+    final postNotifOk =
+        await widget.platformBridge.isPostNotificationsGranted();
     if (mounted) {
       setState(() {
         _notifAccessEnabled = enabled;
         _universalControlOptIn = ucOptIn;
         _accessibilityEnabled = accEnabled;
         _phoneStateGranted = phoneStateOk;
+        _ignoringBatteryOptimizations = batteryOk;
+        _postNotifGranted = postNotifOk;
       });
     }
     await widget.platformBridge.ensureNativePeersConnected();
@@ -364,6 +376,14 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     }
     _phoneStateGranted =
         await widget.platformBridge.isPhoneStatePermissionGranted();
+    _ignoringBatteryOptimizations =
+        await widget.platformBridge.isIgnoringBatteryOptimizations();
+    _postNotifGranted =
+        await widget.platformBridge.isPostNotificationsGranted();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      _setupChecklistDismissed = prefs.getBool(_setupDismissedPrefKey) ?? false;
+    } catch (_) {}
 
     _peersSub = _discovery.peersStream.listen(_onPeersDiscovered);
     _sharedFilesSub = widget.platformBridge.sharedFilesStream.listen(_onSharedFilesReceived);
@@ -1921,6 +1941,70 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
         onRequestKeepAlive: () {
           widget.platformBridge.requestIgnoreBatteryOptimizations();
         },
+        onOpenSetupChecklist: _openSetupChecklistModal,
+      ),
+    );
+  }
+
+  Future<void> _dismissSetupChecklist() async {
+    if (mounted) setState(() => _setupChecklistDismissed = true);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_setupDismissedPrefKey, true);
+    } catch (_) {}
+  }
+
+  void _openSetupChecklistModal() {
+    showModalBottomSheet(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+          child: PhoneSetupChecklistCard(
+            hasPairedDevice: _pcAuthenticated ||
+                _tvAuthenticated ||
+                _pcPeer != null ||
+                _tvPeer != null,
+            discoveredPeers: _peers,
+            batteryUnrestricted: _ignoringBatteryOptimizations,
+            notificationsGranted: _postNotifGranted,
+            notifAccessEnabled: _notifAccessEnabled,
+            accessibilityEnabled: _accessibilityEnabled,
+            isModal: true,
+            onPairManual: () {
+              Navigator.pop(ctx);
+              _showManualConnectDialog();
+            },
+            onPairPeer: (peer) {
+              Navigator.pop(ctx);
+              unawaited(_connectAndPair(peer));
+            },
+            onRequestBatteryUnrestricted: () {
+              unawaited(
+                widget.platformBridge.requestIgnoreBatteryOptimizations(),
+              );
+            },
+            onRequestNotifications: () async {
+              final ok = await widget.platformBridge
+                  .requestPostNotificationsPermission();
+              if (mounted) setState(() => _postNotifGranted = ok);
+            },
+            onOpenNotificationAccess: () {
+              Navigator.pop(ctx);
+              widget.platformBridge.openNotificationListenerSettings();
+            },
+            onOpenAccessibility: () {
+              Navigator.pop(ctx);
+              widget.platformBridge.openAccessibilitySettings();
+            },
+            onDismiss: () {
+              Navigator.pop(ctx);
+              unawaited(_dismissSetupChecklist());
+            },
+          ),
+        ),
       ),
     );
   }
@@ -2111,7 +2195,58 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                             ],
                           ),
                         ),
-                        const Spacer(),
+                        if (shouldShowPhoneChecklist(
+                          hasPairedDevice: _pcAuthenticated ||
+                              _tvAuthenticated ||
+                              _pcPeer != null ||
+                              _tvPeer != null,
+                          batteryUnrestricted: _ignoringBatteryOptimizations,
+                          notificationsGranted: _postNotifGranted,
+                          dismissed: _setupChecklistDismissed,
+                        )) ...[
+                          Flexible(
+                            child: SingleChildScrollView(
+                              padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+                              child: PhoneSetupChecklistCard(
+                                hasPairedDevice: _pcAuthenticated ||
+                                    _tvAuthenticated ||
+                                    _pcPeer != null ||
+                                    _tvPeer != null,
+                                discoveredPeers: _peers,
+                                batteryUnrestricted:
+                                    _ignoringBatteryOptimizations,
+                                notificationsGranted: _postNotifGranted,
+                                notifAccessEnabled: _notifAccessEnabled,
+                                accessibilityEnabled: _accessibilityEnabled,
+                                onPairManual: _showManualConnectDialog,
+                                onPairPeer: (peer) =>
+                                    unawaited(_connectAndPair(peer)),
+                                onRequestBatteryUnrestricted: () => unawaited(
+                                  widget.platformBridge
+                                      .requestIgnoreBatteryOptimizations(),
+                                ),
+                                onRequestNotifications: () async {
+                                  final ok = await widget.platformBridge
+                                      .requestPostNotificationsPermission();
+                                  if (mounted) {
+                                    setState(() => _postNotifGranted = ok);
+                                  }
+                                },
+                                onOpenNotificationAccess: () {
+                                  widget.platformBridge
+                                      .openNotificationListenerSettings();
+                                },
+                                onOpenAccessibility: () {
+                                  widget.platformBridge
+                                      .openAccessibilitySettings();
+                                },
+                                onDismiss: () =>
+                                    unawaited(_dismissSetupChecklist()),
+                              ),
+                            ),
+                          ),
+                        ] else
+                          const Spacer(),
                         if (_voiceStatus == 'listening') ...[
                           Padding(
                             padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),

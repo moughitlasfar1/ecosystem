@@ -21,6 +21,7 @@
     themeConfig,
     themeSyncEnabled,
     onClose,
+    onOpenSetupChecklist,
     onToggleThemeSync,
     onChangeThemeMode,
     onSelectThemePreset,
@@ -34,6 +35,7 @@
     themeConfig: ThemeConfig;
     themeSyncEnabled: boolean;
     onClose: () => void;
+    onOpenSetupChecklist?: () => void;
     onToggleThemeSync: (enabled: boolean) => void;
     onChangeThemeMode: (mode: ThemeMode) => void;
     onSelectThemePreset: (preset: ThemePreset) => void;
@@ -294,6 +296,11 @@
             {status?.pairing_open ? 'Close Pairing' : 'Pair Device'}
           </button>
         </div>
+        {#if onOpenSetupChecklist}
+          <button type="button" class="btn-soft" style="width:100%;" onclick={onOpenSetupChecklist}>
+            Setup Checklist
+          </button>
+        {/if}
       </div>
 
       {#if (status?.pending_pairs?.length ?? 0) > 0}

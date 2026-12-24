@@ -78,6 +78,7 @@ class MainActivity : FlutterActivity() {
     private var pendingCameraFacing: String = "back"
     private var pendingMicResult: MethodChannel.Result? = null
     private var pendingVoiceResult: MethodChannel.Result? = null
+    private var pendingPostNotifResult: MethodChannel.Result? = null
     private var pendingPhoneStateResult: MethodChannel.Result? = null
     private var pendingVoiceSessionId: String = ""
     private var pendingVoiceLanguage: String? = null
@@ -214,10 +215,22 @@ class MainActivity : FlutterActivity() {
                 }
 
                 "openNotificationListenerSettings" -> {
-                    val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
-                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    startActivity(intent)
-                    result.success(true)
+                    try {
+                        val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        startActivity(intent)
+                        result.success(true)
+                    } catch (_: Exception) {
+                        try {
+                            startActivity(
+                                Intent(Settings.ACTION_SETTINGS).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                            )
+                        } catch (_: Exception) {
+                        }
+                        result.success(false)
+                    }
                 }
 
                 "isNotificationAccessEnabled" -> {
@@ -226,6 +239,48 @@ class MainActivity : FlutterActivity() {
                         "enabled_notification_listeners"
                     ) ?: ""
                     result.success(enabled.contains(packageName))
+                }
+
+                "isIgnoringBatteryOptimizations" -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                        result.success(pm.isIgnoringBatteryOptimizations(packageName))
+                    } else {
+                        result.success(true)
+                    }
+                }
+
+                "isPostNotificationsGranted" -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        val granted = ContextCompat.checkSelfPermission(
+                            this,
+                            Manifest.permission.POST_NOTIFICATIONS
+                        ) == PackageManager.PERMISSION_GRANTED
+                        result.success(granted)
+                    } else {
+                        result.success(true)
+                    }
+                }
+
+                "requestPostNotificationsPermission" -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        val granted = ContextCompat.checkSelfPermission(
+                            this,
+                            Manifest.permission.POST_NOTIFICATIONS
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (granted) {
+                            result.success(true)
+                        } else {
+                            pendingPostNotifResult = result
+                            ActivityCompat.requestPermissions(
+                                this,
+                                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                                8906
+                            )
+                        }
+                    } else {
+                        result.success(true)
+                    }
                 }
 
                 "setNotificationPackageAllowed" -> {
@@ -548,12 +603,24 @@ class MainActivity : FlutterActivity() {
                 }
 
                 "openAccessibilitySettings" -> {
-                    startActivity(
-                        Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    try {
+                        startActivity(
+                            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                        )
+                        result.success(true)
+                    } catch (_: Exception) {
+                        try {
+                            startActivity(
+                                Intent(Settings.ACTION_SETTINGS).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                            )
+                        } catch (_: Exception) {
                         }
-                    )
-                    result.success(true)
+                        result.success(false)
+                    }
                 }
 
                 "stageStorageFile" -> {
@@ -801,6 +868,12 @@ class MainActivity : FlutterActivity() {
         } else if (requestCode == 8905) {
             val cb = pendingPhoneStateResult
             pendingPhoneStateResult = null
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED
+            cb?.success(granted)
+        } else if (requestCode == 8906) {
+            val cb = pendingPostNotifResult
+            pendingPostNotifResult = null
             val granted = grantResults.isNotEmpty() &&
                 grantResults[0] == PackageManager.PERMISSION_GRANTED
             cb?.success(granted)
