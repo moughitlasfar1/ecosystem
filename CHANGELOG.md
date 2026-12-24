@@ -2,6 +2,24 @@
 
 All notable changes to Ecosystem are documented in this file.
 
+## [1.9.0] - 2026-12-24
+
+### Desk Companion, Ecosystem Gallery & Cross-Device Reliability Fixes
+- **WinDock-Style Desk Companion (`pc-client`, `mobile-tv-client`, `proto/`):**
+  - Reuses Ecosystem's existing mDNS discovery and mutual-auth `Ed25519` + `X25519` + `ChaCha20-Poly1305` channel (`:8900`) — zero Node.js server, WebView, UDP broadcast, or PIN server.
+  - Added modular Rust `input_engine.rs` (240 Hz rate limit with `MouseMove` coalescing, 500 ms heartbeat, 2 s idle auto-release, and French AZERTY-safe UTF-8 clipboard paste injection with snapshot restore).
+  - Added `desk_companion.rs` with `.desktop` app enumeration/launch (strict PNG-only resized icons ≤ 48×48, ≤ 12 KiB/icon, ≤ 384 KiB response cap), `spectacle` screenshot/recording with `SIGINT` graceful stop on disconnect/exit, KDE power actions (`qdbus6` / `loginctl` / `systemctl`), and PNG/SVG signature injection.
+  - Added native Flutter `DeskCompanionScreen` (Material 3 Expressive, reorderable app dock grid, quick controls drawer, touchpad, keyboard, and signature pad).
+- **Native Linux Ecosystem Gallery (`ecosystem-gallery/`, Rust + Tauri v2 + Svelte 5):**
+  - Gallery 3.3 style UI with left sidebar (`Library`, `Favorites`, `Recents`, `Screenshots`, `Animated`, `Folders`, mounted Linux `Drives` with live free space, `Duplicates`, `Settings`), top pill header (`< >`, `Years | Months | Days | All Photos`, `Grid | List | Folders`, `− / +` zoom, search), Light + 12 dark themes, 17 accent colors, and zero `backdrop-filter`/blur for `nouveau` + Mesa.
+  - Parallel `walkdir` + `rayon` scanning (`JPG/PNG/GIF/WEBP/BMP/SVG`), Freedesktop thumbnail cache (`~/.cache/thumbnails/{normal,large}` via `thumb://`), safe Trash deletion + Undo, SQLite WAL index, two-stage exact duplicate cleaner (`size → 64 KB xxh3 → full xxh3`) + optional perceptual `dHash64`, and inline `Keep` / `Remove` cleanup UI.
+  - Unix Domain Socket IPC bridge (`/run/user/$UID/ecosystem-gallery.sock`, `0600`) with `pc-client` for `C` cast to Android TV, `Ctrl+C` clipboard sync, and live theme sync, plus Google Photos OAuth 2.0 loopback PKCE auto-uploader (`photoslibrary.appendonly`) with KWallet/Secret Service keyring storage.
+- **Cross-Device Sync & PC Hub Fixes:**
+  - Notifications: `sessionConnectedAtMs` connect cutoff, `activeNotifications` seeding, `FLAG_GROUP_SUMMARY` filter, per-key throttling, and bounded 200-entry dedupe caches on both Android and PC Hub.
+  - Pairing/Discovery: filtered virtual/loopback/link-local/IPv6 adapters in `discovery.rs` (`local_ip_address::list_afinet_netifas()` + `.enable_addr_auto()`), added Windows Firewall/Public-profile `doctor.rs` check with PowerShell fix command, and added actionable key-changed toast + immediate background reconnect after pairing.
+  - PC → Phone File Transfer: switched `send_file_to_device` to encrypted `:8900` `files.v2` `download` offers with real SHA-256 verification, Android `MediaStore.Downloads` save bridge, throttled `TransferProgress` updates, `TransferState::Completed`/`Failed`, and `Clear finished` UI.
+  - Clipboard & File Picker: CRLF/LF normalized hashing + `OpenClipboard` retry + `spawn_blocking` reads in `clipboard_watcher.rs`, foreground hash echo suppression in `MainActivity.kt`, direct Dart `clipboard_sync` handling, and `tauri-plugin-dialog` (`rfd`) with `kdialog` / `zenity` / `ashpd` (3 s timeout) fallbacks.
+
 ## [1.8.1] - 2026-12-08
 
 ### End-to-End Phone Remote Control & WebSocket Reliability Audit Fixes

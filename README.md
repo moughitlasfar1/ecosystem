@@ -1,9 +1,11 @@
-# Ecosystem Workspace (`v1.8.1`)
+# Ecosystem Workspace (`v1.9.0`)
 
 A unified multi-platform LAN continuity suite connecting **Linux / Windows PC Hub**, **Android Phone**, and **Android TV** over zero-config mDNS (`_ecosystem._tcp.local.`), mutual-auth Ed25519 + X25519 + ChaCha20-Poly1305 AEAD WebSockets (`:8900`), and Bearer-authenticated HTTP media & guest services (`:8901`).
 
 ## Key Capabilities
 
+- **WinDock-Style Desk Companion (`pc-client`, `mobile-tv-client`):** Native Flutter landscape-friendly Desk Companion (app dock grid, touchpad, French AZERTY-safe keyboard, signature pad, quick controls drawer) running directly over Ecosystem's mutual-auth `Ed25519` + `X25519` + `ChaCha20-Poly1305` channel (`:8900`), with KDE Plasma Wayland `spectacle` screenshot/recording (`SIGINT` cleanup) and PNG-only app icons.
+- **Native Linux Ecosystem Gallery (`ecosystem-gallery/`):** Lightweight Rust + Tauri v2 + Svelte 5 gallery matching Gallery 3.3 style (mounted Linux drives sidebar, Light + 12 dark themes & 17 accents, zero-blur rendering for `nouveau`, `Years/Months/Days/All Photos`, Freedesktop thumbnails, inline duplicate cleaner with Trash undo, `C` cast to TV / `Ctrl+C` clipboard IPC bridge with `pc-client`, and Google Photos OAuth 2.0 auto-uploader backed by OS keyring).
 - **PC Desktop Companion Widget (`Ctrl+Shift+E`):** Floating, draggable translucent widget window (`DesktopWidget.svelte`) showing live Phone & Android TV telemetry, mirrored notifications with quick reply, pending file Accept/Reject prompts, clipboard snippets, slideable 3-device Now Playing (TV / Phone / PC), D-Pad & keyboard remote, TV Mouse launcher, Continuity Studio toggles, and compact mini-strip mode (`📌` pin + startup auto-show).
 - **Slideable Now Playing (Up / Down):** Vertical drag gesture and quick position/collapse controls (`↑` / `↓`, `▾` / `▴`) across Phone TV Remote, Touchpad tab, PC Hub, and Desktop Widget to collapse Now Playing or move it between top and bottom positions.
 - **Native Android TV Mouse Cursor (`/dev/uhid`):** Real kernel HID virtual mouse (`Ecosystem Virtual Mouse`) on Android TV controlled from both your Phone (`Remote` D-Pad/Mouse deck, `Touchpad` PC/TV toggle, and Android Quick Settings floating remote) and your PC's physical mouse — zero root and zero Accessibility Service.

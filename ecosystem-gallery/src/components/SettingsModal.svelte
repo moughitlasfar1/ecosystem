@@ -79,7 +79,7 @@
           </button>
         {/each}
       </nav>
-      <div class="ver">Ecosystem Gallery 0.1</div>
+      <div class="ver">Ecosystem Gallery 1.9.0</div>
     </aside>
 
     <main class="settings-pane">

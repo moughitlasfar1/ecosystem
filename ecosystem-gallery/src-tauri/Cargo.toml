@@ -1,6 +1,6 @@
 [package]
 name = "ecosystem-gallery"
-version = "0.1.0"
+version = "1.9.0"
 description = "Lightweight native Linux Gallery with duplicate cleaner, Ecosystem IPC & Google Photos auto-upload"
 authors = ["Ecosystem Team"]
 edition = "2021"
