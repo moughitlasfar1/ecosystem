@@ -83,6 +83,7 @@ class MainActivity : FlutterActivity() {
     private var pendingVoiceSessionId: String = ""
     private var pendingVoiceLanguage: String? = null
     private val pendingSharedPaths = mutableListOf<String>()
+    private var pendingSharedFileTarget: String = ""
     private val pendingSharedTexts = mutableListOf<Map<String, String>>()
     private var pendingLaunchAction: String? = null
     private var pendingClipboardSendOnFocus: Boolean = false
@@ -306,8 +307,16 @@ class MainActivity : FlutterActivity() {
 
                 "consumePendingSharedFiles" -> {
                     val out = ArrayList(pendingSharedPaths)
+                    val target = pendingSharedFileTarget
                     pendingSharedPaths.clear()
-                    result.success(out)
+                    pendingSharedFileTarget = ""
+                    if (out.isEmpty()) {
+                        result.success(emptyList<String>())
+                    } else if (target.isNotEmpty()) {
+                        result.success(mapOf("paths" to out, "target" to target))
+                    } else {
+                        result.success(out)
+                    }
                 }
 
                 "consumePendingSharedText" -> {
@@ -623,6 +632,24 @@ class MainActivity : FlutterActivity() {
                     }
                 }
 
+                "openWebUrl" -> {
+                    val url = call.argument<String>("url")?.trim() ?: ""
+                    if (!HandoffUrlHelper.isSafeWebUrl(url)) {
+                        result.success(false)
+                    } else {
+                        try {
+                            startActivity(
+                                Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                            )
+                            result.success(true)
+                        } catch (_: Exception) {
+                            result.success(false)
+                        }
+                    }
+                }
+
                 "stageStorageFile" -> {
                     val folder = call.argument<String>("folder") ?: ""
                     val relPath = call.argument<String>("relPath") ?: ""
@@ -893,8 +920,35 @@ class MainActivity : FlutterActivity() {
         return Triple(dest.absolutePath, safeName, dest.length())
     }
 
+    private fun resolveShareTarget(intent: Intent): String {
+        val explicit = intent.getStringExtra("ecosystem_share_target")?.trim() ?: ""
+        if (explicit == "pc" || explicit == "tv") return explicit
+        val cls = intent.component?.className ?: ""
+        return when {
+            cls.endsWith("ShareToPcAlias") -> "pc"
+            cls.endsWith("ShareToTvAlias") -> "tv"
+            else -> ""
+        }
+    }
+
+    private fun extractLivePhonePositionMsIfNeeded(sharedText: String): Long? {
+        val urlMatch = Regex("""https?://[^\s<>"]+""").find(sharedText) ?: return null
+        val url = urlMatch.value
+        if (!HandoffUrlHelper.isMediaTimestampHost(url)) return null
+        HandoffUrlHelper.extractTimestampMs(url)?.let { return it }
+        return try {
+            val (obj, _) = EcosystemNotificationListener.queryActiveMediaSnapshotJson(this, "phone")
+                ?: return null
+            val pos = obj.optLong("position_ms", -1L)
+            if (pos >= 2000L) pos else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun handleShareIntent(intent: Intent?) {
         if (intent == null) return
+        val shareTarget = resolveShareTarget(intent)
         val uris = mutableListOf<Uri>()
         when (intent.action) {
             Intent.ACTION_SEND -> {
@@ -906,7 +960,13 @@ class MainActivity : FlutterActivity() {
                     val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
                     if (!sharedText.isNullOrEmpty()) {
                         val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim() ?: ""
-                        val item = mapOf("text" to sharedText, "title" to subject)
+                        val item = mutableMapOf("text" to sharedText, "title" to subject)
+                        if (shareTarget.isNotEmpty()) {
+                            item["target"] = shareTarget
+                        }
+                        extractLivePhonePositionMsIfNeeded(sharedText)?.let { pos ->
+                            item["position_ms"] = pos.toString()
+                        }
                         mainHandler.post {
                             pendingSharedTexts.add(item)
                             platformChannel?.invokeMethod("onSharedText", item)
@@ -936,7 +996,15 @@ class MainActivity : FlutterActivity() {
             if (copied.isNotEmpty()) {
                 mainHandler.post {
                     pendingSharedPaths.addAll(copied)
-                    platformChannel?.invokeMethod("onSharedFiles", copied)
+                    if (shareTarget.isNotEmpty()) {
+                        pendingSharedFileTarget = shareTarget
+                        platformChannel?.invokeMethod(
+                            "onSharedFiles",
+                            mapOf("paths" to copied, "target" to shareTarget)
+                        )
+                    } else {
+                        platformChannel?.invokeMethod("onSharedFiles", copied)
+                    }
                 }
             }
         }.start()

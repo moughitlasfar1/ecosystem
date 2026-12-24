@@ -286,7 +286,12 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
             }
         });
 
-    if let Some(icon) = app.default_window_icon() {
+    let tray_icon_bytes = include_bytes!("../icons/tray-monochrome.png");
+    if let Ok(decoded) = image::load_from_memory(tray_icon_bytes) {
+        let rgba = decoded.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        builder = builder.icon(tauri::image::Image::new_owned(rgba.into_raw(), w, h));
+    } else if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }
 

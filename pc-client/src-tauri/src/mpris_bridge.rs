@@ -19,6 +19,7 @@ pub struct MediaStateInfo {
     pub position_ms: Option<u64>,
     pub duration_ms: Option<u64>,
     pub can_seek: Option<bool>,
+    pub url: Option<String>,
     pub can_next: bool,
     pub can_prev: bool,
 }
@@ -131,7 +132,7 @@ pub fn query_current_media() -> Option<MediaStateInfo> {
                     .args([
                         "metadata",
                         "--format",
-                        "{{playerName}}\t{{title}}\t{{artist}}\t{{album}}\t{{mpris:length}}",
+                        "{{playerName}}\t{{title}}\t{{artist}}\t{{album}}\t{{mpris:length}}\t{{xesam:url}}",
                     ])
                     .output()
                 {
@@ -156,6 +157,11 @@ pub fn query_current_media() -> Option<MediaStateInfo> {
                                 .and_then(|s| s.trim().parse::<u64>().ok())
                                 .filter(|us| *us > 0)
                                 .map(|us| us / 1000);
+                            let url = parts
+                                .get(5)
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty())
+                                .map(String::from);
                             let position_ms = Command::new("playerctl")
                                 .arg("position")
                                 .output()
@@ -190,6 +196,7 @@ pub fn query_current_media() -> Option<MediaStateInfo> {
                                 position_ms,
                                 duration_ms,
                                 can_seek,
+                                url,
                                 can_next: true,
                                 can_prev: true,
                             });
@@ -210,6 +217,7 @@ pub fn query_current_media() -> Option<MediaStateInfo> {
             position_ms: None,
             duration_ms: None,
             can_seek: Some(false),
+            url: None,
             can_next: false,
             can_prev: false,
         });
@@ -338,6 +346,7 @@ fn broadcast_media_state(
             position_ms: info.position_ms,
             duration_ms: info.duration_ms,
             can_seek: info.can_seek,
+            url: info.url,
             muted: info.muted,
         },
     );

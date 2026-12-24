@@ -12,6 +12,8 @@ class PlatformBridge {
       StreamController<EcosystemMessage>.broadcast();
   final StreamController<List<String>> _sharedFilesController =
       StreamController<List<String>>.broadcast();
+  final StreamController<Map<String, dynamic>> _sharedFilesBatchController =
+      StreamController<Map<String, dynamic>>.broadcast();
   final StreamController<Map<String, String>> _sharedTextController =
       StreamController<Map<String, String>>.broadcast();
   final StreamController<String> _launchActionController =
@@ -23,6 +25,8 @@ class PlatformBridge {
 
   Stream<EcosystemMessage> get localPeerMessages => _localPeerMsgController.stream;
   Stream<List<String>> get sharedFilesStream => _sharedFilesController.stream;
+  Stream<Map<String, dynamic>> get sharedFilesBatchStream =>
+      _sharedFilesBatchController.stream;
   Stream<Map<String, String>> get sharedTextStream => _sharedTextController.stream;
   Stream<String> get launchActionStream => _launchActionController.stream;
   Stream<Map<String, dynamic>> get voiceEventStream => _voiceEventController.stream;
@@ -42,9 +46,28 @@ class PlatformBridge {
           } catch (_) {}
         }
       } else if (call.method == 'onSharedFiles') {
-        final list = (call.arguments as List?)?.cast<String>() ?? const [];
-        if (list.isNotEmpty && !_sharedFilesController.isClosed) {
-          _sharedFilesController.add(list);
+        final args = call.arguments;
+        if (args is Map) {
+          final paths = (args['paths'] as List?)?.cast<String>() ?? const [];
+          final target = (args['target'] as String?) ?? '';
+          if (paths.isNotEmpty) {
+            if (!_sharedFilesBatchController.isClosed) {
+              _sharedFilesBatchController.add({'paths': paths, 'target': target});
+            }
+            if (!_sharedFilesController.isClosed) {
+              _sharedFilesController.add(paths);
+            }
+          }
+        } else {
+          final list = (args as List?)?.cast<String>() ?? const [];
+          if (list.isNotEmpty) {
+            if (!_sharedFilesBatchController.isClosed) {
+              _sharedFilesBatchController.add({'paths': list, 'target': ''});
+            }
+            if (!_sharedFilesController.isClosed) {
+              _sharedFilesController.add(list);
+            }
+          }
         }
       } else if (call.method == 'onSharedText') {
         final raw = call.arguments as Map?;
@@ -252,11 +275,23 @@ class PlatformBridge {
   }
 
   Future<List<String>> consumePendingSharedFiles() async {
+    final batch = await consumePendingSharedFilesBatch();
+    return (batch['paths'] as List?)?.cast<String>() ?? const [];
+  }
+
+  Future<Map<String, dynamic>> consumePendingSharedFilesBatch() async {
     try {
-      final raw = await _channel.invokeMethod<List>('consumePendingSharedFiles');
-      return raw?.cast<String>() ?? const [];
+      final raw = await _channel.invokeMethod('consumePendingSharedFiles');
+      if (raw is Map) {
+        return {
+          'paths': (raw['paths'] as List?)?.cast<String>() ?? const <String>[],
+          'target': (raw['target'] as String?) ?? '',
+        };
+      }
+      final list = (raw as List?)?.cast<String>() ?? const <String>[];
+      return {'paths': list, 'target': ''};
     } catch (_) {
-      return const [];
+      return {'paths': const <String>[], 'target': ''};
     }
   }
 
@@ -517,6 +552,15 @@ class PlatformBridge {
     } catch (_) {}
   }
 
+  Future<bool> openWebUrl(String url) async {
+    try {
+      return await _channel.invokeMethod<bool>('openWebUrl', {'url': url}) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<String?> stageStorageFile(String folder, String relPath) async {
     try {
       return await _channel.invokeMethod<String>('stageStorageFile', {
@@ -692,6 +736,7 @@ class PlatformBridge {
   Future<void> dispose() async {
     await _localPeerMsgController.close();
     await _sharedFilesController.close();
+    await _sharedFilesBatchController.close();
     await _sharedTextController.close();
     await _launchActionController.close();
     await _voiceEventController.close();

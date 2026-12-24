@@ -64,33 +64,137 @@ pub fn open_path_safe(path: &PathBuf) -> Result<(), String> {
     Ok(())
 }
 
+/// Formats a playback position in milliseconds into `m:ss` or `h:mm:ss`.
+pub fn format_handoff_time(position_ms: u64) -> String {
+    let total = position_ms / 1000;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{}:{:02}:{:02}", h, m, s)
+    } else {
+        format!("{}:{:02}", m, s)
+    }
+}
+
+/// Rewrites supported media URLs (YouTube, youtu.be, Vimeo, Twitch VOD) to resume at `position_ms`.
+/// Leaves non-media URLs and sub-second positions unchanged.
+pub fn apply_handoff_timestamp(url: &str, position_ms: Option<u64>) -> String {
+    let trimmed = url.trim();
+    let Some(ms) = position_ms else {
+        return trimmed.to_string();
+    };
+    if ms < 1000 || !is_safe_web_url(trimmed) {
+        return trimmed.to_string();
+    }
+    let secs = ms / 1000;
+
+    let (without_frag, _frag) = match trimmed.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (trimmed, None),
+    };
+    let (base, query) = match without_frag.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (without_frag, None),
+    };
+
+    let host_and_path = base
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(base);
+    let (host_raw, path) = match host_and_path.split_once('/') {
+        Some((h, p)) => (h, p),
+        None => (host_and_path, ""),
+    };
+    let host = host_raw.to_ascii_lowercase();
+    let path_lower = path.to_ascii_lowercase();
+
+    let is_youtube = matches!(
+        host.as_str(),
+        "youtube.com"
+            | "www.youtube.com"
+            | "m.youtube.com"
+            | "music.youtube.com"
+            | "youtu.be"
+    );
+    if is_youtube {
+        let mut params: Vec<String> = query
+            .unwrap_or("")
+            .split('&')
+            .filter(|p| !p.is_empty())
+            .filter(|p| !p.starts_with("t=") && !p.starts_with("start="))
+            .map(String::from)
+            .collect();
+        params.push(format!("t={}", secs));
+        return format!("{}?{}", base, params.join("&"));
+    }
+
+    if host == "vimeo.com" || host == "www.vimeo.com" {
+        if let Some(q) = query {
+            return format!("{}?{}#t={}s", base, q, secs);
+        }
+        return format!("{}#t={}s", base, secs);
+    }
+
+    if (host == "twitch.tv" || host == "www.twitch.tv") && path_lower.starts_with("videos/") {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        let s = secs % 60;
+        let mut params: Vec<String> = query
+            .unwrap_or("")
+            .split('&')
+            .filter(|p| !p.is_empty())
+            .filter(|p| !p.starts_with("t="))
+            .map(String::from)
+            .collect();
+        params.push(format!("t={}h{}m{}s", h, m, s));
+        return format!("{}?{}", base, params.join("&"));
+    }
+
+    trimmed.to_string()
+}
+
 /// Shows a native Linux KDE/FreeDesktop notification for a cross-device Handoff URL.
 /// If `auto_open` is true, opens in the default browser immediately and shows a brief toast.
-pub fn notify_handoff_url(title: String, url: String, auto_open: bool) {
+pub fn notify_handoff_url(
+    title: String,
+    url: String,
+    auto_open: bool,
+    position_ms: Option<u64>,
+) {
     if !is_safe_web_url(&url) {
         return;
     }
+    let final_url = apply_handoff_timestamp(&url, position_ms);
     if auto_open {
-        let _ = open_url_safe(&url);
+        let _ = open_url_safe(&final_url);
     }
 
     #[cfg(target_os = "linux")]
     std::thread::spawn(move || {
+        let time_suffix = position_ms
+            .filter(|ms| *ms >= 1000)
+            .map(|ms| format!(" at {}", format_handoff_time(ms)))
+            .unwrap_or_default();
         let summary = if title.trim().is_empty() {
-            "Continue from Phone".to_string()
+            if time_suffix.is_empty() {
+                "Continue from Phone".to_string()
+            } else {
+                format!("Continue{}", time_suffix)
+            }
         } else {
-            format!("Continue: {}", title.trim())
+            format!("Continue: {}{}", title.trim(), time_suffix)
         };
         let mut cmd = Command::new("notify-send");
         cmd.args(["-a", "Ecosystem", "-i", "web-browser", "-t", "12000"]);
         if !auto_open {
             cmd.arg("--action=open=Open in Browser");
         }
-        cmd.arg(&summary).arg(&url);
+        cmd.arg(&summary).arg(&final_url);
         if let Ok(output) = cmd.output() {
             let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
             if chosen == "open" {
-                let _ = open_url_safe(&url);
+                let _ = open_url_safe(&final_url);
             }
         }
     });
@@ -431,5 +535,35 @@ mod tests {
         assert_eq!(format_transfer_size(2048), "2.0 KB");
         assert_eq!(format_transfer_size(5 * 1024 * 1024), "5.0 MB");
         assert_eq!(format_transfer_size(2 * 1024 * 1024 * 1024), "2.00 GB");
+    }
+
+    #[test]
+    fn apply_handoff_timestamp_rewrites_media_urls_only() {
+        assert_eq!(
+            apply_handoff_timestamp("https://www.youtube.com/watch?v=abc123&t=10", Some(125_000)),
+            "https://www.youtube.com/watch?v=abc123&t=125"
+        );
+        assert_eq!(
+            apply_handoff_timestamp("https://youtu.be/abc123", Some(62_500)),
+            "https://youtu.be/abc123?t=62"
+        );
+        assert_eq!(
+            apply_handoff_timestamp("https://vimeo.com/123456", Some(45_000)),
+            "https://vimeo.com/123456#t=45s"
+        );
+        assert_eq!(
+            apply_handoff_timestamp("https://www.twitch.tv/videos/98765", Some(3_665_000)),
+            "https://www.twitch.tv/videos/98765?t=1h1m5s"
+        );
+        assert_eq!(
+            apply_handoff_timestamp("https://example.com/article", Some(90_000)),
+            "https://example.com/article"
+        );
+        assert_eq!(
+            apply_handoff_timestamp("https://youtu.be/abc123", Some(500)),
+            "https://youtu.be/abc123"
+        );
+        assert_eq!(format_handoff_time(125_000), "2:05");
+        assert_eq!(format_handoff_time(3_665_000), "1:01:05");
     }
 }

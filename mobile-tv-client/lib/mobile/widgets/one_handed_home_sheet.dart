@@ -36,6 +36,8 @@ class OneHandedHomeSheet extends StatefulWidget {
   final VoidCallback onOpenRemote;
   final VoidCallback onOpenFiles;
   final VoidCallback onOpenDesk;
+  final VoidCallback? onHandoff;
+  final String? handoffLabel;
 
   const OneHandedHomeSheet({
     super.key,
@@ -53,6 +55,8 @@ class OneHandedHomeSheet extends StatefulWidget {
     required this.onOpenRemote,
     required this.onOpenFiles,
     required this.onOpenDesk,
+    this.onHandoff,
+    this.handoffLabel,
   });
 
   @override
@@ -302,6 +306,32 @@ class _OneHandedHomeSheetState extends State<OneHandedHomeSheet> {
                       ),
                     ),
                     const SizedBox(width: 10),
+                    if (widget.onHandoff != null && status != 'stopped') ...[
+                      ActionChip(
+                        key: const Key('home_media_handoff_chip'),
+                        visualDensity: VisualDensity.compact,
+                        backgroundColor: cs.primaryContainer,
+                        side: BorderSide.none,
+                        avatar: Icon(
+                          Icons.cast_connected_rounded,
+                          size: 14,
+                          color: cs.onPrimaryContainer,
+                        ),
+                        label: Text(
+                          widget.handoffLabel ?? 'Handoff',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w800,
+                            color: cs.onPrimaryContainer,
+                          ),
+                        ),
+                        onPressed: () {
+                          HapticFeedback.selectionClick();
+                          widget.onHandoff?.call();
+                        },
+                      ),
+                      const SizedBox(width: 8),
+                    ],
                     Padding(
                       padding: const EdgeInsets.only(top: 6),
                       child: MiniEqualizerBars(

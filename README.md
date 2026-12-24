@@ -1,10 +1,15 @@
-# Ecosystem Workspace (`v1.9.0`)
+# Ecosystem Workspace (`v2.0.0`)
 
 A unified multi-platform LAN continuity suite connecting **Linux / Windows PC Hub**, **Android Phone**, and **Android TV** over zero-config mDNS (`_ecosystem._tcp.local.`), mutual-auth Ed25519 + X25519 + ChaCha20-Poly1305 AEAD WebSockets (`:8900`), and Bearer-authenticated HTTP media & guest services (`:8901`).
 
 ## Key Capabilities
 
-- **WinDock-Style Desk Companion (`pc-client`, `mobile-tv-client`):** Native Flutter landscape-friendly Desk Companion (app dock grid, touchpad, French AZERTY-safe keyboard, signature pad, quick controls drawer) running directly over Ecosystem's mutual-auth `Ed25519` + `X25519` + `ChaCha20-Poly1305` channel (`:8900`), with KDE Plasma Wayland `spectacle` screenshot/recording (`SIGINT` cleanup) and PNG-only app icons.
+- **Minimal Control Center & Cross-Device Comfort (`v2.0.0`):**
+  - **CachyOS / PC Hub Tray Popover (`Super+Shift+E` on KDE, `Ctrl+Shift+E` on Windows):** Compact `392×600` frameless 3-zone Control Center (`Device Strip`, `Unified Media & Volume Card`, `Recent Clipboard`), progressive-disclosure **Network & Security** drawer, monochrome white KDE tray icon, and 3-second silent reconnect grace period (`Meta+E` is preserved for Dolphin on KDE).
+  - **One-Handed Phone Home, Minimal 10-Foot TV UI & TV Mute Tile:** Thumb-friendly bottom sheet on Phone, calm redesigned TV Remote (`Back`/`Home` beneath D-pad, `More`/Keypad sheet, 3-control Now Playing with interactive seek slider), collapsible Material 3 Expressive **Ecosystem Mesh** sheet, minimal D-pad TV Home, and `TV Mute` Quick Settings Tile.
+  - **Transparent Android Share Sheet (`Send to CachyOS` / `Send to Smart TV`):** Explicit `<activity-alias>` targets routed through a transparent `ShareReceiverActivity` that dispatches text/URLs immediately with an instant toast (zero UI flash) and routes files/images through encrypted `files.v2` transfer.
+  - **True Handoff (Resume at Current `position_ms`):** One-tap handoff across PC, Phone, and Smart TV with automatic timestamp rewriting (YouTube / `youtu.be`, Vimeo, Twitch VOD), native TV `seekTo` fallback, and source auto-pause.
+  - **First-Launch Onboarding & Cross-Network Note:** Minimal 3-step setup checklists (Phone, TV, PC Hub) that auto-hide once complete. For use outside your home Wi-Fi, connect your devices over **Tailscale** or **WireGuard**.
 - **Native Linux Ecosystem Gallery (`ecosystem-gallery/`):** Lightweight Rust + Tauri v2 + Svelte 5 gallery matching Gallery 3.3 style (mounted Linux drives sidebar, Light + 12 dark themes & 17 accents, zero-blur rendering for `nouveau`, `Years/Months/Days/All Photos`, Freedesktop thumbnails, inline duplicate cleaner with Trash undo, `C` cast to TV / `Ctrl+C` clipboard IPC bridge with `pc-client`, and Google Photos OAuth 2.0 auto-uploader backed by OS keyring).
 - **PC Desktop Companion Widget (`Ctrl+Shift+E`):** Floating, draggable translucent widget window (`DesktopWidget.svelte`) showing live Phone & Android TV telemetry, mirrored notifications with quick reply, pending file Accept/Reject prompts, clipboard snippets, slideable 3-device Now Playing (TV / Phone / PC), D-Pad & keyboard remote, TV Mouse launcher, Continuity Studio toggles, and compact mini-strip mode (`📌` pin + startup auto-show).
 - **Slideable Now Playing (Up / Down):** Vertical drag gesture and quick position/collapse controls (`↑` / `↓`, `▾` / `▴`) across Phone TV Remote, Touchpad tab, PC Hub, and Desktop Widget to collapse Now Playing or move it between top and bottom positions.

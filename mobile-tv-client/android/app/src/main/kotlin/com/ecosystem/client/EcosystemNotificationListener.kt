@@ -151,6 +151,26 @@ class EcosystemNotificationListener : NotificationListenerService() {
             }
         }
 
+        private fun extractResumableUrl(meta: MediaMetadata?, packageName: String): String? {
+            if (meta == null) return null
+            val uriCandidates = listOf(
+                meta.getString(MediaMetadata.METADATA_KEY_MEDIA_URI),
+                meta.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE),
+            )
+            for (c in uriCandidates) {
+                val trimmed = c?.trim() ?: continue
+                if (HandoffUrlHelper.isSafeWebUrl(trimmed)) return trimmed
+            }
+            val mediaId = meta.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)?.trim()
+            if (!mediaId.isNullOrEmpty() &&
+                packageName.contains("youtube", ignoreCase = true) &&
+                Regex("""^[A-Za-z0-9_-]{11}$""").matches(mediaId)
+            ) {
+                return "https://www.youtube.com/watch?v=$mediaId"
+            }
+            return null
+        }
+
         fun queryActiveMediaSnapshotJson(
             context: Context,
             targetRole: String
@@ -182,6 +202,7 @@ class EcosystemNotificationListener : NotificationListenerService() {
                     ?.trim()?.takeIf { it.isNotEmpty() }
                 val durationMs = meta?.getLong(MediaMetadata.METADATA_KEY_DURATION)?.takeIf { it > 0L }
                 val posMs = computeLivePositionMs(pb, durationMs)
+                val resumableUrl = extractResumableUrl(meta, primary.packageName)
                 val actions = pb?.actions ?: 0L
                 val canNext = actions == 0L || (actions and (PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_FAST_FORWARD)) != 0L
                 val canPrev = actions == 0L || (actions and (PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_REWIND)) != 0L
@@ -221,8 +242,9 @@ class EcosystemNotificationListener : NotificationListenerService() {
                 if (album != null) json.put("album", album)
                 if (posMs != null) json.put("position_ms", posMs)
                 if (durationMs != null) json.put("duration_ms", durationMs)
+                if (resumableUrl != null) json.put("url", resumableUrl)
 
-                val signature = "${primary.packageName}|$status|$title|$artist|$volScalar|$muted|$canNext|$canPrev|$canSeek|$durationMs"
+                val signature = "${primary.packageName}|$status|$title|$artist|$volScalar|$muted|$canNext|$canPrev|$canSeek|$durationMs|$resumableUrl"
                 json to signature
             } catch (_: SecurityException) {
                 null
@@ -535,6 +557,7 @@ class EcosystemNotificationListener : NotificationListenerService() {
                 val posMs = computeLivePositionMs(pb, durationMs)
                 val canSeek = (actions == 0L && durationMs != null && durationMs > 0L) ||
                     (actions and PlaybackState.ACTION_SEEK_TO) != 0L
+                val resumableUrl = extractResumableUrl(meta, primary.packageName)
 
                 json.put("player", player)
                 json.put("package_name", primary.packageName)
@@ -544,6 +567,7 @@ class EcosystemNotificationListener : NotificationListenerService() {
                 if (album != null) json.put("album", album)
                 if (posMs != null) json.put("position_ms", posMs)
                 if (durationMs != null) json.put("duration_ms", durationMs)
+                if (resumableUrl != null) json.put("url", resumableUrl)
                 json.put("can_seek", canSeek)
                 json.put("can_next", canNext)
                 json.put("can_prev", canPrev)

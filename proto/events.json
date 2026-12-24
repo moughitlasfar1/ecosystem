@@ -379,7 +379,9 @@
         "url": { "type": "string" },
         "title": { "type": "string" },
         "text": { "type": "string" },
-        "auto_open": { "type": "boolean", "default": false }
+        "auto_open": { "type": "boolean", "default": false },
+        "position_ms": { "type": "integer", "minimum": 0 },
+        "target": { "type": "string", "enum": ["pc", "tv", "phone"] }
       },
       "required": ["activity_type"]
     },
@@ -408,6 +410,7 @@
         "position_ms": { "type": "integer", "minimum": 0 },
         "duration_ms": { "type": "integer", "minimum": 0 },
         "can_seek": { "type": "boolean" },
+        "url": { "type": "string" },
         "muted": { "type": "boolean" }
       },
       "required": ["player", "status", "title"]

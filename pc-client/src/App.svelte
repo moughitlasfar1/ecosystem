@@ -7,6 +7,10 @@
   import ClipboardQuickDrop from './components/ClipboardQuickDrop.svelte';
   import AdvancedDrawer from './components/AdvancedDrawer.svelte';
   import SetupChecklistCard from './components/SetupChecklistCard.svelte';
+  import {
+    chooseSmartInitialTarget,
+    ConnectionGraceController,
+  } from './lib/connection_grace';
   import { middleTruncate } from './lib/format';
   import {
     loadPcSetupDismissed,
@@ -47,6 +51,16 @@
   let adbTargets = $state<AdbDeviceInfo[]>([]);
   let receivedFiles = $state<SharedFileEntry[]>([]);
   let activeTarget = $state<TargetDevice>('pc');
+  let userSelectedTarget = false;
+  let phoneDisplayOnline = $state(false);
+  let tvDisplayOnline = $state(false);
+  const phoneGrace = new ConnectionGraceController((ok) => {
+    phoneDisplayOnline = ok;
+  }, 3000);
+  const tvGrace = new ConnectionGraceController((ok) => {
+    tvDisplayOnline = ok;
+  }, 3000);
+  let didAutoPickTarget = false;
   let drawerOpen = $state(false);
   let dragHovering = $state(false);
   let popoverShortcut = $state('Super+E');
@@ -86,12 +100,12 @@
     return wsUp || adbUp;
   });
 
-  const anyConnected = $derived(phoneOnline || tvOnline);
+  const anyConnected = $derived(phoneDisplayOnline || tvDisplayOnline);
 
   const devices = $derived([
     { id: 'pc' as TargetDevice, label: 'CachyOS', connected: true },
-    { id: 'phone' as TargetDevice, label: pairedPhone?.device_name || 'Pixel 9', connected: phoneOnline },
-    { id: 'tv' as TargetDevice, label: pairedTv?.device_name || 'Smart TV', connected: tvOnline },
+    { id: 'phone' as TargetDevice, label: pairedPhone?.device_name || 'Pixel 9', connected: phoneDisplayOnline },
+    { id: 'tv' as TargetDevice, label: pairedTv?.device_name || 'Smart TV', connected: tvDisplayOnline },
   ]);
 
   const activeDeviceLabel = $derived(
@@ -106,7 +120,7 @@
   });
 
   const activeOnline = $derived(
-    activeTarget === 'pc' ? true : activeTarget === 'phone' ? phoneOnline : tvOnline,
+    activeTarget === 'pc' ? true : activeTarget === 'phone' ? phoneDisplayOnline : tvDisplayOnline,
   );
 
   const attentionCount = $derived(
@@ -172,6 +186,23 @@
       adbTargets = nextAdb;
       receivedFiles = nextFiles;
       applyRemoteThemeIfNeeded(nextStatus);
+      const rawPhoneUp =
+        (pairedPhone ? (nextStatus.connected_peer_ids ?? []).includes(pairedPhone.device_id) : false) ||
+        nextAdb.some((d) => d.target === 'phone');
+      const rawTvUp =
+        (pairedTv ? (nextStatus.connected_peer_ids ?? []).includes(pairedTv.device_id) : false) ||
+        nextAdb.some((d) => d.target === 'tv');
+      phoneGrace.update(rawPhoneUp);
+      tvGrace.update(rawTvUp);
+      if (!didAutoPickTarget && !userSelectedTarget) {
+        didAutoPickTarget = true;
+        activeTarget = chooseSmartInitialTarget({
+          tvPlaying: nextStatus.tv_media?.status === 'playing',
+          pcPlaying: nextStatus.current_media?.status === 'playing',
+          pcConnected: true,
+          tvConnected: rawTvUp,
+        });
+      }
     } catch {
       // Ignore transient poll errors during shutdown
     }
@@ -248,6 +279,19 @@
 
   function handleSeek(positionMs: number) {
     invokeMedia('seek', null, positionMs);
+  }
+
+  async function handleHandoff(toTarget: 'pc' | 'phone' | 'tv') {
+    try {
+      const msg =
+        toTarget === 'pc'
+          ? await invoke<string>('handoff_tv_media_to_pc')
+          : await invoke<string>('handoff_current_media', { target: toTarget });
+      showToast(msg);
+      refreshAll();
+    } catch (e) {
+      showToast(String(e));
+    }
   }
 
   async function handleCopyClip(id: string) {
@@ -390,6 +434,8 @@
 
     return () => {
       clearInterval(poll);
+      phoneGrace.dispose();
+      tvGrace.dispose();
       unsubscribeScheme();
       window.removeEventListener('keydown', handleKeyDown, true);
       window.removeEventListener('pointerdown', handlePointerDown, true);
@@ -406,7 +452,10 @@
     {anyConnected}
     {attentionCount}
     {drawerOpen}
-    onSelectTarget={(t) => (activeTarget = t)}
+    onSelectTarget={(t) => {
+      userSelectedTarget = true;
+      activeTarget = t;
+    }}
     onToggleDrawer={() => (drawerOpen = !drawerOpen)}
     onClose={handleHidePopover}
   />
@@ -446,6 +495,7 @@
       onAction={handleMediaAction}
       onVolumeChange={handleVolumeChange}
       onSeek={handleSeek}
+      onHandoff={handleHandoff}
     />
 
     <ClipboardQuickDrop

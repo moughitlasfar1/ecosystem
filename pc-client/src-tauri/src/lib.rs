@@ -671,24 +671,131 @@ fn send_handoff_url(
     ctx: State<'_, AppContext>,
     url: String,
     title: Option<String>,
+    position_ms: Option<u64>,
+    target: Option<String>,
 ) -> Result<(), String> {
     let trimmed = url.trim().to_string();
     if !desktop_notify::is_safe_web_url(&trimmed) {
         return Err("Enter a valid http:// or https:// URL".to_string());
     }
+    let final_url = desktop_notify::apply_handoff_timestamp(&trimmed, position_ms);
     let env = WireEnvelope::new(
         ctx.device_id.clone(),
         EcosystemEvent::HandoffActivity {
             activity_type: "url".to_string(),
-            url: Some(trimmed),
+            url: Some(final_url),
             title,
             text: None,
-            auto_open: false,
+            auto_open: target.as_deref() == Some("tv"),
+            position_ms,
+            target,
         },
     );
     let json = serde_json::to_string(&env).map_err(|e| e.to_string())?;
     let _ = ctx.outbound_tx.send(json);
     Ok(())
+}
+
+#[tauri::command]
+fn handoff_current_media(ctx: State<'_, AppContext>, target: String) -> Result<String, String> {
+    let media = mpris_bridge::query_current_media();
+    let position_ms = media.as_ref().and_then(|m| m.position_ms);
+    let title = media
+        .as_ref()
+        .map(|m| m.title.clone())
+        .filter(|t| !t.trim().is_empty());
+
+    let candidate_url = media
+        .as_ref()
+        .and_then(|m| m.url.clone())
+        .filter(|u| desktop_notify::is_safe_web_url(u))
+        .or_else(|| {
+            let mut guard = ctx.service_state.clipboard.lock().ok()?;
+            let cb_text = guard.as_mut()?.get_text().ok()?;
+            let trimmed = cb_text.trim().to_string();
+            if desktop_notify::is_safe_web_url(&trimmed) {
+                Some(trimmed)
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| "No active web media URL or clipboard link to hand off.".to_string())?;
+
+    let final_url = desktop_notify::apply_handoff_timestamp(&candidate_url, position_ms);
+    let target_norm = if target == "tv" { "tv" } else { "phone" }.to_string();
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::HandoffActivity {
+            activity_type: "url".to_string(),
+            url: Some(final_url.clone()),
+            title,
+            text: None,
+            auto_open: target_norm == "tv",
+            position_ms,
+            target: Some(target_norm.clone()),
+        },
+    );
+    let json = serde_json::to_string(&env).map_err(|e| e.to_string())?;
+    let _ = ctx.outbound_tx.send(json);
+
+    if target_norm == "tv" {
+        let _ = tv_adb_bridge::open_url_on_tv(&final_url);
+    }
+
+    // Auto-pause PC source when handing off active playback
+    if media.as_ref().map(|m| m.status.as_str()) == Some("playing") {
+        let _ = mpris_bridge::handle_media_control("pause", None, None);
+    }
+
+    let suffix = position_ms
+        .filter(|ms| *ms >= 1000)
+        .map(|ms| format!(" at {}", desktop_notify::format_handoff_time(ms)))
+        .unwrap_or_default();
+    let dest = if target_norm == "tv" { "Smart TV" } else { "Pixel 9" };
+    Ok(format!("Sent to {}{}", dest, suffix))
+}
+
+#[tauri::command]
+fn handoff_tv_media_to_pc(ctx: State<'_, AppContext>) -> Result<String, String> {
+    let tv_media = ctx
+        .service_state
+        .tv_media()
+        .ok_or_else(|| "No active Smart TV media session.".to_string())?;
+    let raw_url = tv_media
+        .url
+        .clone()
+        .filter(|u| desktop_notify::is_safe_web_url(u))
+        .ok_or_else(|| "Smart TV did not expose a resumable URL.".to_string())?;
+    let pos_ms = tv_media.position_ms;
+    let final_url = desktop_notify::apply_handoff_timestamp(&raw_url, pos_ms);
+    desktop_notify::open_url_safe(&final_url)?;
+
+    // Auto-pause Smart TV source
+    let pause_env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::MediaControl {
+            action: "pause".to_string(),
+            volume: None,
+            position_ms: None,
+            target: Some("tv".to_string()),
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&pause_env) {
+        let _ = ctx.outbound_tx.send(json);
+    }
+    let _ = tv_adb_bridge::control_tv_media(
+        "pause",
+        None,
+        None,
+        &ctx.service_state.adb_tx,
+        &ctx.service_state.tv_media,
+    );
+
+    let suffix = pos_ms
+        .filter(|ms| *ms >= 1000)
+        .map(|ms| format!(" at {}", desktop_notify::format_handoff_time(ms)))
+        .unwrap_or_default();
+    Ok(format!("Opened on PC{}", suffix))
 }
 
 #[tauri::command]
@@ -2108,6 +2215,8 @@ fn cast_clipboard_url(ctx: State<'_, AppContext>) -> Result<String, String> {
             title: Some("Clipboard Link".to_string()),
             text: None,
             auto_open: false,
+            position_ms: None,
+            target: Some("tv".to_string()),
         },
     );
     if let Ok(json) = serde_json::to_string(&handoff) {
@@ -2699,6 +2808,8 @@ pub fn run() {
             reply_notification,
             dismiss_notification,
             send_handoff_url,
+            handoff_current_media,
+            handoff_tv_media_to_pc,
             open_handoff_url,
             clear_handoffs,
             control_pc_media,

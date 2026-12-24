@@ -92,6 +92,7 @@ pub struct HandoffItem {
     pub url: Option<String>,
     pub title: Option<String>,
     pub text: Option<String>,
+    pub position_ms: Option<u64>,
     pub timestamp: u64,
 }
 
@@ -1727,6 +1728,7 @@ async fn handle_connection(
                                                         position_ms: pc_info.position_ms,
                                                         duration_ms: pc_info.duration_ms,
                                                         can_seek: pc_info.can_seek,
+                                                        url: pc_info.url,
                                                         muted: pc_info.muted,
                                                     },
                                                 );
@@ -1753,6 +1755,7 @@ async fn handle_connection(
                                                         position_ms: tv_info.position_ms,
                                                         duration_ms: tv_info.duration_ms,
                                                         can_seek: Some(tv_info.can_seek),
+                                                        url: tv_info.url,
                                                         muted: Some(tv_info.muted),
                                                     },
                                                 );
@@ -2695,8 +2698,13 @@ async fn process_envelope_async(
                     title,
                     text,
                     auto_open,
+                    position_ms,
+                    target,
                 } => {
-                    if let Some(ref u) = url {
+                    let rewritten_url = url
+                        .as_deref()
+                        .map(|u| desktop_notify::apply_handoff_timestamp(u, position_ms));
+                    if let Some(ref u) = rewritten_url {
                         if !desktop_notify::is_safe_web_url(u) {
                             return Some(WireEnvelope::error_reply(
                                 &state.device_id,
@@ -2710,9 +2718,10 @@ async fn process_envelope_async(
                     let item = HandoffItem {
                         device_id: source_device_id.clone(),
                         activity_type: activity_type.clone(),
-                        url: url.clone(),
+                        url: rewritten_url.clone(),
                         title: title.clone(),
                         text: text.clone(),
+                        position_ms,
                         timestamp,
                     };
                     if let Ok(mut q) = state.handoffs.lock() {
@@ -2721,13 +2730,33 @@ async fn process_envelope_async(
                         }
                         q.push_front(item);
                     }
-                    if let Some(u) = url {
+                    if target.as_deref() == Some("tv") {
+                        let relay = WireEnvelope::new(
+                            state.device_id.clone(),
+                            EcosystemEvent::HandoffActivity {
+                                activity_type,
+                                url: rewritten_url.clone(),
+                                title,
+                                text,
+                                auto_open: true,
+                                position_ms,
+                                target: Some("tv".to_string()),
+                            },
+                        );
+                        if let Ok(json) = serde_json::to_string(&relay) {
+                            let _ = state.outbound_tx.send(json);
+                        }
+                        if let Some(u) = rewritten_url {
+                            let _ = tv_adb_bridge::open_url_on_tv(&u);
+                        }
+                    } else if let Some(u) = rewritten_url {
                         println!("[Ecosystem][Handoff] Received URL from {}: {}", source_device_id, u);
                         if state.native_notify {
                             desktop_notify::notify_handoff_url(
                                 title.unwrap_or_default(),
                                 u,
                                 auto_open,
+                                position_ms,
                             );
                         }
                     } else if let Some(t) = text {
@@ -3010,6 +3039,7 @@ async fn process_envelope_async(
                     position_ms,
                     duration_ms,
                     can_seek,
+                    url,
                     muted,
                 } => {
                     if target.as_deref() == Some("tv") {
@@ -3045,6 +3075,7 @@ async fn process_envelope_async(
                                         position_ms: existing.position_ms,
                                         duration_ms: existing.duration_ms,
                                         can_seek: Some(existing.can_seek),
+                                        url: existing.url.clone(),
                                         muted: Some(existing.muted),
                                     })
                                 } else {
@@ -3067,6 +3098,7 @@ async fn process_envelope_async(
                                         position_ms,
                                         duration_ms,
                                         can_seek: can_seek.unwrap_or(false),
+                                        url: url.clone(),
                                         can_next: can_next.unwrap_or(true),
                                         can_prev: can_prev.unwrap_or(true),
                                     });
@@ -3097,6 +3129,7 @@ async fn process_envelope_async(
                                         position_ms,
                                         duration_ms,
                                         can_seek: can_seek.unwrap_or(false),
+                                        url: url.clone(),
                                         can_next: can_next.unwrap_or(false),
                                         can_prev: can_prev.unwrap_or(false),
                                     });
@@ -3126,6 +3159,7 @@ async fn process_envelope_async(
                                     position_ms,
                                     duration_ms,
                                     can_seek: can_seek.unwrap_or(false),
+                                    url: url.clone(),
                                     can_next: can_next.unwrap_or(true),
                                     can_prev: can_prev.unwrap_or(true),
                                 });
@@ -4572,6 +4606,7 @@ mod tests {
                 position_ms: Some(12000),
                 duration_ms: Some(180000),
                 can_seek: Some(true),
+                url: None,
                 can_next: true,
                 can_prev: true,
             });
@@ -4592,6 +4627,7 @@ mod tests {
                 position_ms: Some(1000),
                 duration_ms: Some(60000),
                 can_seek: true,
+                url: None,
                 can_next: true,
                 can_prev: true,
             });
@@ -4697,6 +4733,7 @@ mod tests {
                 position_ms: None,
                 duration_ms: None,
                 can_seek: None,
+                url: None,
                 muted: Some(false),
             },
         );
@@ -5065,6 +5102,7 @@ mod tests {
                 position_ms: Some(12000),
                 duration_ms: Some(240000),
                 can_seek: Some(true),
+                url: None,
                 muted: Some(false),
             },
         );

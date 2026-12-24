@@ -2,6 +2,20 @@
 
 All notable changes to Ecosystem are documented in this file.
 
+## [2.0.0] - 2026-12-24
+
+### Minimal UI Redesign, Official Branding, Share Sheet, True Handoff & Resilience
+- **Official v2.0.0 Brand Icons & Monochrome Tray Mark:**
+  - Generated Tauri desktop icons (`32x32.png`, `128x128.png`, `128x128@2x.png`, `icon.png`, `icon.ico`, `icon.icns`), pure-white monochrome KDE tray icon (`tray-monochrome.png`), Android launcher mipmaps (`mdpi`–`xxxhdpi`), Material 3 adaptive icon with monochrome themed layer (`ic_launcher_foreground.png`, `ic_launcher_monochrome.png`, `#0B0D10` `ic_launcher_background.xml`), Android TV banner (`320×180` `drawable-xhdpi/tv_banner.png`), and matching in-app header brand marks.
+- **Minimal 3-Zone UI Across All Three Surfaces (`pc-client`, `mobile-tv-client`):**
+  - **PC Hub (`pc-client`):** Compact `392×600` tray popover (`Super+Shift+E` on KDE so Dolphin keeps `Meta+E`; `Ctrl+Shift+E` on Windows) with Device Strip, Unified Media Card (interactive seek bar), 3-item Recent Clipboard Quick Drop, and slide-over Network & Security drawer.
+  - **Android Phone:** One-handed bottom sheet Home, calm redesigned TV Remote (`Back`/`Home` beneath D-pad, `More`/Keypad sheet, 3-control Now Playing with interactive seek slider + overflow `Stop`), collapsible Material 3 Expressive `EcosystemMeshSheet` with deduplicated peer list and horizontal color swatches, and `TV Mute` Quick Settings Tile.
+  - **Android Smart TV:** Minimal 10-foot UI with 4 D-pad focusable buttons (`Duration.zero` focus switch), wide volume bar, and unpaired/incomplete setup checklist overlay.
+- **First-Launch 3-Step Onboarding Checklists:** Auto-hiding checklists on Phone, TV, and PC Hub (accessible later from Mesh / Network drawer), including a subtle **Tailscale / WireGuard** cross-network tip.
+- **Transparent Android Share Sheet (`Send to CachyOS` / `Send to Smart TV`):** Explicit `<activity-alias>` targets via `ShareReceiverActivity` dispatching text/URLs immediately with an instant toast and zero UI flash; images/files route through encrypted `files.v2` transfer.
+- **True Handoff (Resume at Current `position_ms`):** Added `url` on `media_state` and `position_ms`/`target` on `handoff_activity`, timestamp rewriting across Rust/Kotlin/Dart (`youtube.com`, `youtu.be`, `vimeo.com`, `twitch.tv/videos/`), delayed native TV `seekTo` fallback, source auto-pause, and minimal Handoff chips that hide when no resumable URL exists.
+- **Connection Resilience & Smart Auto-Target:** Added 3-second silent reconnect grace period (`ConnectionGraceTracker` / `ConnectionGraceController`) and smart initial target selection prioritizing actively playing TV, then PC.
+
 ## [1.9.0] - 2026-12-24
 
 ### Desk Companion, Ecosystem Gallery & Cross-Device Reliability Fixes

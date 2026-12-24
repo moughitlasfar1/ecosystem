@@ -59,6 +59,8 @@ class RemoteScreen extends StatefulWidget {
   final bool showKeyboardBar;
   final VoidCallback? onCloseKeyboard;
   final VoidCallback? onOpenKeyboard;
+  final VoidCallback? onHandoff;
+  final String? handoffTooltip;
 
   const RemoteScreen({
     super.key,
@@ -80,6 +82,8 @@ class RemoteScreen extends StatefulWidget {
     this.showKeyboardBar = false,
     this.onCloseKeyboard,
     this.onOpenKeyboard,
+    this.onHandoff,
+    this.handoffTooltip,
   });
 
   @override
@@ -1399,6 +1403,21 @@ class _RemoteScreenState extends State<RemoteScreen> {
                             : Icons.play_circle_filled_rounded,
                         size: 24,
                       ),
+                    ),
+                  if (widget.onHandoff != null && active)
+                    IconButton(
+                      key: const Key('media_btn_handoff'),
+                      tooltip: widget.handoffTooltip ?? 'Continue elsewhere',
+                      visualDensity: VisualDensity.compact,
+                      constraints:
+                          const BoxConstraints(minWidth: 32, minHeight: 32),
+                      padding: EdgeInsets.zero,
+                      color: cs.primary,
+                      onPressed: () {
+                        HapticFeedback.selectionClick();
+                        widget.onHandoff?.call();
+                      },
+                      icon: const Icon(Icons.cast_connected_rounded, size: 19),
                     ),
                   IconButton(
                     key: const Key('now_playing_toggle_collapse'),

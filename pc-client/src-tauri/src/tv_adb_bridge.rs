@@ -1161,6 +1161,7 @@ pub struct TvMediaStateInfo {
     pub position_ms: Option<u64>,
     pub duration_ms: Option<u64>,
     pub can_seek: bool,
+    pub url: Option<String>,
     pub can_next: bool,
     pub can_prev: bool,
 }
@@ -1469,6 +1470,7 @@ pub fn parse_tv_media_session_with_uptime(
             position_ms: live_position_ms,
             duration_ms: None,
             can_seek,
+            url: None,
             can_next,
             can_prev,
         });
@@ -1490,6 +1492,7 @@ pub fn parse_tv_media_session_with_uptime(
             position_ms: None,
             duration_ms: None,
             can_seek: false,
+            url: None,
             can_next: false,
             can_prev: false,
         });
@@ -1540,6 +1543,31 @@ fn query_tv_state_and_voice_blocking() -> (Option<TvMediaStateInfo>, bool) {
     let media = parse_tv_media_session_with_uptime(media_part, audio_part, now_uptime_ms);
     let voice_active = tv_voice::detect_tv_voice_prompt_active(voice_part, voice_part);
     (media, voice_active)
+}
+
+/// Opens a validated `http://` or `https://` URL on the connected Android TV via ADB.
+pub fn open_url_on_tv(url: &str) -> Result<(), String> {
+    if !crate::desktop_notify::is_safe_web_url(url) {
+        return Err("Only http:// and https:// URLs are allowed".to_string());
+    }
+    let serial = find_serial_for_target(DeviceTarget::Tv)
+        .ok_or_else(|| "Android TV not reachable via ADB".to_string())?;
+    let cmd = format!(
+        "am start -a android.intent.action.VIEW -d {}",
+        tv_voice::shell_single_quote(url)
+    );
+    let out = Command::new("adb")
+        .args(["-s", &serial, "shell", &cmd])
+        .output()
+        .map_err(|e| format!("ADB launch failed: {}", e))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "ADB open URL failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
 }
 
 pub fn query_tv_media_blocking() -> Option<TvMediaStateInfo> {
@@ -1833,6 +1861,7 @@ pub async fn start_tv_media_watcher(
                 position_ms: info.position_ms,
                 duration_ms: info.duration_ms,
                 can_seek: Some(info.can_seek),
+                url: info.url,
                 muted: Some(info.muted),
             },
         );

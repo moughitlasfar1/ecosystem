@@ -5,7 +5,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../core/clipboard_bridge.dart';
+import '../core/connection_grace.dart';
 import '../core/discovery_service.dart';
+import '../core/handoff_url.dart';
 import '../core/l10n.dart';
 import '../core/pairing_service.dart';
 import '../core/protocol.dart';
@@ -57,6 +59,18 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   int _tabIndex = 0; // 0 = PC Touchpad, 1 = TV Remote, 2 = Files
   bool _homeSheetMode = true; // Minimal 3-zone one-handed bottom sheet on Home
   String _activeTarget = 'pc'; // 'pc' | 'phone' | 'tv'
+  bool _userPickedTarget = false;
+  bool _didAutoTarget = false;
+  late final ConnectionGraceTracker _pcGrace = ConnectionGraceTracker(
+    onChanged: (_) {
+      if (mounted) setState(() {});
+    },
+  );
+  late final ConnectionGraceTracker _tvGrace = ConnectionGraceTracker(
+    onChanged: (_) {
+      if (mounted) setState(() {});
+    },
+  );
   final InMemoryClipboardRingBuffer _recentClipboard =
       InMemoryClipboardRingBuffer(maxItems: 3);
   bool _keyboardBarOpen = false;
@@ -386,7 +400,17 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     } catch (_) {}
 
     _peersSub = _discovery.peersStream.listen(_onPeersDiscovered);
-    _sharedFilesSub = widget.platformBridge.sharedFilesStream.listen(_onSharedFilesReceived);
+    _sharedFilesSub =
+        widget.platformBridge.sharedFilesBatchStream.listen((batch) {
+      final paths = (batch['paths'] as List?)?.cast<String>() ?? const [];
+      final target = (batch['target'] as String?) ?? '';
+      unawaited(
+        _onSharedFilesReceived(
+          paths,
+          preferredTarget: target.isNotEmpty ? target : null,
+        ),
+      );
+    });
     _sharedTextSub = widget.platformBridge.sharedTextStream.listen(_onSharedTextReceived);
     _launchActionSub = widget.platformBridge.launchActionStream.listen(_handleLaunchAction);
     _voiceEventSub = widget.platformBridge.voiceEventStream.listen(_onPlatformVoiceEvent);
@@ -411,9 +435,18 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     if (pendingAction != null) {
       unawaited(_handleLaunchAction(pendingAction));
     }
-    final pendingShared = await widget.platformBridge.consumePendingSharedFiles();
-    if (pendingShared.isNotEmpty) {
-      unawaited(_onSharedFilesReceived(pendingShared));
+    final pendingSharedBatch =
+        await widget.platformBridge.consumePendingSharedFilesBatch();
+    final pendingPaths =
+        (pendingSharedBatch['paths'] as List?)?.cast<String>() ?? const [];
+    final pendingTarget = (pendingSharedBatch['target'] as String?) ?? '';
+    if (pendingPaths.isNotEmpty) {
+      unawaited(
+        _onSharedFilesReceived(
+          pendingPaths,
+          preferredTarget: pendingTarget.isNotEmpty ? pendingTarget : null,
+        ),
+      );
     }
     final pendingTexts = await widget.platformBridge.consumePendingSharedText();
     for (final item in pendingTexts) {
@@ -484,7 +517,10 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     }
   }
 
-  Future<void> _onSharedFilesReceived(List<String> paths) async {
+  Future<void> _onSharedFilesReceived(
+    List<String> paths, {
+    String? preferredTarget,
+  }) async {
     if (paths.isEmpty || _transferService == null) return;
 
     // On cold start from Android Share Sheet, give saved peers a short moment to authenticate.
@@ -493,7 +529,9 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           _pcAuthenticated && _pcPeer != null && _pcCaps.contains('files.v2');
       final tvReady =
           _tvAuthenticated && _tvPeer != null && _tvCaps.contains('files.v2');
-      if (pcReady || tvReady) break;
+      if (preferredTarget == 'pc' && pcReady) break;
+      if (preferredTarget == 'tv' && tvReady) break;
+      if (preferredTarget == null && (pcReady || tvReady)) break;
       await Future<void>.delayed(const Duration(milliseconds: 300));
       if (!mounted) return;
     }
@@ -504,7 +542,11 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
         _tvAuthenticated && _tvPeer != null && _tvCaps.contains('files.v2');
 
     String? choice;
-    if (pcOk && tvOk) {
+    if (preferredTarget == 'pc' && pcOk) {
+      choice = 'pc';
+    } else if (preferredTarget == 'tv' && tvOk) {
+      choice = 'tv';
+    } else if (pcOk && tvOk) {
       if (!mounted) return;
       final label = paths.length == 1
           ? 'Send file to…'
@@ -610,44 +652,120 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   Future<void> _onSharedTextReceived(Map<String, String> item) async {
     final text = (item['text'] ?? '').trim();
     final title = (item['title'] ?? '').trim();
+    final preferredTarget = (item['target'] ?? '').trim();
+    final rawPosMs = int.tryParse(item['position_ms'] ?? '');
     if (text.isEmpty) return;
 
     for (var i = 0; i < 10; i++) {
-      if (_pcAuthenticated) break;
+      final pcReady = _pcAuthenticated || _nativePcConnected;
+      final tvReady = _tvAuthenticated || _nativeTvConnected;
+      if (preferredTarget == 'pc' && pcReady) break;
+      if (preferredTarget == 'tv' && (tvReady || pcReady)) break;
+      if (preferredTarget.isEmpty && (pcReady || tvReady)) break;
       await Future<void>.delayed(const Duration(milliseconds: 300));
       if (!mounted) return;
     }
 
-    if (!_pcAuthenticated) {
-      _showToast('Connect & pair with PC to hand off link');
+    final pcReady = _pcAuthenticated || _nativePcConnected;
+    final tvReady = _tvAuthenticated || _nativeTvConnected;
+    String? chosenTarget;
+    if (preferredTarget == 'pc' && pcReady) {
+      chosenTarget = 'pc';
+    } else if (preferredTarget == 'tv' && (tvReady || pcReady)) {
+      chosenTarget = 'tv';
+    } else if (pcReady && tvReady) {
+      if (!mounted) return;
+      chosenTarget = await showModalBottomSheet<String>(
+        context: context,
+        showDragHandle: true,
+        builder: (ctx) {
+          final sheetCs = Theme.of(ctx).colorScheme;
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    'Continue on…',
+                    style: TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.w900,
+                      color: sheetCs.onSurface,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  _peerTile(
+                    icon: Icons.computer_rounded,
+                    title: _pcPeer?.name ?? 'CachyOS',
+                    subtitle: 'Open link with timestamp resume',
+                    active: true,
+                    accentBg: sheetCs.primaryContainer,
+                    accentFg: sheetCs.onPrimaryContainer,
+                    onTap: () => Navigator.pop(ctx, 'pc'),
+                  ),
+                  const SizedBox(height: 10),
+                  _peerTile(
+                    icon: Icons.tv_rounded,
+                    title: _tvPeer?.name ?? 'Smart TV',
+                    subtitle: 'Open right on TV with timestamp resume',
+                    active: true,
+                    accentBg: sheetCs.secondaryContainer,
+                    accentFg: sheetCs.onSecondaryContainer,
+                    onTap: () => Navigator.pop(ctx, 'tv'),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      );
+      if (chosenTarget == null) return;
+    } else if (pcReady) {
+      chosenTarget = 'pc';
+    } else if (tvReady) {
+      chosenTarget = 'tv';
+    } else {
+      _showToast('Connect & pair a device to hand off link');
       return;
     }
 
+    final destLabel = chosenTarget == 'tv'
+        ? (_tvPeer?.name ?? 'Smart TV')
+        : (_pcPeer?.name ?? 'CachyOS');
     final urlMatch = RegExp(r'https?://[^\s<>"]+').firstMatch(text);
     if (urlMatch != null) {
-      final url = urlMatch.group(0)!;
-      _pcWs.send(
-        EcosystemMessage.handoffActivity(
-          deviceId: _deviceId,
-          activityType: 'url',
-          url: url,
-          title: title.isNotEmpty ? title : null,
-          autoOpen: true,
-        ),
+      final rawUrl = urlMatch.group(0)!;
+      final posMs = extractHandoffTimestampMs(rawUrl) ??
+          (rawPosMs != null && rawPosMs >= 1000 ? rawPosMs : null);
+      final finalUrl = applyHandoffTimestamp(rawUrl, posMs);
+      final msg = EcosystemMessage.handoffActivity(
+        deviceId: _deviceId,
+        activityType: 'url',
+        url: finalUrl,
+        title: title.isNotEmpty ? title : null,
+        autoOpen: true,
+        positionMs: posMs,
+        target: chosenTarget,
       );
+      await _sendRemoteMessage(msg, target: chosenTarget);
       await HapticFeedback.lightImpact();
-      _showToast('Sent ✓ Opened link on ${_pcPeer?.name ?? "PC"}');
+      final atSuffix = posMs != null && posMs >= 1000
+          ? ' at ${formatHandoffTimestamp(posMs)}'
+          : '';
+      _showToast('Handoff ✓ Opened on $destLabel$atSuffix');
     } else {
-      _pcWs.send(
-        EcosystemMessage.handoffActivity(
-          deviceId: _deviceId,
-          activityType: 'text',
-          text: text,
-          title: title.isNotEmpty ? title : null,
-        ),
+      final msg = EcosystemMessage.handoffActivity(
+        deviceId: _deviceId,
+        activityType: 'text',
+        text: text,
+        title: title.isNotEmpty ? title : null,
+        target: chosenTarget,
       );
+      await _sendRemoteMessage(msg, target: chosenTarget);
       await HapticFeedback.lightImpact();
-      _showToast('Sent ✓ Text copied to ${_pcPeer?.name ?? "PC"}');
+      _showToast('Sent ✓ Text copied to $destLabel');
     }
   }
 
@@ -2066,6 +2184,50 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     );
   }
 
+  String? _resumableUrlFor(Map<String, dynamic>? media) {
+    if (media == null) return null;
+    if ((media['status'] as String?) == 'stopped') return null;
+    final raw = (media['url'] as String?)?.trim() ?? '';
+    return isSafeHandoffWebUrl(raw) ? raw : null;
+  }
+
+  Future<void> _handoffMediaFrom(String source, Map<String, dynamic> media) async {
+    final rawUrl = _resumableUrlFor(media);
+    if (rawUrl == null) return;
+    final posMs = (media['position_ms'] as num?)?.toInt();
+    final finalUrl = applyHandoffTimestamp(rawUrl, posMs);
+    final atSuffix =
+        posMs != null && posMs >= 1000 ? ' at ${formatHandoffTimestamp(posMs)}' : '';
+
+    if (source == 'tv') {
+      // Smart TV -> Phone (and auto-pause TV)
+      final opened = await widget.platformBridge.openWebUrl(finalUrl);
+      if (opened) {
+        _sendTvMediaControl('pause');
+        _showToast('Continued on Phone$atSuffix');
+      }
+      return;
+    }
+
+    // PC -> Smart TV (and auto-pause PC)
+    final msg = EcosystemMessage.handoffActivity(
+      deviceId: _deviceId,
+      activityType: 'url',
+      url: finalUrl,
+      title: (media['title'] as String?)?.trim(),
+      autoOpen: true,
+      positionMs: posMs,
+      target: 'tv',
+    );
+    final ok = await _sendRemoteMessage(msg, target: 'tv');
+    if (ok) {
+      if ((media['status'] as String?) == 'playing') {
+        _sendMediaControl('pause');
+      }
+      _showToast('Opening on Smart TV$atSuffix');
+    }
+  }
+
   String _headerTitle() {
     if (_tabIndex == 2) return widget.l10n.t('files.title');
     if (_tabIndex == 1) return _tvPeer?.name ?? 'Android TV';
@@ -2093,6 +2255,8 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     _launchActionSub?.cancel();
     _voiceEventSub?.cancel();
     _transferService?.dispose();
+    _pcGrace.dispose();
+    _tvGrace.dispose();
     _discovery.dispose();
     _deskAppsCtrl.close();
     _deskCaptureCtrl.close();
@@ -2109,8 +2273,21 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
 
     final screenSize = MediaQuery.of(context).size;
 
-    final pcOnline = _pcAuthenticated || _nativePcConnected;
-    final tvOnline = _tvAuthenticated || _nativeTvConnected;
+    final rawPcOnline = _pcAuthenticated || _nativePcConnected;
+    final rawTvOnline = _tvAuthenticated || _nativeTvConnected;
+    _pcGrace.update(rawPcOnline);
+    _tvGrace.update(rawTvOnline);
+    final pcOnline = _pcGrace.displayConnected;
+    final tvOnline = _tvGrace.displayConnected;
+    if (!_didAutoTarget && !_userPickedTarget && (rawPcOnline || rawTvOnline)) {
+      _didAutoTarget = true;
+      _activeTarget = chooseSmartInitialTarget(
+        tvPlaying: _tvMedia?['status'] == 'playing',
+        pcPlaying: _pcMedia?['status'] == 'playing',
+        pcConnected: rawPcOnline,
+        tvConnected: rawTvOnline,
+      );
+    }
     final anyConnected = pcOnline || tvOnline;
     final homeDevices = [
       HomeDevicePill(
@@ -2169,8 +2346,18 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                               Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
+                                  ClipRRect(
+                                    borderRadius: BorderRadius.circular(5),
+                                    child: Image.asset(
+                                      'assets/ecosystem_mark.png',
+                                      width: 22,
+                                      height: 22,
+                                      semanticLabel: 'Ecosystem',
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
                                   EcosystemStatusDot(connected: anyConnected, size: 10),
-                                  const SizedBox(width: 10),
+                                  const SizedBox(width: 8),
                                   Text(
                                     'Ecosystem',
                                     style: TextStyle(
@@ -2297,11 +2484,18 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                           devices: homeDevices,
                           activeTarget: _activeTarget,
                           onSelectTarget: (id) {
-                            setState(() => _activeTarget = id);
+                            setState(() {
+                              _userPickedTarget = true;
+                              _activeTarget = id;
+                            });
                           },
                           activeMedia: activeHomeMedia,
                           activeOnline: activeHomeOnline,
                           onMediaControl: _controlActiveMedia,
+                          onHandoff: _resumableUrlFor(activeHomeMedia) != null
+                              ? () => unawaited(_handoffMediaFrom(_activeTarget, activeHomeMedia!))
+                              : null,
+                          handoffLabel: _activeTarget == 'tv' ? 'On Phone' : 'On TV',
                           recentClipboard: _recentClipboard.items,
                           onCopyClip: _copyRecentClipboardItem,
                           onSendClip: _sendRecentClipboardItem,
@@ -2541,6 +2735,10 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                                 setState(() => _keyboardBarOpen = true),
                             onCloseKeyboard: () =>
                                 setState(() => _keyboardBarOpen = false),
+                            onHandoff: _resumableUrlFor(_tvMedia) != null
+                                ? () => unawaited(_handoffMediaFrom('tv', _tvMedia!))
+                                : null,
+                            handoffTooltip: 'Continue on Phone',
                           ),
                           FilesScreen(
                             platformBridge: widget.platformBridge,

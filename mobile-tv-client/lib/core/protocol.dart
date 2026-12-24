@@ -223,6 +223,8 @@ class EcosystemMessage {
     String? title,
     String? text,
     bool autoOpen = false,
+    int? positionMs,
+    String? target,
   }) =>
       EcosystemMessage(
         type: 'handoff_activity',
@@ -235,6 +237,8 @@ class EcosystemMessage {
           if (title != null && title.isNotEmpty) 'title': title,
           if (text != null) 'text': text,
           'auto_open': autoOpen,
+          if (positionMs != null && positionMs >= 0) 'position_ms': positionMs,
+          if (target != null && target.isNotEmpty) 'target': target,
         },
       );
 

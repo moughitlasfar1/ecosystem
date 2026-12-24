@@ -1759,11 +1759,44 @@ class EcosystemClipboardService : Service() {
 
                 "handoff_activity" -> {
                     if (!state.authenticated) return
+                    val target = obj.optString("target", "").trim().lowercase()
+                    val myRole = if (isRunningOnTv()) "tv" else "phone"
+                    if (target.isNotEmpty() && target != myRole) return
                     val url = obj.optString("url", "").trim()
                     val title = obj.optString("title", "").trim()
-                    val lower = url.lowercase()
-                    if (lower.startsWith("https://") || lower.startsWith("http://")) {
-                        postHandoffNotification(title, url)
+                    val autoOpen = obj.optBoolean("auto_open", false)
+                    val posMs = if (obj.has("position_ms") && !obj.isNull("position_ms")) {
+                        obj.optLong("position_ms", 0L).takeIf { it >= 0L }
+                    } else {
+                        null
+                    }
+                    if (HandoffUrlHelper.isSafeWebUrl(url)) {
+                        val finalUrl = HandoffUrlHelper.applyTimestamp(url, posMs)
+                        if (isRunningOnTv() && autoOpen) {
+                            mainHandler.post {
+                                try {
+                                    val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(finalUrl)).apply {
+                                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                                    }
+                                    startActivity(viewIntent)
+                                    if (posMs != null && posMs >= 1000L) {
+                                        mainHandler.postDelayed({
+                                            try {
+                                                val snap = EcosystemNotificationListener.queryActiveMediaSnapshotJson(this, "tv")
+                                                val curPos = snap?.first?.optLong("position_ms", 0L) ?: 0L
+                                                if (curPos < 3000L) {
+                                                    EcosystemNotificationListener.dispatchMediaTransportAction(this, "seek", posMs)
+                                                }
+                                            } catch (_: Exception) {
+                                            }
+                                        }, 2800L)
+                                    }
+                                } catch (_: Exception) {
+                                }
+                            }
+                        } else {
+                            postHandoffNotification(title, finalUrl, posMs)
+                        }
                     }
                 }
 
@@ -2447,7 +2480,7 @@ class EcosystemClipboardService : Service() {
         }
     }
 
-    private fun postHandoffNotification(title: String, url: String) {
+    private fun postHandoffNotification(title: String, url: String, positionMs: Long? = null) {
         mainHandler.post {
             try {
                 val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
@@ -2465,8 +2498,14 @@ class EcosystemClipboardService : Service() {
                     @Suppress("DEPRECATION")
                     Notification.Builder(this)
                 }
+                val atSuffix = if (positionMs != null && positionMs >= 1000L) {
+                    " at ${HandoffUrlHelper.formatTimestamp(positionMs)}"
+                } else {
+                    ""
+                }
+                val heading = if (title.isNotEmpty()) "Continue: $title$atSuffix" else "Continue from PC$atSuffix"
                 val notif = builder
-                    .setContentTitle(if (title.isNotEmpty()) "Continue: $title" else "Continue from PC")
+                    .setContentTitle(heading)
                     .setContentText(url)
                     .setSmallIcon(android.R.drawable.ic_menu_share)
                     .setAutoCancel(true)

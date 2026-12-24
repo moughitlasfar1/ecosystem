@@ -1189,6 +1189,49 @@ class LocalPeerServer(
                 forwardToFlutter(raw)
             }
 
+            "handoff_activity" -> {
+                val actType = obj.optString("activity_type", "url")
+                val url = obj.optString("url", "").trim()
+                val text = obj.optString("text", "")
+                val posMs = if (obj.has("position_ms") && !obj.isNull("position_ms")) {
+                    obj.optLong("position_ms", 0L).takeIf { it >= 0L }
+                } else {
+                    null
+                }
+                if (actType == "url" && HandoffUrlHelper.isSafeWebUrl(url)) {
+                    val finalUrl = HandoffUrlHelper.applyTimestamp(url, posMs)
+                    mainHandler.post {
+                        try {
+                            val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(finalUrl)).apply {
+                                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                            }
+                            context.startActivity(viewIntent)
+                            if (posMs != null && posMs >= 1000L) {
+                                mainHandler.postDelayed({
+                                    try {
+                                        val snap = EcosystemNotificationListener.queryActiveMediaSnapshotJson(context, "tv")
+                                        val curPos = snap?.first?.optLong("position_ms", 0L) ?: 0L
+                                        if (curPos < 3000L) {
+                                            EcosystemNotificationListener.dispatchMediaTransportAction(context, "seek", posMs)
+                                        }
+                                    } catch (_: Exception) {
+                                    }
+                                }, 2800L)
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
+                } else if (actType == "text" && text.isNotEmpty()) {
+                    mainHandler.post {
+                        try {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(android.content.ClipData.newPlainText("Ecosystem Handoff", text))
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            }
+
             "tv_voice_search" -> {
                 val act = obj.optString("action", "")
                 val query = obj.optString("query", "").trim()

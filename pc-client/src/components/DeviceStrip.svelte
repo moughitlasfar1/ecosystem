@@ -1,5 +1,6 @@
 <script lang="ts">
   import { getCurrentWindow } from '@tauri-apps/api/window';
+  import ecosystemMark from '../assets/ecosystem-mark.png';
 
   export type TargetDevice = 'pc' | 'phone' | 'tv';
 
@@ -41,6 +42,7 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="title-row" onmousedown={startDrag}>
     <div class="brand">
+      <img src={ecosystemMark} alt="" width="18" height="18" class="brand-mark" aria-hidden="true" />
       <span
         class="status-dot"
         class:connected={anyConnected}
@@ -131,6 +133,12 @@
     align-items: center;
     gap: 8px;
     min-width: 0;
+  }
+
+  .brand-mark {
+    display: block;
+    flex-shrink: 0;
+    border-radius: 4px;
   }
 
   .brand-name {

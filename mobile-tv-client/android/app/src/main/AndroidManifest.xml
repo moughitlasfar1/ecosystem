@@ -53,6 +53,7 @@
         android:label="Ecosystem"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
+        android:banner="@drawable/tv_banner"
         android:usesCleartextTraffic="true">
 
         <activity
@@ -79,28 +80,64 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
+        </activity>
 
-            <!-- Android Share Sheet: SEND text / URL handoff -->
+        <!-- Lightweight transparent Share Sheet receiver (instant toast, no UI flash for text/URLs) -->
+        <activity
+            android:name=".ShareReceiverActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- Explicit Android Share Sheet Target: Send to CachyOS -->
+        <activity-alias
+            android:name=".ShareToPcAlias"
+            android:targetActivity=".ShareReceiverActivity"
+            android:exported="true"
+            android:label="Send to CachyOS"
+            android:icon="@mipmap/ic_launcher">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />
             </intent-filter>
-
-            <!-- Android Share Sheet: SEND single file (*/*) -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="*/*" />
             </intent-filter>
-
-            <!-- Android Share Sheet: SEND_MULTIPLE files (*/*) -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND_MULTIPLE" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="*/*" />
             </intent-filter>
-        </activity>
+        </activity-alias>
+
+        <!-- Explicit Android Share Sheet Target: Send to Smart TV -->
+        <activity-alias
+            android:name=".ShareToTvAlias"
+            android:targetActivity=".ShareReceiverActivity"
+            android:exported="true"
+            android:label="Send to Smart TV"
+            android:icon="@mipmap/ic_launcher">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity-alias>
 
         <!-- Persistent ForegroundService for LAN companion mesh (connectedDevice|microphone) -->
         <service

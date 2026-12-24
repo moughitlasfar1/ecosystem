@@ -10,6 +10,7 @@
     onAction,
     onVolumeChange,
     onSeek,
+    onHandoff,
   }: {
     target: TargetDevice;
     targetLabel: string;
@@ -18,6 +19,7 @@
     onAction: (action: 'previous' | 'play_pause' | 'next' | 'volume_mute' | 'rewind' | 'fast_forward') => void;
     onVolumeChange: (volume: number) => void;
     onSeek: (positionMs: number) => void;
+    onHandoff?: (toTarget: 'pc' | 'phone' | 'tv') => void;
   } = $props();
 
   let dragVolume = $state<number | null>(null);
@@ -256,6 +258,23 @@
 
     <span class="vol-pct">{isMuted ? 'Muted' : `${currentVolumePct}%`}</span>
   </div>
+
+  {#if onHandoff && media?.status !== 'stopped' && media?.title?.trim() && media?.url && /^https?:\/\//i.test(media.url)}
+    <div class="handoff-row">
+      {#if target === 'pc'}
+        <button type="button" class="handoff-pill" onclick={() => onHandoff('phone')}>
+          Continue on Phone
+        </button>
+        <button type="button" class="handoff-pill" onclick={() => onHandoff('tv')}>
+          Continue on TV
+        </button>
+      {:else if target === 'tv'}
+        <button type="button" class="handoff-pill" onclick={() => onHandoff('pc')}>
+          Continue on PC
+        </button>
+      {/if}
+    </div>
+  {/if}
 </section>
 
 <style>
@@ -289,6 +308,28 @@
     letter-spacing: 0.08em;
     color: var(--m3-primary);
     margin-bottom: 3px;
+  }
+
+  .handoff-row {
+    display: flex;
+    gap: 6px;
+  }
+
+  .handoff-pill {
+    flex: 1;
+    border: none;
+    height: 26px;
+    border-radius: 999px;
+    background: var(--m3-surface-low, rgba(128, 128, 128, 0.1));
+    color: var(--m3-ink);
+    font-size: 10.5px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: opacity var(--motion-fast) var(--ease-out);
+  }
+
+  .handoff-pill:hover {
+    opacity: 0.85;
   }
 
   .media-title {

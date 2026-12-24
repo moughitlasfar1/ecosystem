@@ -282,6 +282,7 @@ mod imp {
                     position_ms: None,
                     duration_ms: None,
                     can_seek: None,
+                    url: None,
                     can_next: true,
                     can_prev: true,
                 });
@@ -299,6 +300,7 @@ mod imp {
             position_ms: None,
             duration_ms: None,
             can_seek: Some(false),
+            url: None,
             can_next: false,
             can_prev: false,
         })

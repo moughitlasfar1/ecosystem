@@ -73,6 +73,7 @@ export interface HandoffItem {
   url?: string;
   title?: string;
   text?: string;
+  position_ms?: number | null;
   timestamp: number;
 }
 
@@ -115,6 +116,7 @@ export interface MediaStateInfo {
   position_ms?: number | null;
   duration_ms?: number | null;
   can_seek?: boolean | null;
+  url?: string | null;
   can_next: boolean;
   can_prev: boolean;
 }

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../core/clipboard_bridge.dart';
+import '../core/connection_grace.dart';
 import '../core/discovery_service.dart';
 import '../core/l10n.dart';
 import '../core/pairing_service.dart';
@@ -73,6 +74,11 @@ class _TvHomeScreenState extends State<TvHomeScreen>
   bool _tvAccessibilityEnabled = false;
   bool _setupDismissed = false;
   bool _forceShowSetup = false;
+  late final ConnectionGraceTracker _linkGrace = ConnectionGraceTracker(
+    onChanged: (_) {
+      if (mounted) setState(() {});
+    },
+  );
   StreamSubscription? _incomingSub;
   StreamSubscription? _localPeerSub;
   StreamSubscription? _peersSub;
@@ -605,6 +611,7 @@ class _TvHomeScreenState extends State<TvHomeScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _pinPollTimer?.cancel();
+    _linkGrace.dispose();
     _incomingSub?.cancel();
     _localPeerSub?.cancel();
     _peersSub?.cancel();
@@ -620,8 +627,10 @@ class _TvHomeScreenState extends State<TvHomeScreen>
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final isLinked = _authenticated || _phoneActive;
-    final isPaired = _authenticated || _phoneActive || _hub != null;
+    final rawLinked = _authenticated || _phoneActive;
+    _linkGrace.update(rawLinked);
+    final isLinked = _linkGrace.displayConnected;
+    final isPaired = rawLinked || _hub != null;
     final allTvStepsComplete =
         isPaired && _tvNotifAccessEnabled && _tvAccessibilityEnabled;
     final showSetupOverlay = shouldShowTvChecklist(
