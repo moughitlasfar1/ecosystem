@@ -351,6 +351,7 @@ mod imp {
                     duration_ms: info.duration_ms,
                     can_seek: info.can_seek,
                     muted: info.muted,
+                    url: info.url,
                 },
             );
             if let Ok(serialized) = serde_json::to_string(&envelope) {
