@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../core/theme_manager.dart';
@@ -25,7 +26,8 @@ class OneHandedHomeSheet extends StatefulWidget {
   final ValueChanged<String> onSelectTarget;
   final Map<String, dynamic>? activeMedia;
   final bool activeOnline;
-  final void Function(String action, {double? volume}) onMediaControl;
+  final void Function(String action, {double? volume, int? positionMs})
+      onMediaControl;
   final List<RecentClipboardItem> recentClipboard;
   final ValueChanged<RecentClipboardItem> onCopyClip;
   final ValueChanged<RecentClipboardItem> onSendClip;
@@ -59,12 +61,74 @@ class OneHandedHomeSheet extends StatefulWidget {
 
 class _OneHandedHomeSheetState extends State<OneHandedHomeSheet> {
   double? _dragVolume;
+  double? _scrubPosMs;
+  Timer? _ticker;
+  int _basePosMs = 0;
+  DateTime? _syncedAt;
+  String _trackKey = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _syncClock();
+    _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted || _scrubPosMs != null) return;
+      if (widget.activeMedia?['status'] == 'playing') {
+        setState(() {});
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _ticker?.cancel();
+    super.dispose();
+  }
+
+  void _syncClock() {
+    final m = widget.activeMedia;
+    final key = '${widget.activeTarget}|${m?['player'] ?? ''}|${m?['title'] ?? ''}';
+    final pos = (m?['position_ms'] as num?)?.toInt();
+    final st = (m?['status'] as String?) ?? 'stopped';
+    final changed = key != _trackKey;
+    _trackKey = key;
+    if (changed) _scrubPosMs = null;
+    if (pos != null && pos >= 0) {
+      _basePosMs = pos;
+      _syncedAt = st == 'playing' ? DateTime.now() : null;
+    } else if (changed) {
+      _basePosMs = 0;
+      _syncedAt = null;
+    } else if (st != 'playing') {
+      _syncedAt = null;
+    }
+  }
+
+  int _livePosMs(Map<String, dynamic>? m, int durMs) {
+    final st = (m?['status'] as String?) ?? 'stopped';
+    var pos = _basePosMs;
+    if (st == 'playing' && _syncedAt != null) {
+      pos += DateTime.now().difference(_syncedAt!).inMilliseconds;
+    }
+    return pos.clamp(0, durMs);
+  }
+
+  static String _fmtMs(int ms) {
+    final total = (ms < 0 ? 0 : ms) ~/ 1000;
+    final m = total ~/ 60;
+    final s = total % 60;
+    return '$m:${s.toString().padLeft(2, '0')}';
+  }
 
   @override
   void didUpdateWidget(covariant OneHandedHomeSheet oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.activeTarget != widget.activeTarget) {
       _dragVolume = null;
+    }
+    if (oldWidget.activeTarget != widget.activeTarget ||
+        oldWidget.activeMedia != widget.activeMedia) {
+      _syncClock();
     }
   }
 
@@ -247,7 +311,90 @@ class _OneHandedHomeSheetState extends State<OneHandedHomeSheet> {
                     ),
                   ],
                 ),
-                const SizedBox(height: 12),
+                const SizedBox(height: 8),
+                if (widget.activeOnline &&
+                    status != 'stopped' &&
+                    ((media?['duration_ms'] as num?)?.toInt() ?? 0) > 0 &&
+                    (media?['can_seek'] as bool? ?? true)) ...[
+                  Builder(
+                    builder: (context) {
+                      final durMs = (media!['duration_ms'] as num).toInt();
+                      final curMs = _scrubPosMs != null
+                          ? _scrubPosMs!.round().clamp(0, durMs)
+                          : _livePosMs(media, durMs);
+                      return Column(
+                        children: [
+                          SliderTheme(
+                            data: SliderTheme.of(context).copyWith(
+                              trackHeight: 3,
+                              overlayShape: const RoundSliderOverlayShape(
+                                overlayRadius: 10,
+                              ),
+                              thumbShape: const RoundSliderThumbShape(
+                                enabledThumbRadius: 6,
+                              ),
+                            ),
+                            child: Slider(
+                              min: 0.0,
+                              max: durMs.toDouble(),
+                              value: curMs.toDouble(),
+                              onChanged: (v) => setState(() => _scrubPosMs = v),
+                              onChangeEnd: (v) {
+                                final targetMs = v.round();
+                                setState(() {
+                                  _scrubPosMs = null;
+                                  _basePosMs = targetMs;
+                                  _syncedAt =
+                                      isPlaying ? DateTime.now() : null;
+                                });
+                                HapticFeedback.selectionClick();
+                                widget.onMediaControl(
+                                  'seek',
+                                  positionMs: targetMs,
+                                );
+                              },
+                            ),
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 4),
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Text(
+                                  _fmtMs(curMs),
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w700,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures()
+                                    ],
+                                    color: cs.onSurfaceVariant,
+                                  ),
+                                ),
+                                Text(
+                                  _fmtMs(durMs),
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w700,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures()
+                                    ],
+                                    color: cs.onSurfaceVariant,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+                  const SizedBox(height: 6),
+                ],
                 Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [

@@ -190,7 +190,11 @@
     applyAndSyncTheme({ ...themeConfig, presetId: preset.id, seed: preset.seed });
   }
 
-  async function invokeMedia(action: string, volume: number | null) {
+  async function invokeMedia(
+    action: string,
+    volume: number | null,
+    positionMs: number | null = null,
+  ) {
     const cmd =
       activeTarget === 'tv'
         ? 'control_tv_media'
@@ -198,19 +202,25 @@
           ? 'control_phone_media'
           : 'control_pc_media';
     try {
-      await invoke(cmd, { action, volume });
+      await invoke(cmd, { action, volume, positionMs });
       setTimeout(refreshAll, 140);
     } catch (e) {
       showToast(String(e));
     }
   }
 
-  function handleMediaAction(action: 'previous' | 'play_pause' | 'next' | 'volume_mute') {
-    invokeMedia(action, null);
+  function handleMediaAction(
+    action: 'previous' | 'play_pause' | 'next' | 'volume_mute' | 'rewind' | 'fast_forward',
+  ) {
+    invokeMedia(action, null, null);
   }
 
   function handleVolumeChange(volume: number) {
-    invokeMedia('set_volume', volume);
+    invokeMedia('set_volume', volume, null);
+  }
+
+  function handleSeek(positionMs: number) {
+    invokeMedia('seek', null, positionMs);
   }
 
   async function handleCopyClip(id: string) {
@@ -397,6 +407,7 @@
       online={activeOnline}
       onAction={handleMediaAction}
       onVolumeChange={handleVolumeChange}
+      onSeek={handleSeek}
     />
 
     <ClipboardQuickDrop

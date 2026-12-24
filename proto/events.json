@@ -403,9 +403,11 @@
         "volume": { "type": "number", "minimum": 0, "maximum": 1 },
         "can_next": { "type": "boolean" },
         "can_prev": { "type": "boolean" },
-        "target": { "type": "string", "enum": ["pc", "tv"] },
+        "target": { "type": "string", "enum": ["pc", "tv", "phone"] },
         "package_name": { "type": "string" },
         "position_ms": { "type": "integer", "minimum": 0 },
+        "duration_ms": { "type": "integer", "minimum": 0 },
+        "can_seek": { "type": "boolean" },
         "muted": { "type": "boolean" }
       },
       "required": ["player", "status", "title"]
@@ -424,6 +426,7 @@
             "stop",
             "rewind",
             "fast_forward",
+            "seek",
             "volume_up",
             "volume_down",
             "volume_mute",
@@ -431,6 +434,7 @@
           ]
         },
         "volume": { "type": "number", "minimum": 0, "maximum": 1 },
+        "position_ms": { "type": "integer", "minimum": 0 },
         "target": { "type": "string", "enum": ["pc", "tv", "phone"] }
       },
       "required": ["action"]

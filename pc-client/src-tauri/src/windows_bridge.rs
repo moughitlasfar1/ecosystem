@@ -154,12 +154,26 @@ mod imp {
             .map_err(|e| format!("No active SMTC session: {}", e))
     }
 
-    pub fn handle_media_control(action: &str, volume: Option<f32>) -> Result<(), String> {
+    pub fn handle_media_control(
+        action: &str,
+        volume: Option<f32>,
+        position_ms: Option<u64>,
+    ) -> Result<(), String> {
         match action {
             "volume_up" => adjust_master_volume(0.05),
             "volume_down" => adjust_master_volume(-0.05),
             "volume_mute" => toggle_master_mute(),
             "set_volume" => set_master_volume(volume.unwrap_or(0.5)),
+            "seek" => {
+                let ms = position_ms.ok_or_else(|| "Missing position_ms for seek".to_string())?;
+                let sess = current_smtc_session()?;
+                let ticks = (ms as i64).saturating_mul(10_000);
+                sess.TryChangePlaybackPositionAsync(ticks)
+                    .map_err(|e| format!("SMTC TryChangePlaybackPositionAsync failed: {}", e))?
+                    .get()
+                    .map_err(|e| format!("SMTC TryChangePlaybackPositionAsync get failed: {}", e))?;
+                Ok(())
+            }
             "play_pause" => {
                 let sess = current_smtc_session()?;
                 sess.TryTogglePlayPauseAsync()
@@ -265,6 +279,9 @@ mod imp {
                     album,
                     volume,
                     muted,
+                    position_ms: None,
+                    duration_ms: None,
+                    can_seek: None,
                     can_next: true,
                     can_prev: true,
                 });
@@ -279,6 +296,9 @@ mod imp {
             album: None,
             volume: Some(vol),
             muted,
+            position_ms: None,
+            duration_ms: None,
+            can_seek: Some(false),
             can_next: false,
             can_prev: false,
         })
@@ -325,7 +345,9 @@ mod imp {
                     can_prev: Some(info.can_prev),
                     target: Some("pc".to_string()),
                     package_name: None,
-                    position_ms: None,
+                    position_ms: info.position_ms,
+                    duration_ms: info.duration_ms,
+                    can_seek: info.can_seek,
                     muted: info.muted,
                 },
             );

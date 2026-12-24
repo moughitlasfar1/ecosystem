@@ -16,6 +16,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import org.json.JSONObject
@@ -108,7 +109,133 @@ class EcosystemNotificationListener : NotificationListenerService() {
             svc.publishPhoneMediaSnapshot(force = true)
         }
 
-        fun dispatchMediaTransportAction(context: Context, action: String): Boolean {
+        fun computeLivePositionMs(pb: PlaybackState?, durationMs: Long?): Long? {
+            if (pb == null) return null
+            val base = pb.position
+            if (base < 0L) return null
+            val state = pb.state
+            val live = if (
+                (state == PlaybackState.STATE_PLAYING ||
+                    state == PlaybackState.STATE_FAST_FORWARDING ||
+                    state == PlaybackState.STATE_REWINDING) &&
+                pb.lastPositionUpdateTime > 0L
+            ) {
+                val now = SystemClock.elapsedRealtime()
+                val elapsed = (now - pb.lastPositionUpdateTime).coerceAtLeast(0L)
+                val speed = if (pb.playbackSpeed > 0f) pb.playbackSpeed else 1f
+                if (elapsed < 12L * 3600L * 1000L) {
+                    base + (elapsed * speed).toLong()
+                } else {
+                    base
+                }
+            } else {
+                base
+            }
+            return if (durationMs != null && durationMs > 0L) {
+                live.coerceIn(0L, durationMs)
+            } else {
+                live.coerceAtLeast(0L)
+            }
+        }
+
+        private fun mapPlaybackStatusStatic(stateCode: Int?): String {
+            return when (stateCode) {
+                PlaybackState.STATE_PLAYING,
+                PlaybackState.STATE_FAST_FORWARDING,
+                PlaybackState.STATE_REWINDING,
+                PlaybackState.STATE_SKIPPING_TO_NEXT,
+                PlaybackState.STATE_SKIPPING_TO_PREVIOUS,
+                PlaybackState.STATE_BUFFERING -> "playing"
+                PlaybackState.STATE_PAUSED -> "paused"
+                else -> "stopped"
+            }
+        }
+
+        fun queryActiveMediaSnapshotJson(
+            context: Context,
+            targetRole: String
+        ): Pair<JSONObject, String>? {
+            return try {
+                val mgr = instance?.mediaSessionManager
+                    ?: (context.getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager)
+                    ?: return null
+                val comp = ComponentName(context, EcosystemNotificationListener::class.java)
+                val external = mgr.getActiveSessions(comp).filter { it.packageName != context.packageName }
+                val primary = external.maxByOrNull { c ->
+                    when (mapPlaybackStatusStatic(c.playbackState?.state)) {
+                        "playing" -> 3
+                        "paused" -> 2
+                        else -> 1
+                    }
+                } ?: return null
+                val pb = primary.playbackState
+                val status = mapPlaybackStatusStatic(pb?.state)
+                val meta = primary.metadata
+                val title = (meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
+                    ?: meta?.getString(MediaMetadata.METADATA_KEY_TITLE)
+                    ?: "").trim()
+                val artist = (meta?.getString(MediaMetadata.METADATA_KEY_ARTIST)
+                    ?: meta?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
+                    ?: meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE))
+                    ?.trim()?.takeIf { it.isNotEmpty() }
+                val album = meta?.getString(MediaMetadata.METADATA_KEY_ALBUM)
+                    ?.trim()?.takeIf { it.isNotEmpty() }
+                val durationMs = meta?.getLong(MediaMetadata.METADATA_KEY_DURATION)?.takeIf { it > 0L }
+                val posMs = computeLivePositionMs(pb, durationMs)
+                val actions = pb?.actions ?: 0L
+                val canNext = actions == 0L || (actions and (PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_FAST_FORWARD)) != 0L
+                val canPrev = actions == 0L || (actions and (PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_REWIND)) != 0L
+                val canSeek = (actions == 0L && durationMs != null && durationMs > 0L) ||
+                    (actions and PlaybackState.ACTION_SEEK_TO) != 0L
+
+                val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                val curVol = audio?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 0
+                val maxVol = (audio?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 1).coerceAtLeast(1)
+                val muted = if (audio != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    audio.isStreamMute(AudioManager.STREAM_MUSIC)
+                } else {
+                    curVol == 0
+                }
+                val volScalar = (curVol.toFloat() / maxVol.toFloat()).coerceIn(0f, 1f)
+                val player = if (targetRole == "tv") {
+                    TvMediaDumpsysParser.friendlyPlayerName(primary.packageName)
+                } else {
+                    instance?.resolveAppLabel(primary.packageName) ?: primary.packageName
+                }
+
+                val json = JSONObject()
+                    .put("type", "media_state")
+                    .put("device_id", EcosystemClipboardService.currentDeviceId(context))
+                    .put("timestamp", System.currentTimeMillis())
+                    .put("target", targetRole)
+                    .put("player", player)
+                    .put("package_name", primary.packageName)
+                    .put("status", status)
+                    .put("title", title.ifEmpty { player })
+                    .put("volume", volScalar.toDouble())
+                    .put("muted", muted)
+                    .put("can_next", canNext)
+                    .put("can_prev", canPrev)
+                    .put("can_seek", canSeek)
+                if (artist != null) json.put("artist", artist)
+                if (album != null) json.put("album", album)
+                if (posMs != null) json.put("position_ms", posMs)
+                if (durationMs != null) json.put("duration_ms", durationMs)
+
+                val signature = "${primary.packageName}|$status|$title|$artist|$volScalar|$muted|$canNext|$canPrev|$canSeek|$durationMs"
+                json to signature
+            } catch (_: SecurityException) {
+                null
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        fun dispatchMediaTransportAction(
+            context: Context,
+            action: String,
+            positionMs: Long? = null
+        ): Boolean {
             val cleanAction = action.trim().lowercase()
             if (cleanAction !in setOf(
                     "play",
@@ -118,7 +245,8 @@ class EcosystemNotificationListener : NotificationListenerService() {
                     "previous",
                     "stop",
                     "rewind",
-                    "fast_forward"
+                    "fast_forward",
+                    "seek"
                 )
             ) {
                 return false
@@ -157,6 +285,15 @@ class EcosystemNotificationListener : NotificationListenerService() {
                     "stop" -> tc.stop()
                     "rewind" -> tc.rewind()
                     "fast_forward" -> tc.fastForward()
+                    "seek" -> {
+                        val target = positionMs ?: return false
+                        if (target < 0L) return false
+                        val acts = primary.playbackState?.actions ?: 0L
+                        if (acts != 0L && (acts and PlaybackState.ACTION_SEEK_TO) == 0L) {
+                            return false
+                        }
+                        tc.seekTo(target)
+                    }
                     else -> return false
                 }
                 true
@@ -394,7 +531,10 @@ class EcosystemNotificationListener : NotificationListenerService() {
                 val actions = pb?.actions ?: 0L
                 val canNext = actions == 0L || (actions and (PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_FAST_FORWARD)) != 0L
                 val canPrev = actions == 0L || (actions and (PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_REWIND)) != 0L
-                val posMs = pb?.position?.takeIf { it >= 0L }
+                val durationMs = meta?.getLong(MediaMetadata.METADATA_KEY_DURATION)?.takeIf { it > 0L }
+                val posMs = computeLivePositionMs(pb, durationMs)
+                val canSeek = (actions == 0L && durationMs != null && durationMs > 0L) ||
+                    (actions and PlaybackState.ACTION_SEEK_TO) != 0L
 
                 json.put("player", player)
                 json.put("package_name", primary.packageName)
@@ -403,10 +543,13 @@ class EcosystemNotificationListener : NotificationListenerService() {
                 if (artist != null) json.put("artist", artist)
                 if (album != null) json.put("album", album)
                 if (posMs != null) json.put("position_ms", posMs)
+                if (durationMs != null) json.put("duration_ms", durationMs)
+                json.put("can_seek", canSeek)
                 json.put("can_next", canNext)
                 json.put("can_prev", canPrev)
 
-                signature = "${primary.packageName}|$status|$title|$artist|$volScalar|$muted|$canNext|$canPrev"
+                val posBucket = (posMs ?: 0L) / 3000L
+                signature = "${primary.packageName}|$status|$title|$artist|$volScalar|$muted|$canNext|$canPrev|$canSeek|$durationMs|$posBucket"
             } else {
                 json.put("player", "Phone")
                 json.put("status", "stopped")

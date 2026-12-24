@@ -16,6 +16,9 @@ pub struct MediaStateInfo {
     pub album: Option<String>,
     pub volume: Option<f32>,
     pub muted: Option<bool>,
+    pub position_ms: Option<u64>,
+    pub duration_ms: Option<u64>,
+    pub can_seek: Option<bool>,
     pub can_next: bool,
     pub can_prev: bool,
 }
@@ -128,7 +131,7 @@ pub fn query_current_media() -> Option<MediaStateInfo> {
                     .args([
                         "metadata",
                         "--format",
-                        "{{playerName}}\t{{title}}\t{{artist}}\t{{album}}",
+                        "{{playerName}}\t{{title}}\t{{artist}}\t{{album}}\t{{mpris:length}}",
                     ])
                     .output()
                 {
@@ -148,6 +151,25 @@ pub fn query_current_media() -> Option<MediaStateInfo> {
                                 .map(|s| s.trim())
                                 .filter(|s| !s.is_empty())
                                 .map(String::from);
+                            let duration_ms = parts
+                                .get(4)
+                                .and_then(|s| s.trim().parse::<u64>().ok())
+                                .filter(|us| *us > 0)
+                                .map(|us| us / 1000);
+                            let position_ms = Command::new("playerctl")
+                                .arg("position")
+                                .output()
+                                .ok()
+                                .filter(|o| o.status.success())
+                                .and_then(|o| {
+                                    String::from_utf8_lossy(&o.stdout)
+                                        .trim()
+                                        .parse::<f64>()
+                                        .ok()
+                                })
+                                .filter(|s| s.is_finite() && *s >= 0.0)
+                                .map(|s| (s * 1000.0).round() as u64);
+                            let can_seek = Some(duration_ms.map(|d| d > 0).unwrap_or(false));
 
                             return Some(MediaStateInfo {
                                 player: if player.is_empty() {
@@ -165,6 +187,9 @@ pub fn query_current_media() -> Option<MediaStateInfo> {
                                 album,
                                 volume,
                                 muted,
+                                position_ms,
+                                duration_ms,
+                                can_seek,
                                 can_next: true,
                                 can_prev: true,
                             });
@@ -182,6 +207,9 @@ pub fn query_current_media() -> Option<MediaStateInfo> {
             album: None,
             volume: Some(vol),
             muted,
+            position_ms: None,
+            duration_ms: None,
+            can_seek: Some(false),
             can_next: false,
             can_prev: false,
         });
@@ -197,7 +225,11 @@ pub fn query_current_media() -> Option<MediaStateInfo> {
 }
 
 /// Executes a bidirectional MPRIS2 / PipeWire (Linux) or SMTC / CoreAudio (Windows) media control command.
-pub fn handle_media_control(action: &str, volume: Option<f32>) -> Result<(), String> {
+pub fn handle_media_control(
+    action: &str,
+    volume: Option<f32>,
+    position_ms: Option<u64>,
+) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         match action {
@@ -207,6 +239,14 @@ pub fn handle_media_control(action: &str, volume: Option<f32>) -> Result<(), Str
             "next" => run_cmd("playerctl", &["next"]),
             "previous" => run_cmd("playerctl", &["previous"]),
             "stop" => run_cmd("playerctl", &["stop"]),
+            "rewind" => run_cmd("playerctl", &["position", "10-"]),
+            "fast_forward" => run_cmd("playerctl", &["position", "10+"]),
+            "seek" => {
+                let ms = position_ms.ok_or_else(|| "Missing position_ms for seek".to_string())?;
+                let secs = (ms as f64) / 1000.0;
+                let arg = format!("{:.2}", secs);
+                run_cmd("playerctl", &["position", &arg])
+            }
             "volume_up" => run_cmd("pactl", &["set-sink-volume", "@DEFAULT_SINK@", "+5%"]),
             "volume_down" => run_cmd("pactl", &["set-sink-volume", "@DEFAULT_SINK@", "-5%"]),
             "volume_mute" => run_cmd("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "toggle"]),
@@ -220,11 +260,11 @@ pub fn handle_media_control(action: &str, volume: Option<f32>) -> Result<(), Str
     }
     #[cfg(target_os = "windows")]
     {
-        return crate::windows_bridge::handle_media_control(action, volume);
+        return crate::windows_bridge::handle_media_control(action, volume, position_ms);
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        let _ = (action, volume);
+        let _ = (action, volume, position_ms);
         Err("Media control is only implemented on Linux and Windows".to_string())
     }
 }
@@ -242,6 +282,27 @@ fn run_cmd(bin: &str, args: &[&str]) -> Result<(), String> {
     }
 }
 
+fn media_sig_equal(a: &Option<MediaStateInfo>, b: &Option<MediaStateInfo>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            x.player == y.player
+                && x.status == y.status
+                && x.title == y.title
+                && x.artist == y.artist
+                && x.album == y.album
+                && x.volume == y.volume
+                && x.muted == y.muted
+                && x.duration_ms == y.duration_ms
+                && x.can_seek == y.can_seek
+                && x.can_next == y.can_next
+                && x.can_prev == y.can_prev
+                && x.position_ms.map(|ms| ms / 3000) == y.position_ms.map(|ms| ms / 3000)
+        }
+        _ => false,
+    }
+}
+
 fn broadcast_media_state(
     device_id: &str,
     current_media: &Arc<Mutex<Option<MediaStateInfo>>>,
@@ -249,14 +310,13 @@ fn broadcast_media_state(
     outbound_tx: &broadcast::Sender<String>,
     queried: Option<MediaStateInfo>,
 ) {
-    if queried == *last_state {
-        return;
-    }
-    *last_state = queried.clone();
-
     if let Ok(mut guard) = current_media.lock() {
         *guard = queried.clone();
     }
+    if media_sig_equal(&queried, last_state) {
+        return;
+    }
+    *last_state = queried.clone();
 
     let Some(info) = queried else {
         return;
@@ -275,7 +335,9 @@ fn broadcast_media_state(
             can_prev: Some(info.can_prev),
             target: Some("pc".to_string()),
             package_name: None,
-            position_ms: None,
+            position_ms: info.position_ms,
+            duration_ms: info.duration_ms,
+            can_seek: info.can_seek,
             muted: info.muted,
         },
     );

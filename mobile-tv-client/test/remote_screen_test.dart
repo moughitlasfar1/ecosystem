@@ -41,7 +41,7 @@ void main() {
               'position_ms': 125000,
               'duration_ms': 250000,
             },
-            onControlTvMedia: (action, {volume}) =>
+            onControlTvMedia: (action, {volume, positionMs}) =>
                 tvControls.add((action, volume)),
           ),
         ),
@@ -54,21 +54,30 @@ void main() {
     expect(find.byKey(const Key('unified_media_progress')), findsOneWidget);
     expect(find.byKey(const Key('smart_volume_bar')), findsNothing);
     expect(find.text('PLAYING'), findsOneWidget);
-    expect(find.text('YouTube · 2:05 / 4:10'), findsOneWidget);
-    expect(find.text('من شاب نايم فالزنقة لاقوى مهووس بالشخصية'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('unified_media_player_card')),
+        matching: find.text('YouTube'),
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('2:05'), findsOneWidget);
+    expect(find.text('4:10'), findsOneWidget);
+    final titleText = tester.widget<Text>(
+      find.text('من شاب نايم فالزنقة لاقوى مهووس بالشخصية'),
+    );
+    expect(titleText.maxLines, 1);
     expect(find.text('AniKaju'), findsOneWidget);
     expect(find.text('26%'), findsOneWidget);
 
+    // Calm 3-control playback row + overflow menu (no inline rewind/ffwd/stop clutter)
     expect(find.byKey(const Key('media_btn_prev')), findsOneWidget);
-    expect(find.byKey(const Key('media_btn_rewind')), findsOneWidget);
     expect(find.byKey(const Key('media_btn_play_pause')), findsOneWidget);
-    expect(find.byKey(const Key('media_btn_ffwd')), findsOneWidget);
     expect(find.byKey(const Key('media_btn_next')), findsOneWidget);
-    expect(find.byKey(const Key('media_btn_stop')), findsOneWidget);
-    // Single playback row only — no duplicate transport bar at bottom
-    expect(find.byIcon(Icons.fast_rewind_rounded), findsOneWidget);
-    expect(find.byIcon(Icons.fast_forward_rounded), findsOneWidget);
-    expect(find.byIcon(Icons.stop_rounded), findsOneWidget);
+    expect(find.byKey(const Key('media_btn_more')), findsOneWidget);
+    expect(find.byKey(const Key('media_btn_rewind')), findsNothing);
+    expect(find.byKey(const Key('media_btn_ffwd')), findsNothing);
+    expect(find.byKey(const Key('media_btn_stop')), findsNothing);
 
     await tester.tap(find.byKey(const Key('media_btn_play_pause')));
     await tester.pump();
@@ -77,6 +86,13 @@ void main() {
     await tester.tap(find.byKey(const Key('media_btn_next')));
     await tester.pump();
     expect(tvControls.last, ('next', null));
+
+    // Stop is tucked cleanly inside the overflow menu
+    await tester.tap(find.byKey(const Key('media_btn_more')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('media_action_stop')));
+    await tester.pumpAndSettle();
+    expect(tvControls.last, ('stop', null));
 
     // Symmetrical Left VOL Pill | Center D-Pad OK | Right CH Pill
     final volBox = tester.getRect(find.byKey(const Key('vol_pill')));
@@ -88,10 +104,28 @@ void main() {
     expect(find.text('VOL'), findsOneWidget);
     expect(find.text('TV'), findsOneWidget);
     expect(find.text('CH'), findsOneWidget);
+
+    // Minimal top action row: Power, Voice, Input, More (Menu moved into More sheet)
     expect(find.text('Power'), findsOneWidget);
     expect(find.text('Voice'), findsOneWidget);
-    expect(find.text('Menu'), findsOneWidget);
     expect(find.text('Input'), findsOneWidget);
+    expect(find.text('More'), findsOneWidget);
+    expect(find.text('Menu'), findsNothing);
+
+    // Noisy helper caption removed
+    expect(
+      find.text('Tap VOL badge to switch TV/PC/Phone · Hold buttons to repeat'),
+      findsNothing,
+    );
+
+    // Symmetrical Back and Home pills directly under the D-pad
+    final backBox = tester.getRect(find.byKey(const Key('remote_btn_back')));
+    final homeBox = tester.getRect(find.byKey(const Key('remote_btn_home')));
+    expect(backBox.top, greaterThan(okBox.bottom));
+    expect(homeBox.top, greaterThan(okBox.bottom));
+    expect((backBox.top - homeBox.top).abs(), lessThan(2.0));
+    expect(find.byKey(const Key('remote_type_btn')), findsNothing);
+    expect(find.text('123'), findsNothing);
   });
 
   testWidgets(
@@ -123,9 +157,9 @@ void main() {
               'title': 'PC Track',
               'volume': 0.60,
             },
-            onControlTvMedia: (action, {volume}) =>
+            onControlTvMedia: (action, {volume, positionMs}) =>
                 tvControls.add((action, volume)),
-            onControlPcMedia: (action, {volume}) =>
+            onControlPcMedia: (action, {volume, positionMs}) =>
                 pcControls.add((action, volume)),
             onControlPhoneVolume: phoneDirections.add,
           ),
@@ -312,11 +346,23 @@ void main() {
     );
     await tester.pump();
 
-    // 1. Toggle collapsible TV Keyboard Bar via Type button
+    // 1. Open More / Keypad sheet and toggle TV Keyboard Bar via Type button
     expect(find.byKey(const Key('tv_keyboard_bar')), findsNothing);
-    await tester.ensureVisible(find.byKey(const Key('remote_type_btn')));
-    await tester.tap(find.byKey(const Key('remote_type_btn')));
+    await tester.ensureVisible(find.byKey(const Key('remote_btn_more')));
+    await tester.tap(find.byKey(const Key('remote_btn_more')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('remote_more_sheet')), findsOneWidget);
+
+    // Send a digit from the numpad inside More sheet (keeps sheet open)
+    await tester.tap(find.text('5'));
     await tester.pump();
+    expect(ws.sent.last.type, 'key_action');
+    expect(ws.sent.last.fields['key'], 'Num5');
+    expect(find.byKey(const Key('remote_more_sheet')), findsOneWidget);
+
+    // Open keyboard via Type inside More sheet
+    await tester.tap(find.byKey(const Key('remote_more_type')));
+    await tester.pumpAndSettle();
     expect(find.byKey(const Key('tv_keyboard_bar')), findsOneWidget);
 
     await tester.ensureVisible(find.byKey(const Key('tv_keyboard_field')));
@@ -329,10 +375,9 @@ void main() {
     await tester.tap(find.byKey(const Key('tv_keyboard_send')));
     await tester.pump();
 
-    expect(ws.sent.length, 1);
-    expect(ws.sent.first.type, 'text_input');
-    expect(ws.sent.first.fields['text'], 'بحث في يوتيوب');
-    expect(ws.sent.first.fields['target'], 'tv');
+    expect(ws.sent.last.type, 'text_input');
+    expect(ws.sent.last.fields['text'], 'بحث في يوتيوب');
+    expect(ws.sent.last.fields['target'], 'tv');
 
     // Enter sends text ending in newline
     await tester.ensureVisible(find.byKey(const Key('tv_keyboard_field')));
@@ -345,10 +390,20 @@ void main() {
     expect(ws.sent.last.fields['text'], 'hello\n');
     expect(ws.sent.last.fields['target'], 'tv');
 
-    // Close keyboard bar before testing voice target chip
-    await tester.ensureVisible(find.byKey(const Key('remote_type_btn')));
-    await tester.tap(find.byKey(const Key('remote_type_btn')));
+    // Close keyboard bar via its close button
+    await tester.ensureVisible(find.byKey(const Key('tv_keyboard_close')));
+    await tester.tap(find.byKey(const Key('tv_keyboard_close')));
     await tester.pump();
+    expect(find.byKey(const Key('tv_keyboard_bar')), findsNothing);
+
+    // Verify Menu action inside More sheet
+    await tester.ensureVisible(find.byKey(const Key('remote_btn_more')));
+    await tester.tap(find.byKey(const Key('remote_btn_more')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('remote_more_menu')));
+    await tester.pumpAndSettle();
+    expect(ws.sent.last.type, 'key_action');
+    expect(ws.sent.last.fields['key'], 'Menu');
 
     // Scroll back up to top of deck before opening Voice Search panel
     await tester.drag(
@@ -512,7 +567,7 @@ void main() {
               'title': 'Slideable Track',
               'artist': 'Ecosystem',
             },
-            onControlTvMedia: (action, {volume}) =>
+            onControlTvMedia: (action, {volume, positionMs}) =>
                 tvControls.add((action, volume)),
           ),
         ),
@@ -562,6 +617,8 @@ void main() {
     expect(bottomCardRect.top, greaterThan(bottomOkRect.bottom));
 
     // Slide UP from expanded bottom -> moves card back to top
+    await tester.ensureVisible(find.byKey(const Key('now_playing_gesture_detector')));
+    await tester.pump();
     await tester.fling(
       find.byKey(const Key('now_playing_gesture_detector')),
       const Offset(0, -120),
@@ -622,5 +679,162 @@ void main() {
     expect(dispatched.last.$1.type, 'key_action');
     expect(dispatched.last.$1.fields['key'], 'DpadCenter');
     expect(dispatched.last.$1.fields['target'], 'tv');
+  });
+
+  testWidgets(
+      'Now Playing seek slider previews onChanged and dispatches seek only onChangeEnd',
+      (tester) async {
+    final ws = _FakeWsClient();
+    final events = <(String, int?)>[];
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: RemoteScreen(
+            deviceId: 'phone-test',
+            wsClient: ws,
+            tvMedia: const {
+              'target': 'tv',
+              'player': 'YouTube',
+              'status': 'paused',
+              'title': 'Seekable Track',
+              'position_ms': 30000,
+              'duration_ms': 180000,
+              'can_seek': true,
+            },
+            onControlTvMedia: (action, {volume, positionMs}) =>
+                events.add((action, positionMs)),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    final sliderFinder = find.byKey(const Key('unified_media_progress'));
+    expect(sliderFinder, findsOneWidget);
+    final slider = tester.widget<Slider>(sliderFinder);
+    expect(slider.max, 180000.0);
+    expect(find.text('0:30'), findsOneWidget);
+    expect(find.text('3:00'), findsOneWidget);
+
+    // Drag preview must NOT dispatch seek yet
+    slider.onChanged?.call(90000.0);
+    await tester.pump();
+    expect(events, isEmpty);
+    expect(find.text('1:30'), findsOneWidget);
+
+    // Releasing dispatches seek once with target positionMs
+    slider.onChangeEnd?.call(90000.0);
+    await tester.pump();
+    expect(events, [('seek', 90000)]);
+  });
+
+  testWidgets(
+      'Now Playing falls back to tap-left rewind / tap-right fast_forward when duration is unknown',
+      (tester) async {
+    final ws = _FakeWsClient();
+    final actions = <String>[];
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: RemoteScreen(
+            deviceId: 'phone-test',
+            wsClient: ws,
+            tvMedia: const {
+              'target': 'tv',
+              'player': 'YouTube',
+              'status': 'playing',
+              'title': 'Live Stream',
+              'position_ms': 6000,
+            },
+            onControlTvMedia: (action, {volume, positionMs}) =>
+                actions.add(action),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    final barRect = tester.getRect(find.byKey(const Key('unified_media_progress')));
+    await tester.tapAt(Offset(barRect.left + 10, barRect.center.dy));
+    await tester.pump();
+    await tester.tapAt(Offset(barRect.right - 10, barRect.center.dy));
+    await tester.pump();
+
+    expect(actions, ['rewind', 'fast_forward']);
+  });
+
+  testWidgets(
+      'Redesigned RemoteScreen renders with zero overflow on Pixel 9 Pro XL (412x915) and clean separation above floating dock',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(412, 915));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final ws = _FakeWsClient();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: Scaffold(
+          body: SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 12, 20, 16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const SizedBox(height: 52), // Host header
+                  const SizedBox(height: 14),
+                  const SizedBox(height: 52), // PC | TV switch row
+                  const SizedBox(height: 14),
+                  Expanded(
+                    child: RemoteScreen(
+                      deviceId: 'phone-test',
+                      wsClient: ws,
+                      target: 'tv',
+                      tvMedia: const {
+                        'target': 'tv',
+                        'player': 'YouTube',
+                        'status': 'playing',
+                        'title': 'Calm Material 3 Expressive Video Title',
+                        'artist': 'Ecosystem Studio',
+                        'volume': 0.42,
+                        'position_ms': 45000,
+                        'duration_ms': 240000,
+                        'can_seek': true,
+                      },
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  // Simulated single floating bottom dock pill
+                  Center(
+                    child: Container(
+                      key: const Key('simulated_floating_dock'),
+                      height: 72,
+                      width: 340,
+                      decoration: BoxDecoration(
+                        color: Colors.grey.shade900,
+                        borderRadius: BorderRadius.circular(40),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    final backRect = tester.getRect(find.byKey(const Key('remote_btn_back')));
+    final homeRect = tester.getRect(find.byKey(const Key('remote_btn_home')));
+    final dockRect =
+        tester.getRect(find.byKey(const Key('simulated_floating_dock')));
+
+    // Back and Home sit cleanly above the single floating dock with no collision
+    expect(backRect.bottom, lessThan(dockRect.top));
+    expect(homeRect.bottom, lessThan(dockRect.top));
+    expect((backRect.top - homeRect.top).abs(), lessThan(2.0));
   });
 }

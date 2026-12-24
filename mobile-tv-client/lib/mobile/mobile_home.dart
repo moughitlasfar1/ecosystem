@@ -18,6 +18,7 @@ import 'files_screen.dart';
 import 'remote_screen.dart';
 import 'sidecar_screen.dart';
 import 'touchpad_screen.dart';
+import 'widgets/ecosystem_mesh_sheet.dart';
 import 'widgets/one_handed_home_sheet.dart';
 
 /// Material 3 Expressive Phone shell powered by ThemeManager & Dynamic Color.
@@ -878,7 +879,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     }
   }
 
-  void _sendMediaControl(String action, {double? volume}) {
+  void _sendMediaControl(String action, {double? volume, int? positionMs}) {
     HapticFeedback.selectionClick();
     unawaited(
       _sendRemoteMessage(
@@ -886,6 +887,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           deviceId: _deviceId,
           action: action,
           volume: volume,
+          positionMs: positionMs,
           target: 'pc',
         ),
         target: 'pc',
@@ -893,7 +895,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     );
   }
 
-  void _sendTvMediaControl(String action, {double? volume}) {
+  void _sendTvMediaControl(String action, {double? volume, int? positionMs}) {
     HapticFeedback.selectionClick();
     unawaited(
       _sendRemoteMessage(
@@ -901,6 +903,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           deviceId: _deviceId,
           action: action,
           volume: volume,
+          positionMs: positionMs,
           target: 'tv',
         ),
         target: 'tv',
@@ -960,11 +963,11 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     }
   }
 
-  void _controlActiveMedia(String action, {double? volume}) {
+  void _controlActiveMedia(String action, {double? volume, int? positionMs}) {
     if (_activeTarget == 'tv') {
-      _sendTvMediaControl(action, volume: volume);
+      _sendTvMediaControl(action, volume: volume, positionMs: positionMs);
     } else if (_activeTarget == 'pc') {
-      _sendMediaControl(action, volume: volume);
+      _sendMediaControl(action, volume: volume, positionMs: positionMs);
     } else {
       _showToast('Use phone volume keys for local media');
     }
@@ -1722,874 +1725,201 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
       context: context,
       showDragHandle: true,
       isScrollControlled: true,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setSheetState) {
-          final cs = Theme.of(ctx).colorScheme;
-          final tm = widget.themeManager;
-          return SafeArea(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text(
-                        widget.l10n.t('mesh.title'),
-                        style: TextStyle(
-                          fontSize: 24,
-                          fontWeight: FontWeight.w900,
-                          letterSpacing: -0.5,
-                          color: cs.onSurface,
-                        ),
-                      ),
-                      FilledButton.icon(
-                        style: FilledButton.styleFrom(
-                          backgroundColor: cs.primary,
-                          foregroundColor: cs.onPrimary,
-                        ),
-                        onPressed: () {
-                          Navigator.pop(ctx);
-                          _showManualConnectDialog();
-                        },
-                        icon: const Icon(Icons.add_link_rounded, size: 18),
-                        label: const Text('Pair / IP'),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                    decoration: BoxDecoration(
-                      color: cs.cardSurface,
-                      borderRadius: BorderRadius.circular(18),
-                      border: Border.all(color: cs.cardBorder),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text(
-                              'Ed25519 Identity',
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w700,
-                                color: cs.onSurfaceVariant,
-                              ),
-                            ),
-                            Text(
-                              middleTruncate(_publicKey, maxChars: 18),
-                              style: TextStyle(
-                                fontFamily: 'monospace',
-                                fontSize: 11,
-                                color: cs.onSurface,
-                              ),
-                            ),
-                          ],
-                        ),
-                        if (_pcPeer != null) ...[
-                          const SizedBox(height: 4),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              Text(
-                                _pcPeer!.name,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: cs.onSurfaceVariant,
-                                ),
-                              ),
-                              Text(
-                                '${_pcPeer!.host}:${_pcPeer!.port}',
-                                style: TextStyle(
-                                  fontFamily: 'monospace',
-                                  fontSize: 11,
-                                  color: cs.onSurface,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
-                        if (_tvPeer != null) ...[
-                          const SizedBox(height: 4),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              Text(
-                                _tvPeer!.name,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: cs.onSurfaceVariant,
-                                ),
-                              ),
-                              Text(
-                                '${_tvPeer!.host}:${_tvPeer!.port}',
-                                style: TextStyle(
-                                  fontFamily: 'monospace',
-                                  fontSize: 11,
-                                  color: cs.onSurface,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
-                        const SizedBox(height: 8),
-                        OutlinedButton.icon(
-                          onPressed: () {
-                            unawaited(_rescanMdns());
-                          },
-                          icon: const Icon(Icons.radar_rounded, size: 18),
-                          label: const Text('Rescan mDNS'),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    widget.l10n.t('mesh.subtitle'),
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                      color: cs.onSurfaceVariant,
-                    ),
-                  ),
-                  if (tm != null) ...[
-                    const SizedBox(height: 14),
-                    Text(
-                      'M3 EXPRESSIVE THEME',
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: 1.0,
-                        color: cs.primary,
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    SwitchListTile.adaptive(
-                      contentPadding: EdgeInsets.zero,
-                      title: Text(
-                        'Material 3 Expressive Theme Sync',
-                        style: TextStyle(
-                          fontWeight: FontWeight.w800,
-                          color: cs.onSurface,
-                        ),
-                      ),
-                      subtitle: Text(
-                        tm.themeSyncEnabled
-                            ? 'Synced automatically across devices'
-                            : 'Local theme only',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: cs.onSurfaceVariant,
-                        ),
-                      ),
-                      value: tm.themeSyncEnabled,
-                      onChanged: (v) async {
-                        await tm.setThemeSyncEnabled(v);
-                        setSheetState(() {});
-                      },
-                    ),
-                    const SizedBox(height: 8),
-                    SegmentedButton<ThemeMode>(
-                      segments: const [
-                        ButtonSegment(
-                          value: ThemeMode.system,
-                          label: Text('System'),
-                          icon: Icon(Icons.brightness_auto_rounded, size: 16),
-                        ),
-                        ButtonSegment(
-                          value: ThemeMode.light,
-                          label: Text('Light'),
-                          icon: Icon(Icons.light_mode_rounded, size: 16),
-                        ),
-                        ButtonSegment(
-                          value: ThemeMode.dark,
-                          label: Text('Dark'),
-                          icon: Icon(Icons.dark_mode_rounded, size: 16),
-                        ),
-                      ],
-                      selected: {tm.themeMode},
-                      onSelectionChanged: (sel) async {
-                        await tm.setThemeMode(sel.first);
-                        setSheetState(() {});
-                      },
-                    ),
-                    const SizedBox(height: 6),
-                    SwitchListTile.adaptive(
-                      contentPadding: EdgeInsets.zero,
-                      secondary: tm.capturedDynamicSeed != null
-                          ? CircleAvatar(
-                              backgroundColor: Color(tm.capturedDynamicSeed!),
-                              radius: 12,
-                            )
-                          : null,
-                      title: Text(
-                        'Dynamic Wallpaper Color (Material You)',
-                        style: TextStyle(
-                          fontWeight: FontWeight.w800,
-                          color: cs.onSurface,
-                        ),
-                      ),
-                      subtitle: Text(
-                        tm.useDynamicColor
-                            ? (tm.capturedDynamicSeed != null
-                                ? 'Captured system wallpaper seed active'
-                                : 'Android 12+ wallpaper seed active')
-                            : 'Using selected seed palette below',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: cs.onSurfaceVariant,
-                        ),
-                      ),
-                      value: tm.useDynamicColor,
-                      onChanged: (v) async {
-                        await tm.setUseDynamicColor(v);
-                        setSheetState(() {});
-                      },
-                    ),
-                    const SizedBox(height: 6),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        for (final preset in kEcosystemColorPresets)
-                          ChoiceChip(
-                            avatar: CircleAvatar(
-                              backgroundColor: preset.seedColor,
-                              radius: 9,
-                            ),
-                            label: Text(
-                              preset.name,
-                              style: const TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                            selected: !tm.useDynamicColor &&
-                                (tm.presetId == preset.id ||
-                                    tm.seedValue == preset.seedArgb),
-                            onSelected: (_) async {
-                              await tm.selectPreset(preset);
-                              setSheetState(() {});
-                            },
-                          ),
-                      ],
-                    ),
-                  ],
-                const SizedBox(height: 14),
-                Text(
-                  widget.l10n.t('scenes.title'),
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: 1.0,
-                    color: cs.primary,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    ActionChip(
-                      backgroundColor: cs.primaryContainer,
-                      side: BorderSide.none,
-                      avatar: Icon(Icons.home_rounded, size: 18, color: cs.onPrimaryContainer),
-                      label: Text(
-                        widget.l10n.t('scene.home'),
-                        style: TextStyle(fontWeight: FontWeight.w800, color: cs.onPrimaryContainer),
-                      ),
-                      onPressed: () {
-                        Navigator.pop(ctx);
-                        unawaited(_activateScene('home'));
-                      },
-                    ),
-                    ActionChip(
-                      backgroundColor: cs.secondaryContainer,
-                      side: BorderSide.none,
-                      avatar: Icon(Icons.movie_rounded, size: 18, color: cs.onSecondaryContainer),
-                      label: Text(
-                        widget.l10n.t('scene.movie'),
-                        style: TextStyle(fontWeight: FontWeight.w800, color: cs.onSecondaryContainer),
-                      ),
-                      onPressed: () {
-                        Navigator.pop(ctx);
-                        unawaited(_activateScene('movie'));
-                      },
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                SwitchListTile.adaptive(
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(
-                    widget.l10n.t('wifi.trusted_only'),
-                    style: TextStyle(fontWeight: FontWeight.w800, color: cs.onSurface),
-                  ),
-                  subtitle: Text(
-                    _currentSsid.isEmpty
-                        ? (_networkAllowed ? 'Any Wi-Fi active' : 'Paused — grant location/SSID or disable filter')
-                        : 'Current Wi-Fi: $_currentSsid (${_networkAllowed ? "Trusted" : "Paused"})',
-                    style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
-                  ),
-                  value: _trustedWifiOnly,
-                  onChanged: (val) async {
-                    final next = await widget.platformBridge.setTrustedWifiOnly(val);
-                    if (next != null && mounted) {
-                      setState(() {
-                        _trustedWifiOnly = next['trustedWifiOnly'] == true;
-                        _trustedSsids = (next['trustedSsids'] as List?)?.cast<String>() ?? const [];
-                        _currentSsid = (next['currentSsid'] as String?) ?? '';
-                        _networkAllowed = next['networkAllowed'] != false;
-                      });
-                      setSheetState(() {});
-                    }
-                  },
-                ),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: [
-                    if (_currentSsid.isNotEmpty && !_trustedSsids.contains(_currentSsid))
-                      ActionChip(
-                        backgroundColor: cs.tertiaryContainer,
-                        side: BorderSide.none,
-                        label: Text(
-                          '${widget.l10n.t('wifi.trust_current')} ($_currentSsid)',
-                          style: TextStyle(color: cs.onTertiaryContainer, fontWeight: FontWeight.w700),
-                        ),
-                        onPressed: () async {
-                          final next = await widget.platformBridge.addTrustedWifiSsid(_currentSsid);
-                          if (next != null && mounted) {
-                            setState(() {
-                              _trustedSsids = (next['trustedSsids'] as List?)?.cast<String>() ?? const [];
-                              _networkAllowed = next['networkAllowed'] != false;
-                            });
-                            setSheetState(() {});
-                          }
-                        },
-                      ),
-                    ..._trustedSsids.map((ssid) => InputChip(
-                          label: Text(ssid),
-                          onDeleted: () async {
-                            final next = await widget.platformBridge.removeTrustedWifiSsid(ssid);
-                            if (next != null && mounted) {
-                              setState(() {
-                                _trustedSsids = (next['trustedSsids'] as List?)?.cast<String>() ?? const [];
-                                _networkAllowed = next['networkAllowed'] != false;
-                              });
-                              setSheetState(() {});
-                            }
-                          },
-                        )),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Text(
-                      '${widget.l10n.t('lang.title')}: ',
-                      style: TextStyle(fontWeight: FontWeight.w800, color: cs.onSurface),
-                    ),
-                    const SizedBox(width: 8),
-                    for (final loc in AppLocale.values) ...[
-                      ChoiceChip(
-                        label: Text(EcosystemL10n(loc).code.toUpperCase()),
-                        selected: widget.l10n.locale == loc,
-                        onSelected: (_) {
-                          widget.onChangeLocale?.call(loc);
-                          Navigator.pop(ctx);
-                        },
-                      ),
-                      const SizedBox(width: 6),
-                    ],
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Container(
-                  decoration: BoxDecoration(
-                    color: cs.cardSurface,
-                    borderRadius: BorderRadius.circular(22),
-                    border: Border.all(color: cs.cardBorder),
-                  ),
-                  child: SwitchListTile.adaptive(
-                    contentPadding:
-                        const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
-                    title: Text(
-                      'Universal Control (Wi-Fi Cursor)',
-                      style: TextStyle(
-                        fontWeight: FontWeight.w800,
-                        color: cs.onSurface,
-                      ),
-                    ),
-                    subtitle: Text(
-                      _universalControlOptIn
-                          ? (_accessibilityEnabled
-                              ? 'Active — turn off to invoke disableSelf() for banking app RASP safety.'
-                              : 'Opt-in enabled — enable in Android Accessibility settings when needed.')
-                          : 'Opt-in cursor injection. Turning off calls disableSelf() for banking app (RASP) safety.',
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: cs.onSurfaceVariant,
-                      ),
-                    ),
-                    value: _universalControlOptIn,
-                    onChanged: (val) async {
-                      if (!val) {
-                        await widget.platformBridge
-                            .setUniversalControlEnabled(false);
-                        await widget.platformBridge
-                            .disableAccessibilityService();
-                        if (mounted) {
-                          setState(() {
-                            _universalControlOptIn = false;
-                            _accessibilityEnabled = false;
-                          });
-                          setSheetState(() {});
-                          _showToast(
-                            'Universal Control disabled — Accessibility service deregistered',
-                          );
-                        }
-                      } else {
-                        await widget.platformBridge
-                            .setUniversalControlEnabled(true);
-                        final accEnabled = await widget.platformBridge
-                            .isAccessibilityEnabled();
-                        if (mounted) {
-                          setState(() {
-                            _universalControlOptIn = true;
-                            _accessibilityEnabled = accEnabled;
-                          });
-                          setSheetState(() {});
-                        }
-                        if (!accEnabled) {
-                          await widget.platformBridge
-                              .openAccessibilitySettings();
-                        }
-                      }
-                    },
-                  ),
-                ),
-                const SizedBox(height: 16),
-              _peerTile(
-                icon: Icons.computer_rounded,
-                title: _pcPeer?.name ?? 'Linux PC',
-                subtitle: _pcAuthenticated
-                    ? 'Encrypted link active (${_pcPeer?.host})'
-                    : (_pcConnected
-                        ? 'Connected — pairing needed'
-                        : (_pcPeer != null
-                            ? 'Standby (${_pcPeer?.host})'
-                            : 'Not linked yet')),
-                active: _pcAuthenticated,
-                accentBg: cs.primaryContainer,
-                accentFg: cs.onPrimaryContainer,
-                onTap: _pcPeer != null
-                    ? () {
-                        Navigator.pop(ctx);
-                        _connectAndPair(_pcPeer!);
-                      }
-                    : null,
+      builder: (ctx) => EcosystemMeshSheet(
+        l10n: widget.l10n,
+        publicKey: _publicKey,
+        themeManager: widget.themeManager,
+        pcPeer: _pcPeer,
+        tvPeer: _tvPeer,
+        discoveredPeers: _peers,
+        trustedIds: _trustedIds,
+        trustedFingerprints: _trustedFingerprints,
+        pcConnected: _pcConnected,
+        tvConnected: _tvConnected,
+        pcAuthenticated: _pcAuthenticated,
+        tvAuthenticated: _tvAuthenticated,
+        trustedWifiOnly: _trustedWifiOnly,
+        trustedSsids: _trustedSsids,
+        currentSsid: _currentSsid,
+        networkAllowed: _networkAllowed,
+        universalControlOptIn: _universalControlOptIn,
+        accessibilityEnabled: _accessibilityEnabled,
+        notifAccessEnabled: _notifAccessEnabled,
+        cameraStreaming: _cameraStreaming,
+        micStreaming: _micStreaming,
+        audioReceiving: _audioReceiving,
+        phoneStateGranted: _phoneStateGranted,
+        onPairManual: _showManualConnectDialog,
+        onRescanMdns: _rescanMdns,
+        onConnectAndPairPeer: _connectAndPair,
+        onSetTrustedWifiOnly: (val) async {
+          final next = await widget.platformBridge.setTrustedWifiOnly(val);
+          if (next != null && mounted) {
+            setState(() {
+              _trustedWifiOnly = next['trustedWifiOnly'] == true;
+              _trustedSsids =
+                  (next['trustedSsids'] as List?)?.cast<String>() ?? const [];
+              _currentSsid = (next['currentSsid'] as String?) ?? '';
+              _networkAllowed = next['networkAllowed'] != false;
+            });
+          }
+          return next;
+        },
+        onAddTrustedWifiSsid: (ssid) async {
+          final next = await widget.platformBridge.addTrustedWifiSsid(ssid);
+          if (next != null && mounted) {
+            setState(() {
+              _trustedSsids =
+                  (next['trustedSsids'] as List?)?.cast<String>() ?? const [];
+              _networkAllowed = next['networkAllowed'] != false;
+            });
+          }
+          return next;
+        },
+        onRemoveTrustedWifiSsid: (ssid) async {
+          final next = await widget.platformBridge.removeTrustedWifiSsid(ssid);
+          if (next != null && mounted) {
+            setState(() {
+              _trustedSsids =
+                  (next['trustedSsids'] as List?)?.cast<String>() ?? const [];
+              _networkAllowed = next['networkAllowed'] != false;
+            });
+          }
+          return next;
+        },
+        onChangeLocale: widget.onChangeLocale,
+        onToggleUniversalControl: (val) async {
+          if (!val) {
+            await widget.platformBridge.setUniversalControlEnabled(false);
+            await widget.platformBridge.disableAccessibilityService();
+            if (mounted) {
+              setState(() {
+                _universalControlOptIn = false;
+                _accessibilityEnabled = false;
+              });
+              _showToast(
+                'Universal Control disabled — Accessibility service deregistered',
+              );
+            }
+            return (optIn: false, accEnabled: false);
+          } else {
+            await widget.platformBridge.setUniversalControlEnabled(true);
+            final accEnabled =
+                await widget.platformBridge.isAccessibilityEnabled();
+            if (mounted) {
+              setState(() {
+                _universalControlOptIn = true;
+                _accessibilityEnabled = accEnabled;
+              });
+            }
+            if (!accEnabled) {
+              await widget.platformBridge.openAccessibilitySettings();
+            }
+            return (optIn: true, accEnabled: accEnabled);
+          }
+        },
+        onToggleCamera: () async {
+          if (_cameraStreaming) {
+            await widget.platformBridge.stopContinuityCamera();
+            if (mounted) setState(() => _cameraStreaming = false);
+            _showToast('Continuity Camera stopped');
+          } else {
+            final ok = await widget.platformBridge.startContinuityCamera();
+            if (ok) {
+              if (mounted) setState(() => _cameraStreaming = true);
+              _showToast('Streaming camera to PC webcam');
+            } else {
+              _showToast('Grant Camera permission & tap again');
+            }
+          }
+        },
+        onFlipCameraLens: () {
+          widget.platformBridge.switchCameraLens();
+        },
+        onToggleMic: () async {
+          if (_micStreaming) {
+            await widget.platformBridge.stopContinuityMic();
+            if (mounted) setState(() => _micStreaming = false);
+            _showToast('Continuity Mic stopped');
+          } else {
+            final ok = await widget.platformBridge.startContinuityMic();
+            if (ok) {
+              if (mounted) setState(() => _micStreaming = true);
+              _showToast('Streaming mic to PC (Ecosystem_Mic)');
+            } else {
+              _showToast('Grant Microphone permission & tap again');
+            }
+          }
+        },
+        onToggleAudioReceive: () async {
+          if (_audioReceiving) {
+            await widget.platformBridge.stopAudioReceive();
+            if (mounted) setState(() => _audioReceiving = false);
+            _showToast('PC audio stream stopped');
+          } else {
+            final ok = await widget.platformBridge.startAudioReceive();
+            if (ok) {
+              if (mounted) setState(() => _audioReceiving = true);
+              _showToast('Receiving encrypted PC audio');
+            } else {
+              _showToast('Connect to PC first');
+            }
+          }
+        },
+        onOpenSidecar: () {
+          if (_pcPeer == null) return;
+          Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) => SidecarScreen(
+                deviceId: _deviceId,
+                pcPeer: _pcPeer!,
+                pairing: _pairing,
+                controlWs: _pcWs,
+                platformBridge: widget.platformBridge,
               ),
-              const SizedBox(height: 10),
-              _peerTile(
-                icon: Icons.tv_rounded,
-                title: _tvPeer?.name ?? 'Android TV',
-                subtitle: _tvAuthenticated
-                    ? 'Direct encrypted P2P (${_tvPeer?.host})'
-                    : (_tvConnected
-                        ? 'Connected — pairing needed'
-                        : (_tvPeer != null
-                            ? 'Standby (${_tvPeer?.host})'
-                            : 'Waiting for TV on Wi-Fi')),
-                active: _tvAuthenticated,
-                accentBg: cs.secondaryContainer,
-                accentFg: cs.onSecondaryContainer,
-                onTap: _tvPeer != null
-                    ? () {
-                        Navigator.pop(ctx);
-                        _connectAndPair(_tvPeer!);
-                      }
-                    : null,
-              ),
-              if (_peers.isNotEmpty) ...[
-                const SizedBox(height: 16),
-                Text(
-                  'DISCOVERED ON WI-FI',
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: 1.0,
-                    color: cs.primary,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                ..._peers.map((peer) => Padding(
-                      padding: const EdgeInsets.only(bottom: 6),
-                      child: Material(
-                        color: cs.cardSurface,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(22),
-                          side: BorderSide(color: cs.cardBorder),
-                        ),
-                        child: ListTile(
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(22),
-                          ),
-                          leading: Icon(
-                            peer.deviceType == 'tv'
-                                ? Icons.tv_rounded
-                                : Icons.computer_rounded,
-                            color: cs.primary,
-                          ),
-                          title: Text(
-                            peer.name,
-                            style: TextStyle(
-                              fontWeight: FontWeight.w800,
-                              color: cs.onSurface,
-                            ),
-                          ),
-                          subtitle: Text(
-                            '${peer.host}:${peer.port}',
-                            style: TextStyle(color: cs.onSurfaceVariant),
-                          ),
-                          trailing: Icon(
-                            Icons.chevron_right_rounded,
-                            color: cs.primary,
-                          ),
-                          onTap: () async {
-                            Navigator.pop(ctx);
-                            await _connectAndPair(peer);
-                          },
-                        ),
-                      ),
-                    )),
-              ],
-              const SizedBox(height: 14),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  ActionChip(
-                    backgroundColor: cs.primaryContainer,
-                    side: BorderSide.none,
-                    avatar: Icon(
-                      _notifAccessEnabled
-                          ? Icons.notifications_active_rounded
-                          : Icons.notifications_none_rounded,
-                      size: 18,
-                      color: cs.onPrimaryContainer,
-                    ),
-                    label: Text(
-                      _notifAccessEnabled
-                          ? 'Notifications On'
-                          : 'Enable Notifications',
-                      style: TextStyle(
-                        fontWeight: FontWeight.w700,
-                        color: cs.onPrimaryContainer,
-                      ),
-                    ),
-                    onPressed: () {
-                      Navigator.pop(ctx);
-                      widget.platformBridge.openNotificationListenerSettings();
-                    },
-                  ),
-                  ActionChip(
-                    backgroundColor: cs.elevatedControl,
-                    side: BorderSide(color: cs.cardBorder),
-                    avatar: Icon(
-                      Icons.bolt_rounded,
-                      size: 18,
-                      color: cs.primary,
-                    ),
-                    label: Text(
-                      'Keep Alive',
-                      style: TextStyle(
-                        fontWeight: FontWeight.w700,
-                        color: cs.onSurface,
-                      ),
-                    ),
-                    onPressed: () {
-                      Navigator.pop(ctx);
-                      widget.platformBridge.requestIgnoreBatteryOptimizations();
-                    },
-                  ),
-                  ActionChip(
-                    backgroundColor: cs.secondaryContainer,
-                    side: BorderSide.none,
-                    avatar: Icon(
-                      _cameraStreaming
-                          ? Icons.videocam_rounded
-                          : Icons.videocam_outlined,
-                      size: 18,
-                      color: cs.onSecondaryContainer,
-                    ),
-                    label: Text(
-                      _cameraStreaming ? 'Stop Webcam' : 'Continuity Camera',
-                      style: TextStyle(
-                        fontWeight: FontWeight.w700,
-                        color: cs.onSecondaryContainer,
-                      ),
-                    ),
-                    onPressed: () async {
-                      Navigator.pop(ctx);
-                      if (_cameraStreaming) {
-                        await widget.platformBridge.stopContinuityCamera();
-                        setState(() => _cameraStreaming = false);
-                        _showToast('Continuity Camera stopped');
-                      } else {
-                        final ok =
-                            await widget.platformBridge.startContinuityCamera();
-                        if (ok) {
-                          setState(() => _cameraStreaming = true);
-                          _showToast('Streaming camera to PC webcam');
-                        } else {
-                          _showToast('Grant Camera permission & tap again');
-                        }
-                      }
-                    },
-                  ),
-                  if (_cameraStreaming)
-                    ActionChip(
-                      backgroundColor: cs.elevatedControl,
-                      side: BorderSide(color: cs.cardBorder),
-                      avatar: Icon(
-                        Icons.cameraswitch_rounded,
-                        size: 18,
-                        color: cs.primary,
-                      ),
-                      label: Text(
-                        'Flip Lens',
-                        style: TextStyle(
-                          fontWeight: FontWeight.w700,
-                          color: cs.onSurface,
-                        ),
-                      ),
-                      onPressed: () {
-                        Navigator.pop(ctx);
-                        widget.platformBridge.switchCameraLens();
-                      },
-                    ),
-                  ActionChip(
-                    backgroundColor: cs.tertiaryContainer,
-                    side: BorderSide.none,
-                    avatar: Icon(
-                      _micStreaming ? Icons.mic_rounded : Icons.mic_none_rounded,
-                      size: 18,
-                      color: cs.onTertiaryContainer,
-                    ),
-                    label: Text(
-                      _micStreaming ? 'Stop Mic' : 'Continuity Mic',
-                      style: TextStyle(
-                        fontWeight: FontWeight.w700,
-                        color: cs.onTertiaryContainer,
-                      ),
-                    ),
-                    onPressed: () async {
-                      Navigator.pop(ctx);
-                      if (_micStreaming) {
-                        await widget.platformBridge.stopContinuityMic();
-                        setState(() => _micStreaming = false);
-                        _showToast('Continuity Mic stopped');
-                      } else {
-                        final ok =
-                            await widget.platformBridge.startContinuityMic();
-                        if (ok) {
-                          setState(() => _micStreaming = true);
-                          _showToast('Streaming mic to PC (Ecosystem_Mic)');
-                        } else {
-                          _showToast('Grant Microphone permission & tap again');
-                        }
-                      }
-                    },
-                  ),
-                  ActionChip(
-                    backgroundColor: cs.primaryContainer,
-                    side: BorderSide.none,
-                    avatar: Icon(
-                      _audioReceiving
-                          ? Icons.headphones_rounded
-                          : Icons.headphones_outlined,
-                      size: 18,
-                      color: cs.onPrimaryContainer,
-                    ),
-                    label: Text(
-                      _audioReceiving ? 'Stop PC Audio' : 'PC Audio Sink',
-                      style: TextStyle(
-                        fontWeight: FontWeight.w700,
-                        color: cs.onPrimaryContainer,
-                      ),
-                    ),
-                    onPressed: () async {
-                      Navigator.pop(ctx);
-                      if (_audioReceiving) {
-                        await widget.platformBridge.stopAudioReceive();
-                        setState(() => _audioReceiving = false);
-                        _showToast('PC audio stream stopped');
-                      } else {
-                        final ok =
-                            await widget.platformBridge.startAudioReceive();
-                        if (ok) {
-                          setState(() => _audioReceiving = true);
-                          _showToast('Receiving encrypted PC audio');
-                        } else {
-                          _showToast('Connect to PC first');
-                        }
-                      }
-                    },
-                  ),
-                  if (_pcAuthenticated && _pcPeer != null)
-                    ActionChip(
-                      backgroundColor: cs.secondaryContainer,
-                      side: BorderSide.none,
-                      avatar: Icon(
-                        Icons.desktop_windows_rounded,
-                        size: 18,
-                        color: cs.onSecondaryContainer,
-                      ),
-                      label: Text(
-                        'Sidecar Display',
-                        style: TextStyle(
-                          fontWeight: FontWeight.w700,
-                          color: cs.onSecondaryContainer,
-                        ),
-                      ),
-                      onPressed: () {
-                        Navigator.pop(ctx);
-                        Navigator.of(context).push(
-                          MaterialPageRoute(
-                            builder: (_) => SidecarScreen(
-                              deviceId: _deviceId,
-                              pcPeer: _pcPeer!,
-                              pairing: _pairing,
-                              controlWs: _pcWs,
-                              platformBridge: widget.platformBridge,
-                            ),
-                          ),
-                        );
-                      },
-                    ),
-                  if (_pcAuthenticated)
-                    ActionChip(
-                      backgroundColor: cs.primaryContainer,
-                      side: BorderSide.none,
-                      avatar: Icon(
-                        Icons.photo_camera_rounded,
-                        size: 18,
-                        color: cs.onPrimaryContainer,
-                      ),
-                      label: Text(
-                        'Snap Photo → PC',
-                        style: TextStyle(
-                          fontWeight: FontWeight.w700,
-                          color: cs.onPrimaryContainer,
-                        ),
-                      ),
-                      onPressed: () async {
-                        Navigator.pop(ctx);
-                        final ok = await widget.platformBridge.capturePhotoToPc(
-                          mode: 'photo',
-                        );
-                        if (ok) await HapticFeedback.lightImpact();
-                        _showToast(
-                          ok
-                              ? 'Sent ✓ Photo copied to PC clipboard & Downloads'
-                              : 'Grant Camera permission & try again',
-                        );
-                      },
-                    ),
-                  if (_pcAuthenticated)
-                    ActionChip(
-                      backgroundColor: cs.secondaryContainer,
-                      side: BorderSide.none,
-                      avatar: Icon(
-                        Icons.document_scanner_rounded,
-                        size: 18,
-                        color: cs.onSecondaryContainer,
-                      ),
-                      label: Text(
-                        'Scan Doc → PC',
-                        style: TextStyle(
-                          fontWeight: FontWeight.w700,
-                          color: cs.onSecondaryContainer,
-                        ),
-                      ),
-                      onPressed: () async {
-                        Navigator.pop(ctx);
-                        final ok = await widget.platformBridge.capturePhotoToPc(
-                          mode: 'document',
-                        );
-                        if (ok) await HapticFeedback.lightImpact();
-                        _showToast(
-                          ok
-                              ? 'Sent ✓ Scanned doc copied to PC clipboard & Downloads'
-                              : 'Grant Camera permission & try again',
-                        );
-                      },
-                    ),
-                  ActionChip(
-                    backgroundColor: cs.tertiaryContainer,
-                    side: BorderSide.none,
-                    avatar: Icon(
-                      _phoneStateGranted
-                          ? Icons.phone_in_talk_rounded
-                          : Icons.phone_disabled_rounded,
-                      size: 18,
-                      color: cs.onTertiaryContainer,
-                    ),
-                    label: Text(
-                      _phoneStateGranted
-                          ? 'Call Auto-Pause On'
-                          : 'Call Auto-Pause',
-                      style: TextStyle(
-                        fontWeight: FontWeight.w700,
-                        color: cs.onTertiaryContainer,
-                      ),
-                    ),
-                    onPressed: () async {
-                      final ok = await widget.platformBridge
-                          .requestPhoneStatePermission();
-                      if (mounted) {
-                        setState(() => _phoneStateGranted = ok);
-                        setSheetState(() {});
-                        _showToast(
-                          ok
-                              ? 'Call Auto-Pause enabled for active PC/TV media'
-                              : 'Grant Phone permission to auto-pause on incoming calls',
-                        );
-                      }
-                    },
-                  ),
-                  ActionChip(
-                    backgroundColor: cs.elevatedControl,
-                    side: BorderSide(color: cs.cardBorder),
-                    avatar: Icon(
-                      Icons.tv_rounded,
-                      size: 18,
-                      color: cs.primary,
-                    ),
-                    label: Text(
-                      'TV Receiver Mode',
-                      style: TextStyle(
-                        fontWeight: FontWeight.w700,
-                        color: cs.onSurface,
-                      ),
-                    ),
-                    onPressed: () {
-                      Navigator.pop(ctx);
-                      widget.onSwitchToTv();
-                    },
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      );
+            ),
+          );
+        },
+        onSnapPhotoToPc: () async {
+          final ok =
+              await widget.platformBridge.capturePhotoToPc(mode: 'photo');
+          if (ok) await HapticFeedback.lightImpact();
+          _showToast(
+            ok
+                ? 'Sent ✓ Photo copied to PC clipboard & Downloads'
+                : 'Grant Camera permission & try again',
+          );
+        },
+        onScanDocToPc: () async {
+          final ok =
+              await widget.platformBridge.capturePhotoToPc(mode: 'document');
+          if (ok) await HapticFeedback.lightImpact();
+          _showToast(
+            ok
+                ? 'Sent ✓ Scanned doc copied to PC clipboard & Downloads'
+                : 'Grant Camera permission & try again',
+          );
+        },
+        onRequestCallAutoPause: () async {
+          final ok =
+              await widget.platformBridge.requestPhoneStatePermission();
+          if (mounted) {
+            setState(() => _phoneStateGranted = ok);
+            _showToast(
+              ok
+                  ? 'Call Auto-Pause enabled for active PC/TV media'
+                  : 'Grant Phone permission to auto-pause on incoming calls',
+            );
+          }
+          return ok;
+        },
+        onSwitchToTv: widget.onSwitchToTv,
+        onActivateScene: _activateScene,
+        onOpenNotificationSettings: () {
+          widget.platformBridge.openNotificationListenerSettings();
+        },
+        onRequestKeepAlive: () {
+          widget.platformBridge.requestIgnoreBatteryOptimizations();
         },
       ),
     );
@@ -2882,7 +2212,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                       ],
                     )
                   : Padding(
-                padding: const EdgeInsets.fromLTRB(20, 14, 20, 14),
+                padding: const EdgeInsets.fromLTRB(20, 12, 20, 16),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
@@ -2924,7 +2254,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                       ],
                     ),
 
-                    const SizedBox(height: 12),
+                    const SizedBox(height: 14),
 
                     // Controls Row: Asymmetric PC | TV Connected Group
                     Row(
@@ -2975,7 +2305,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                       ],
                     ),
 
-                    const SizedBox(height: 12),
+                    const SizedBox(height: 14),
 
                     if (_tabIndex == 0 &&
                         !_touchpadNowPlayingAtBottom &&
@@ -3103,7 +2433,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                       ),
                     ],
 
-                    const SizedBox(height: 14),
+                    const SizedBox(height: 16),
 
                     // Floating Expressive Pill Dock
                     Center(
@@ -3112,12 +2442,11 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                         decoration: BoxDecoration(
                           color: cs.dockSurface,
                           borderRadius: BorderRadius.circular(40),
-                          border: Border.all(color: cs.cardBorder),
                           boxShadow: [
                             BoxShadow(
-                              color: cs.shadow.withValues(alpha: 0.14),
-                              blurRadius: 20,
-                              offset: const Offset(0, 8),
+                              color: cs.shadow.withValues(alpha: 0.12),
+                              blurRadius: 18,
+                              offset: const Offset(0, 6),
                             ),
                           ],
                         ),
@@ -3524,13 +2853,15 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     required VoidCallback onTap,
   }) {
     final cs = Theme.of(context).colorScheme;
+    final unselectedBg = cs.brightness == Brightness.dark
+        ? cs.surfaceContainerHigh
+        : cs.surfaceContainerLow;
     return AnimatedContainer(
-      duration: const Duration(milliseconds: 220),
-      curve: Curves.easeOutBack,
+      duration: const Duration(milliseconds: 150),
+      curve: Curves.easeOutCubic,
       decoration: BoxDecoration(
-        color: selected ? cs.primary : cs.elevatedControl,
+        color: selected ? cs.primary : unselectedBg,
         borderRadius: borderRadius,
-        border: selected ? null : Border.all(color: cs.cardBorder),
       ),
       child: Material(
         color: Colors.transparent,
@@ -3569,8 +2900,8 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
     return Tooltip(
       message: tooltip,
       child: AnimatedContainer(
-        duration: const Duration(milliseconds: 220),
-        curve: Curves.easeOutBack,
+        duration: const Duration(milliseconds: 150),
+        curve: Curves.easeOutCubic,
         width: 60,
         height: 56,
         decoration: BoxDecoration(

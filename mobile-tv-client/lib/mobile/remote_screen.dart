@@ -42,8 +42,10 @@ class RemoteScreen extends StatefulWidget {
   final EcosystemWsClient wsClient;
   final Map<String, dynamic>? tvMedia;
   final Map<String, dynamic>? pcMedia;
-  final void Function(String action, {double? volume})? onControlTvMedia;
-  final void Function(String action, {double? volume})? onControlPcMedia;
+  final void Function(String action, {double? volume, int? positionMs})?
+      onControlTvMedia;
+  final void Function(String action, {double? volume, int? positionMs})?
+      onControlPcMedia;
   final void Function(int direction)? onControlPhoneVolume;
   final PlatformBridge? platformBridge;
   final bool pcConnected;
@@ -154,7 +156,6 @@ class _RemoteScreenState extends State<RemoteScreen> {
   ];
 
   List<_AppShortcut> _shortcuts = List.of(_defaultShortcuts);
-  bool _showNumpad = false;
   late String _volumeTarget; // tv | pc | phone
   bool _volumeTargetManuallyChosen = false;
   double? _phoneVolume;
@@ -197,11 +198,28 @@ class _RemoteScreenState extends State<RemoteScreen> {
   bool _nowPlayingCollapsed = false;
   double _nowPlayingDragOffset = 0.0;
 
+  Timer? _positionTicker;
+  double? _scrubPosMs;
+  int _mediaBasePosMs = 0;
+  DateTime? _mediaSyncedAt;
+  String _mediaTrackKey = '';
+
   @override
   void initState() {
     super.initState();
     _keyboardOpen = widget.showKeyboardBar;
     _volumeTarget = _target == 'pc' ? 'pc' : 'tv';
+    _syncMediaClock(_activePlayerMedia, notify: false);
+    _positionTicker = Timer.periodic(const Duration(seconds: 1), (_) {
+      final media = _activePlayerMedia;
+      if (!mounted ||
+          _scrubPosMs != null ||
+          media == null ||
+          media['status'] != 'playing') {
+        return;
+      }
+      setState(() {});
+    });
     _loadShortcuts();
     _loadNowPlayingLayout();
     _voiceSub =
@@ -210,6 +228,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
 
   @override
   void dispose() {
+    _positionTicker?.cancel();
     _longPressBadgeTimer?.cancel();
     _mouseFlushTimer?.cancel();
     _voiceSub?.cancel();
@@ -219,11 +238,54 @@ class _RemoteScreenState extends State<RemoteScreen> {
     super.dispose();
   }
 
+  void _syncMediaClock(Map<String, dynamic>? media, {bool notify = true}) {
+    final key =
+        '${media?['target'] ?? _target}|${media?['player'] ?? ''}|${media?['title'] ?? ''}';
+    final pos = (media?['position_ms'] as num?)?.toInt();
+    final status = (media?['status'] as String?) ?? 'stopped';
+    final trackChanged = key != _mediaTrackKey;
+    _mediaTrackKey = key;
+    if (trackChanged) {
+      _scrubPosMs = null;
+    }
+    if (pos != null && pos >= 0) {
+      _mediaBasePosMs = pos;
+      _mediaSyncedAt = status == 'playing' ? DateTime.now() : null;
+    } else if (trackChanged) {
+      _mediaBasePosMs = 0;
+      _mediaSyncedAt = null;
+    } else if (status != 'playing') {
+      _mediaSyncedAt = null;
+    }
+    if (notify && mounted) {
+      setState(() {});
+    }
+  }
+
+  int? _interpolatedPosMs(Map<String, dynamic>? media) {
+    final rawPos = (media?['position_ms'] as num?)?.toInt();
+    final durMs = (media?['duration_ms'] as num?)?.toInt();
+    final status = (media?['status'] as String?) ?? 'stopped';
+    if (rawPos == null && _mediaBasePosMs == 0) return null;
+    var pos = rawPos != null && _mediaSyncedAt == null ? rawPos : _mediaBasePosMs;
+    if (status == 'playing' && _mediaSyncedAt != null) {
+      pos += DateTime.now().difference(_mediaSyncedAt!).inMilliseconds;
+    }
+    if (pos < 0) pos = 0;
+    if (durMs != null && durMs > 0 && pos > durMs) pos = durMs;
+    return pos;
+  }
+
   @override
   void didUpdateWidget(covariant RemoteScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.target != oldWidget.target && !_volumeTargetManuallyChosen) {
       _volumeTarget = _target == 'pc' ? 'pc' : 'tv';
+    }
+    if (widget.tvMedia != oldWidget.tvMedia ||
+        widget.pcMedia != oldWidget.pcMedia ||
+        widget.target != oldWidget.target) {
+      _syncMediaClock(_activePlayerMedia, notify: false);
     }
     if (widget.openVoiceSeq != oldWidget.openVoiceSeq) {
       _openVoiceSearch();
@@ -411,15 +473,15 @@ class _RemoteScreenState extends State<RemoteScreen> {
   Map<String, dynamic>? get _activePlayerMedia =>
       _target == 'pc' ? (widget.pcMedia ?? widget.tvMedia) : widget.tvMedia;
 
-  void _sendMedia(String action, {double? volume}) {
+  void _sendMedia(String action, {double? volume, int? positionMs}) {
     HapticFeedback.selectionClick();
     if (_target == 'pc') {
       if (widget.onControlPcMedia != null) {
-        widget.onControlPcMedia!(action, volume: volume);
+        widget.onControlPcMedia!(action, volume: volume, positionMs: positionMs);
         return;
       }
     } else if (widget.onControlTvMedia != null) {
-      widget.onControlTvMedia!(action, volume: volume);
+      widget.onControlTvMedia!(action, volume: volume, positionMs: positionMs);
       return;
     }
     _dispatchMessage(
@@ -427,6 +489,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
         deviceId: widget.deviceId,
         action: action,
         volume: volume,
+        positionMs: positionMs,
         target: _target,
       ),
     );
@@ -850,13 +913,18 @@ class _RemoteScreenState extends State<RemoteScreen> {
     }
   }
 
+  Color _tonalSurface(ColorScheme cs) => cs.brightness == Brightness.dark
+      ? cs.surfaceContainerHigh
+      : cs.surfaceContainerLow;
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final tonal = _tonalSurface(cs);
 
     return SingleChildScrollView(
       physics: _mousePadTouching ? const NeverScrollableScrollPhysics() : null,
-      padding: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.only(bottom: 20),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -864,15 +932,15 @@ class _RemoteScreenState extends State<RemoteScreen> {
             Material(
               key: const Key('remote_offline_banner'),
               color: cs.errorContainer,
-              borderRadius: BorderRadius.circular(18),
+              borderRadius: BorderRadius.circular(20),
               child: InkWell(
-                borderRadius: BorderRadius.circular(18),
+                borderRadius: BorderRadius.circular(20),
                 onTap: () {
                   HapticFeedback.selectionClick();
                   widget.onReconnect?.call();
                 },
                 child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
                   child: Row(
                     children: [
                       Icon(Icons.wifi_off_rounded,
@@ -901,28 +969,29 @@ class _RemoteScreenState extends State<RemoteScreen> {
                 ),
               ),
             ),
-            const SizedBox(height: 10),
+            const SizedBox(height: 12),
           ],
           // Favorite TV Apps Strip
           SizedBox(
-            height: 44,
+            height: 40,
             child: ListView.separated(
               scrollDirection: Axis.horizontal,
               itemCount: _shortcuts.length + 1,
-              separatorBuilder: (_, __) => const SizedBox(width: 8),
+              separatorBuilder: (_, __) => const SizedBox(width: 10),
               itemBuilder: (_, i) {
                 if (i == _shortcuts.length) {
                   return ActionChip(
-                    avatar: Icon(Icons.add_rounded, size: 18, color: cs.primary),
+                    avatar: Icon(Icons.add_rounded, size: 17, color: cs.primary),
                     label: Text(
                       'Add',
                       style: TextStyle(
-                        fontWeight: FontWeight.w800,
+                        fontWeight: FontWeight.w700,
+                        fontSize: 13,
                         color: cs.onSurface,
                       ),
                     ),
-                    backgroundColor: cs.elevatedControl,
-                    side: BorderSide(color: cs.cardBorder),
+                    backgroundColor: tonal,
+                    side: BorderSide.none,
                     shape: const StadiumBorder(),
                     onPressed: _addCustomShortcut,
                   );
@@ -938,16 +1007,13 @@ class _RemoteScreenState extends State<RemoteScreen> {
                   onLongPress: () => _removeShortcut(i),
                   child: FilledButton(
                     style: FilledButton.styleFrom(
-                      backgroundColor: cs.brightness == Brightness.dark
-                          ? cs.elevatedControl
-                          : cs.cardSurface,
+                      backgroundColor: tonal,
                       foregroundColor: cs.onSurface,
                       elevation: 0,
-                      side: BorderSide(color: cs.cardBorder),
-                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      padding: const EdgeInsets.symmetric(horizontal: 15),
                       shape: const StadiumBorder(),
                       textStyle: const TextStyle(
-                        fontWeight: FontWeight.w800,
+                        fontWeight: FontWeight.w700,
                         fontSize: 13,
                       ),
                     ),
@@ -986,20 +1052,22 @@ class _RemoteScreenState extends State<RemoteScreen> {
             const SizedBox(height: 14),
           ],
 
-          // 4 Quick Action Buttons: Power, Voice, Menu, Input
+          // 4 Minimal Quick Action Buttons: Power, Voice, Input, More
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceEvenly,
             children: [
               _circlePill(
+                key: const Key('remote_btn_power'),
                 cs: cs,
                 icon: Icons.power_settings_new_rounded,
                 label: 'Power',
-                bg: cs.primary,
-                fg: cs.onPrimary,
+                bg: cs.errorContainer,
+                fg: cs.onErrorContainer,
                 onTap: () => _sendKey('Power'),
                 onLongPress: () => _sendKey('Power', longPress: true),
               ),
               _circlePill(
+                key: const Key('remote_btn_voice'),
                 cs: cs,
                 icon: Icons.mic_rounded,
                 label: 'Voice',
@@ -1016,28 +1084,27 @@ class _RemoteScreenState extends State<RemoteScreen> {
                 onLongPress: () => _sendKey('Voice', longPress: true),
               ),
               _circlePill(
-                cs: cs,
-                icon: Icons.menu_rounded,
-                label: 'Menu',
-                bg: cs.elevatedControl,
-                fg: cs.onSurface,
-                border: cs.cardBorder,
-                onTap: () => _sendKey('Menu'),
-                onLongPress: () => _sendKey('Menu', longPress: true),
-              ),
-              _circlePill(
+                key: const Key('remote_btn_input'),
                 cs: cs,
                 icon: Icons.input_rounded,
                 label: 'Input',
-                bg: cs.elevatedControl,
+                bg: tonal,
                 fg: cs.onSurface,
-                border: cs.cardBorder,
                 onTap: () => _sendKey('TvInput'),
+              ),
+              _circlePill(
+                key: const Key('remote_btn_more'),
+                cs: cs,
+                icon: Icons.dialpad_rounded,
+                label: 'More',
+                bg: tonal,
+                fg: cs.onSurface,
+                onTap: () => _openMoreSheet(cs),
               ),
             ],
           ),
 
-          const SizedBox(height: 16),
+          const SizedBox(height: 14),
 
           if (_target == 'tv') ...[
             _buildDeckModeBar(cs),
@@ -1050,7 +1117,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
             // Symmetrical Dual Pill Deck: Left VOL Pill | Center D-Pad | Right CH Pill (TV only)
             LayoutBuilder(
               builder: (context, constraints) {
-                final dpadSize = constraints.maxWidth < 330 ? 172.0 : 188.0;
+                final dpadSize = constraints.maxWidth < 330 ? 180.0 : 196.0;
                 return Row(
                   mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                   crossAxisAlignment: CrossAxisAlignment.center,
@@ -1066,157 +1133,100 @@ class _RemoteScreenState extends State<RemoteScreen> {
               },
             ),
 
-          const SizedBox(height: 8),
-          Center(
-            child: AnimatedSwitcher(
-              duration: const Duration(milliseconds: 180),
-              child: _longPressBadge != null
-                  ? Container(
-                      key: ValueKey(_longPressBadge),
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 12, vertical: 4),
-                      decoration: BoxDecoration(
-                        color: cs.inverseSurface,
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Text(
-                        _longPressBadge!,
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w800,
-                          color: cs.onInverseSurface,
-                        ),
-                      ),
-                    )
-                  : Text(
-                      'Tap VOL badge to switch TV/PC/Phone · Hold buttons to repeat',
-                      key: const ValueKey('hint'),
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w600,
-                        color: cs.onSurfaceVariant,
-                      ),
+          if (_longPressBadge != null) ...[
+            const SizedBox(height: 10),
+            Center(
+              child: TweenAnimationBuilder<double>(
+                key: ValueKey(_longPressBadge),
+                tween: Tween(begin: 0.0, end: 1.0),
+                duration: const Duration(milliseconds: 150),
+                curve: Curves.easeOut,
+                builder: (context, t, child) => Opacity(
+                  opacity: t,
+                  child: Transform.scale(
+                    scale: 0.95 + 0.05 * t,
+                    child: child,
+                  ),
+                ),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                      horizontal: 12, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: cs.inverseSurface,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    _longPressBadge!,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w800,
+                      color: cs.onInverseSurface,
                     ),
+                  ),
+                ),
+              ),
             ),
-          ),
-
-          const SizedBox(height: 12),
-
-          if (_keyboardOpen) ...[
-            _buildTvKeyboardBar(cs),
-            const SizedBox(height: 12),
           ],
 
-          // Asymmetric Navigation Row: Back | Home | Type | 123
+          const SizedBox(height: 14),
+
+          // Symmetrical Back & Home Pills Directly Under D-Pad
           Row(
+            mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Expanded(
-                flex: 3,
-                child: FilledButton.icon(
-                  style: FilledButton.styleFrom(
-                    backgroundColor: cs.elevatedControl,
-                    foregroundColor: cs.onSurface,
-                    side: BorderSide(color: cs.cardBorder),
-                    padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 6),
-                    shape: const RoundedRectangleBorder(
-                      borderRadius: BorderRadius.horizontal(
-                        left: Radius.circular(28),
-                        right: Radius.circular(12),
-                      ),
-                    ),
+              FilledButton.icon(
+                key: const Key('remote_btn_back'),
+                style: FilledButton.styleFrom(
+                  backgroundColor: tonal,
+                  foregroundColor: cs.onSurface,
+                  elevation: 0,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 24,
+                    vertical: 11,
                   ),
-                  onPressed: () => _sendKey('Back'),
-                  onLongPress: () => _sendKey('Back', longPress: true),
-                  icon: const Icon(Icons.arrow_back_rounded, size: 19),
-                  label: const Text('Back'),
+                  shape: const StadiumBorder(),
+                  textStyle: const TextStyle(
+                    fontWeight: FontWeight.w700,
+                    fontSize: 14,
+                  ),
                 ),
+                onPressed: () => _sendKey('Back'),
+                onLongPress: () => _sendKey('Back', longPress: true),
+                icon: const Icon(Icons.arrow_back_rounded, size: 19),
+                label: const Text('Back'),
               ),
-              const SizedBox(width: 4),
-              Expanded(
-                flex: 3,
-                child: FilledButton.icon(
-                  style: FilledButton.styleFrom(
-                    backgroundColor: cs.primaryContainer,
-                    foregroundColor: cs.onPrimaryContainer,
-                    padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 6),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
-                    ),
+              const SizedBox(width: 20),
+              FilledButton.icon(
+                key: const Key('remote_btn_home'),
+                style: FilledButton.styleFrom(
+                  backgroundColor: cs.primaryContainer,
+                  foregroundColor: cs.onPrimaryContainer,
+                  elevation: 0,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 24,
+                    vertical: 11,
                   ),
-                  onPressed: () => _sendKey('Home'),
-                  onLongPress: () => _sendKey('Home', longPress: true),
-                  icon: const Icon(Icons.home_rounded, size: 19),
-                  label: const Text('Home'),
-                ),
-              ),
-              const SizedBox(width: 4),
-              Expanded(
-                flex: 3,
-                child: FilledButton.icon(
-                  key: const Key('remote_type_btn'),
-                  style: FilledButton.styleFrom(
-                    backgroundColor:
-                        _keyboardOpen ? cs.primary : cs.elevatedControl,
-                    foregroundColor:
-                        _keyboardOpen ? cs.onPrimary : cs.onSurface,
-                    side: BorderSide(
-                      color: _keyboardOpen ? cs.primary : cs.cardBorder,
-                    ),
-                    padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 6),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(12),
-                    ),
+                  shape: const StadiumBorder(),
+                  textStyle: const TextStyle(
+                    fontWeight: FontWeight.w700,
+                    fontSize: 14,
                   ),
-                  onPressed: _toggleKeyboardBar,
-                  icon: const Icon(Icons.keyboard_alt_rounded, size: 18),
-                  label: const Text('Type'),
                 ),
-              ),
-              const SizedBox(width: 4),
-              Expanded(
-                flex: 2,
-                child: FilledButton(
-                  style: FilledButton.styleFrom(
-                    backgroundColor:
-                        _showNumpad ? cs.primary : cs.elevatedControl,
-                    foregroundColor:
-                        _showNumpad ? cs.onPrimary : cs.onSurface,
-                    side: BorderSide(
-                      color: _showNumpad ? cs.primary : cs.cardBorder,
-                    ),
-                    padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 4),
-                    shape: const RoundedRectangleBorder(
-                      borderRadius: BorderRadius.horizontal(
-                        left: Radius.circular(12),
-                        right: Radius.circular(28),
-                      ),
-                    ),
-                  ),
-                  onPressed: () {
-                    HapticFeedback.selectionClick();
-                    setState(() => _showNumpad = !_showNumpad);
-                  },
-                  child: const Text('123'),
-                ),
+                onPressed: () => _sendKey('Home'),
+                onLongPress: () => _sendKey('Home', longPress: true),
+                icon: const Icon(Icons.home_rounded, size: 19),
+                label: const Text('Home'),
               ),
             ],
           ),
 
-          AnimatedCrossFade(
-            duration: const Duration(milliseconds: 200),
-            crossFadeState: _showNumpad
-                ? CrossFadeState.showSecond
-                : CrossFadeState.showFirst,
-            firstChild: const SizedBox.shrink(),
-            secondChild: Padding(
-              padding: const EdgeInsets.only(top: 12),
-              child: _buildNumpad(cs),
-            ),
-          ),
+          if (_keyboardOpen) ...[
+            const SizedBox(height: 16),
+            _buildTvKeyboardBar(cs),
+          ],
 
           if (_nowPlayingAtBottom) ...[
-            const SizedBox(height: 14),
+            const SizedBox(height: 20),
             _buildUnifiedMediaPlayerCard(cs),
           ],
         ],
@@ -1232,25 +1242,29 @@ class _RemoteScreenState extends State<RemoteScreen> {
     final title = (media?['title'] as String?) ?? '';
     final artist = (media?['artist'] as String?) ?? '';
     final album = (media?['album'] as String?) ?? '';
-    final posMs = (media?['position_ms'] as num?)?.toInt();
+    final rawPosMs = (media?['position_ms'] as num?)?.toInt();
     final durMs = (media?['duration_ms'] as num?)?.toInt();
-    final posStr = _formatPosMs(posMs);
+    final livePosMs = _interpolatedPosMs(media) ?? rawPosMs;
+    final displayPosMs = _scrubPosMs != null ? _scrubPosMs!.round() : livePosMs;
+    final posStr = _formatPosMs(displayPosMs);
     final durStr = _formatPosMs(durMs);
-    final timeStr = (posStr.isNotEmpty && durStr.isNotEmpty)
-        ? '$posStr / $durStr'
-        : posStr;
 
     final playing = status == 'playing';
     final paused = status == 'paused';
     final active = status != 'stopped' && title.isNotEmpty;
+    final canSeekFlag = media?['can_seek'] as bool?;
+    final canAbsoluteSeek = durMs != null &&
+        durMs > 0 &&
+        (canSeekFlag ?? true) &&
+        active;
 
     final subtitleParts = <String>[
       if (artist.isNotEmpty) artist,
       if (album.isNotEmpty) album,
     ];
 
-    final double progressFraction = (durMs != null && durMs > 0 && posMs != null)
-        ? (posMs / durMs).clamp(0.0, 1.0)
+    final double progressFraction = (durMs != null && durMs > 0 && displayPosMs != null)
+        ? (displayPosMs / durMs).clamp(0.0, 1.0)
         : (active ? (playing ? 0.45 : 0.25) : 0.0);
 
     final statusLabel = playing ? 'PLAYING' : (paused ? 'PAUSED' : 'READY');
@@ -1278,11 +1292,11 @@ class _RemoteScreenState extends State<RemoteScreen> {
       child: Transform.translate(
         offset: Offset(0, _nowPlayingDragOffset),
         child: AnimatedContainer(
-          duration: const Duration(milliseconds: 180),
+          duration: const Duration(milliseconds: 150),
           curve: Curves.easeOutCubic,
           key: const Key('unified_media_player_card'),
           padding: EdgeInsets.fromLTRB(
-            16,
+            18,
             8,
             12,
             _nowPlayingCollapsed ? 8 : 10,
@@ -1290,12 +1304,11 @@ class _RemoteScreenState extends State<RemoteScreen> {
           decoration: BoxDecoration(
             color: cs.mediaCardSurface,
             borderRadius: BorderRadius.circular(28),
-            border: Border.all(color: cs.cardBorder),
             boxShadow: [
               BoxShadow(
-                color: cs.shadow.withValues(alpha: 0.10),
-                blurRadius: 16,
-                offset: const Offset(0, 6),
+                color: cs.shadow.withValues(alpha: 0.06),
+                blurRadius: 14,
+                offset: const Offset(0, 4),
               ),
             ],
           ),
@@ -1305,11 +1318,11 @@ class _RemoteScreenState extends State<RemoteScreen> {
               Center(
                 child: Container(
                   key: const Key('now_playing_drag_handle'),
-                  width: 36,
+                  width: 34,
                   height: 4,
-                  margin: const EdgeInsets.only(bottom: 6),
+                  margin: const EdgeInsets.only(bottom: 4),
                   decoration: BoxDecoration(
-                    color: cs.onSurfaceVariant.withValues(alpha: 0.32),
+                    color: cs.onSurfaceVariant.withValues(alpha: 0.24),
                     borderRadius: BorderRadius.circular(999),
                   ),
                 ),
@@ -1355,7 +1368,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
                     child: Text(
                       _nowPlayingCollapsed
                           ? (active ? title : player)
-                          : (timeStr.isNotEmpty ? '$player · $timeStr' : player),
+                          : player,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       textDirection: _nowPlayingCollapsed && _looksRtl(title)
@@ -1392,7 +1405,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
                     tooltip: _nowPlayingCollapsed ? 'Expand' : 'Collapse',
                     visualDensity: VisualDensity.compact,
                     constraints:
-                        const BoxConstraints(minWidth: 30, minHeight: 30),
+                        const BoxConstraints(minWidth: 32, minHeight: 32),
                     padding: EdgeInsets.zero,
                     color: cs.onSurfaceVariant,
                     onPressed: _toggleNowPlayingCollapsed,
@@ -1403,141 +1416,332 @@ class _RemoteScreenState extends State<RemoteScreen> {
                       size: 20,
                     ),
                   ),
-                  IconButton(
-                    key: const Key('now_playing_move_position'),
-                    tooltip: _nowPlayingAtBottom
-                        ? 'Move Now Playing up'
-                        : 'Move Now Playing down',
-                    visualDensity: VisualDensity.compact,
-                    constraints:
-                        const BoxConstraints(minWidth: 30, minHeight: 30),
-                    padding: EdgeInsets.zero,
-                    color: cs.onSurfaceVariant,
-                    onPressed: _toggleNowPlayingPosition,
+                  PopupMenuButton<String>(
+                    key: const Key('media_btn_more'),
+                    tooltip: 'More playback options',
                     icon: Icon(
-                      _nowPlayingAtBottom
-                          ? Icons.vertical_align_top_rounded
-                          : Icons.vertical_align_bottom_rounded,
-                      size: 18,
+                      Icons.more_horiz_rounded,
+                      size: 20,
+                      color: cs.onSurfaceVariant,
                     ),
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 32),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(18),
+                    ),
+                    onSelected: (value) {
+                      switch (value) {
+                        case 'stop':
+                          _sendMedia('stop');
+                          break;
+                        case 'rewind':
+                          _sendMedia('rewind');
+                          break;
+                        case 'fast_forward':
+                          _sendMedia('fast_forward');
+                          break;
+                        case 'move':
+                          _toggleNowPlayingPosition();
+                          break;
+                      }
+                    },
+                    itemBuilder: (ctx) => [
+                      const PopupMenuItem<String>(
+                        key: Key('media_action_rewind'),
+                        value: 'rewind',
+                        child: Row(
+                          children: [
+                            Icon(Icons.fast_rewind_rounded, size: 18),
+                            SizedBox(width: 10),
+                            Text('Rewind 10s'),
+                          ],
+                        ),
+                      ),
+                      const PopupMenuItem<String>(
+                        key: Key('media_action_ffwd'),
+                        value: 'fast_forward',
+                        child: Row(
+                          children: [
+                            Icon(Icons.fast_forward_rounded, size: 18),
+                            SizedBox(width: 10),
+                            Text('Forward 10s'),
+                          ],
+                        ),
+                      ),
+                      const PopupMenuItem<String>(
+                        key: Key('media_action_stop'),
+                        value: 'stop',
+                        child: Row(
+                          children: [
+                            Icon(Icons.stop_rounded, size: 18),
+                            SizedBox(width: 10),
+                            Text('Stop'),
+                          ],
+                        ),
+                      ),
+                      PopupMenuItem<String>(
+                        key: const Key('media_action_move'),
+                        value: 'move',
+                        child: Row(
+                          children: [
+                            Icon(
+                              _nowPlayingAtBottom
+                                  ? Icons.vertical_align_top_rounded
+                                  : Icons.vertical_align_bottom_rounded,
+                              size: 18,
+                            ),
+                            const SizedBox(width: 10),
+                            Text(
+                              _nowPlayingAtBottom
+                                  ? 'Move to top'
+                                  : 'Move to bottom',
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                   ),
                 ],
               ),
               if (!_nowPlayingCollapsed) ...[
-                const SizedBox(height: 8),
-                Text(
-                  active ? title : 'No active media on ${_target.toUpperCase()}',
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  textDirection:
-                      _looksRtl(title) ? TextDirection.rtl : TextDirection.ltr,
-                  style: TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w800,
-                    height: 1.25,
-                    color: cs.onSurface,
+                const SizedBox(height: 4),
+                Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: Text(
+                    active ? title : 'No active media on ${_target.toUpperCase()}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textDirection:
+                        _looksRtl(title) ? TextDirection.rtl : TextDirection.ltr,
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w800,
+                      height: 1.25,
+                      color: cs.onSurface,
+                    ),
                   ),
                 ),
                 if (subtitleParts.isNotEmpty) ...[
                   const SizedBox(height: 2),
-                  Text(
-                    subtitleParts.join(' · '),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    textDirection: _looksRtl(subtitleParts.first)
-                        ? TextDirection.rtl
-                        : TextDirection.ltr,
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: cs.onSurfaceVariant,
+                  Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: Text(
+                      subtitleParts.join(' · '),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textDirection: _looksRtl(subtitleParts.first)
+                          ? TextDirection.rtl
+                          : TextDirection.ltr,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: cs.onSurfaceVariant,
+                      ),
                     ),
                   ),
                 ],
-                const SizedBox(height: 10),
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(999),
-                  child: LinearProgressIndicator(
-                    key: const Key('unified_media_progress'),
-                    value: progressFraction,
-                    minHeight: 4,
-                    backgroundColor: cs.surfaceContainerHighest,
-                    valueColor: AlwaysStoppedAnimation<Color>(cs.primary),
+                const SizedBox(height: 4),
+                if (canAbsoluteSeek)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: SizedBox(
+                      height: 30,
+                      child: Row(
+                        children: [
+                          Text(
+                            _formatPosMs(displayPosMs ?? 0),
+                            maxLines: 1,
+                            softWrap: false,
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures()
+                              ],
+                              color: _scrubPosMs != null
+                                  ? cs.primary
+                                  : cs.onSurfaceVariant,
+                            ),
+                          ),
+                          Expanded(
+                            child: SliderTheme(
+                              data: SliderTheme.of(context).copyWith(
+                                trackHeight: 4,
+                                overlayShape: const RoundSliderOverlayShape(
+                                  overlayRadius: 12,
+                                ),
+                                thumbShape: const RoundSliderThumbShape(
+                                  enabledThumbRadius: 6,
+                                ),
+                                activeTrackColor: cs.primary,
+                                inactiveTrackColor: cs.surfaceContainerHighest,
+                                thumbColor: cs.primary,
+                              ),
+                              child: Slider(
+                                key: const Key('unified_media_progress'),
+                                min: 0.0,
+                                max: durMs.toDouble(),
+                                value: (displayPosMs ?? 0)
+                                    .clamp(0, durMs)
+                                    .toDouble(),
+                                onChanged: (val) {
+                                  setState(() => _scrubPosMs = val);
+                                },
+                                onChangeEnd: (val) {
+                                  final targetMs = val.round();
+                                  setState(() {
+                                    _scrubPosMs = null;
+                                    _mediaBasePosMs = targetMs;
+                                    _mediaSyncedAt =
+                                        playing ? DateTime.now() : null;
+                                  });
+                                  _sendMedia('seek', positionMs: targetMs);
+                                },
+                              ),
+                            ),
+                          ),
+                          Text(
+                            durStr,
+                            maxLines: 1,
+                            softWrap: false,
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures()
+                              ],
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                else
+                  Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: Row(
+                      children: [
+                        if (posStr.isNotEmpty) ...[
+                          Text(
+                            posStr,
+                            maxLines: 1,
+                            softWrap: false,
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures()
+                              ],
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                        ],
+                        Expanded(
+                          child: LayoutBuilder(
+                            builder: (context, constraints) => GestureDetector(
+                              key: const Key('unified_media_progress'),
+                              behavior: HitTestBehavior.opaque,
+                              onTapUp: active
+                                  ? (details) {
+                                      if (details.localPosition.dx <
+                                          constraints.maxWidth / 2) {
+                                        _sendMedia('rewind');
+                                      } else {
+                                        _sendMedia('fast_forward');
+                                      }
+                                    }
+                                  : null,
+                              child: Padding(
+                                padding:
+                                    const EdgeInsets.symmetric(vertical: 10),
+                                child: ClipRRect(
+                                  borderRadius: BorderRadius.circular(999),
+                                  child: LinearProgressIndicator(
+                                    value: progressFraction,
+                                    minHeight: 4,
+                                    backgroundColor:
+                                        cs.surfaceContainerHighest,
+                                    valueColor: AlwaysStoppedAnimation<Color>(
+                                        cs.primary),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-                const SizedBox(height: 8),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    IconButton(
-                      key: const Key('media_btn_prev'),
-                      tooltip: 'Previous',
-                      visualDensity: VisualDensity.compact,
-                      color: cs.onSurface,
-                      onPressed: () => _sendMedia('previous'),
-                      icon: const Icon(Icons.skip_previous_rounded),
-                    ),
-                    _HoldRepeatControl(
-                      key: const Key('media_btn_rewind'),
-                      semanticLabel: 'Rewind 10s',
-                      onTrigger: () => _sendMedia('rewind'),
-                      highlightColor: cs.primary.withValues(alpha: 0.14),
-                      borderRadius: BorderRadius.circular(20),
-                      child: Padding(
-                        padding: const EdgeInsets.all(8),
-                        child: Icon(
-                          Icons.fast_rewind_rounded,
-                          color: cs.onSurface,
+                const SizedBox(height: 6),
+                Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      SizedBox(
+                        width: 42,
+                        height: 42,
+                        child: FilledButton(
+                          key: const Key('media_btn_prev'),
+                          onPressed: () => _sendMedia('previous'),
+                          onLongPress: () => _sendMedia('rewind'),
+                          style: FilledButton.styleFrom(
+                            backgroundColor: cs.surfaceContainerHighest,
+                            foregroundColor: cs.onSurface,
+                            elevation: 0,
+                            shape: const CircleBorder(),
+                            padding: EdgeInsets.zero,
+                          ),
+                          child: const Icon(Icons.skip_previous_rounded,
+                              size: 22),
                         ),
                       ),
-                    ),
-                    FilledButton(
-                      key: const Key('media_btn_play_pause'),
-                      onPressed: () => _sendMedia('play_pause'),
-                      onLongPress: () =>
-                          _sendKey('MediaPlayPause', longPress: true),
-                      style: FilledButton.styleFrom(
-                        backgroundColor: cs.primary,
-                        foregroundColor: cs.onPrimary,
-                        shape: const CircleBorder(),
-                        padding: const EdgeInsets.all(13),
-                      ),
-                      child: Icon(
-                        playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                        size: 25,
-                      ),
-                    ),
-                    _HoldRepeatControl(
-                      key: const Key('media_btn_ffwd'),
-                      semanticLabel: 'Fast Forward 10s',
-                      onTrigger: () => _sendMedia('fast_forward'),
-                      highlightColor: cs.primary.withValues(alpha: 0.14),
-                      borderRadius: BorderRadius.circular(20),
-                      child: Padding(
-                        padding: const EdgeInsets.all(8),
-                        child: Icon(
-                          Icons.fast_forward_rounded,
-                          color: cs.onSurface,
+                      const SizedBox(width: 24),
+                      SizedBox(
+                        width: 52,
+                        height: 52,
+                        child: FilledButton(
+                          key: const Key('media_btn_play_pause'),
+                          onPressed: () => _sendMedia('play_pause'),
+                          onLongPress: () =>
+                              _sendKey('MediaPlayPause', longPress: true),
+                          style: FilledButton.styleFrom(
+                            backgroundColor: cs.primary,
+                            foregroundColor: cs.onPrimary,
+                            elevation: 0,
+                            shape: const CircleBorder(),
+                            padding: EdgeInsets.zero,
+                          ),
+                          child: Icon(
+                            playing
+                                ? Icons.pause_rounded
+                                : Icons.play_arrow_rounded,
+                            size: 28,
+                          ),
                         ),
                       ),
-                    ),
-                    IconButton(
-                      key: const Key('media_btn_next'),
-                      tooltip: 'Next',
-                      visualDensity: VisualDensity.compact,
-                      color: cs.onSurface,
-                      onPressed: () => _sendMedia('next'),
-                      icon: const Icon(Icons.skip_next_rounded),
-                    ),
-                    IconButton(
-                      key: const Key('media_btn_stop'),
-                      tooltip: 'Stop',
-                      visualDensity: VisualDensity.compact,
-                      color: cs.onSurfaceVariant,
-                      onPressed: () => _sendMedia('stop'),
-                      icon: const Icon(Icons.stop_rounded),
-                    ),
-                  ],
+                      const SizedBox(width: 24),
+                      SizedBox(
+                        width: 42,
+                        height: 42,
+                        child: FilledButton(
+                          key: const Key('media_btn_next'),
+                          onPressed: () => _sendMedia('next'),
+                          onLongPress: () => _sendMedia('fast_forward'),
+                          style: FilledButton.styleFrom(
+                            backgroundColor: cs.surfaceContainerHighest,
+                            foregroundColor: cs.onSurface,
+                            elevation: 0,
+                            shape: const CircleBorder(),
+                            padding: EdgeInsets.zero,
+                          ),
+                          child: const Icon(Icons.skip_next_rounded, size: 22),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ],
             ],
@@ -1548,12 +1752,12 @@ class _RemoteScreenState extends State<RemoteScreen> {
   }
 
   Widget _circlePill({
+    Key? key,
     required ColorScheme cs,
     required IconData icon,
     required String label,
     required Color bg,
     required Color fg,
-    Color? border,
     required VoidCallback onTap,
     VoidCallback? onLongPress,
   }) {
@@ -1561,21 +1765,20 @@ class _RemoteScreenState extends State<RemoteScreen> {
       mainAxisSize: MainAxisSize.min,
       children: [
         Material(
+          key: key,
           color: bg,
-          shape: border != null
-              ? CircleBorder(side: BorderSide(color: border))
-              : const CircleBorder(),
+          shape: const CircleBorder(),
           child: InkWell(
             customBorder: const CircleBorder(),
             onTap: onTap,
             onLongPress: onLongPress,
             child: Padding(
-              padding: const EdgeInsets.all(14),
+              padding: const EdgeInsets.all(12),
               child: Icon(icon, color: fg, size: 22),
             ),
           ),
         ),
-        const SizedBox(height: 5),
+        const SizedBox(height: 4),
         Text(
           label,
           style: TextStyle(
@@ -1600,13 +1803,12 @@ class _RemoteScreenState extends State<RemoteScreen> {
       width: 58,
       padding: const EdgeInsets.symmetric(vertical: 8),
       decoration: BoxDecoration(
-        color: cs.elevatedControl,
+        color: _tonalSurface(cs),
         borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: cs.cardBorder),
         boxShadow: [
           BoxShadow(
-            color: cs.shadow.withValues(alpha: 0.06),
-            blurRadius: 10,
+            color: cs.shadow.withValues(alpha: 0.07),
+            blurRadius: 12,
             offset: const Offset(0, 4),
           ),
         ],
@@ -1719,13 +1921,12 @@ class _RemoteScreenState extends State<RemoteScreen> {
       width: 58,
       padding: const EdgeInsets.symmetric(vertical: 8),
       decoration: BoxDecoration(
-        color: cs.elevatedControl,
+        color: _tonalSurface(cs),
         borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: cs.cardBorder),
         boxShadow: [
           BoxShadow(
-            color: cs.shadow.withValues(alpha: 0.06),
-            blurRadius: 10,
+            color: cs.shadow.withValues(alpha: 0.07),
+            blurRadius: 12,
             offset: const Offset(0, 4),
           ),
         ],
@@ -1781,18 +1982,17 @@ class _RemoteScreenState extends State<RemoteScreen> {
     );
   }
 
-  Widget _buildExpressiveDpad(ColorScheme cs, {double size = 188}) {
-    final okSize = size * 0.39;
+  Widget _buildExpressiveDpad(ColorScheme cs, {double size = 204}) {
+    final okSize = size * 0.37;
     return Container(
       width: size,
       height: size,
       decoration: BoxDecoration(
         shape: BoxShape.circle,
-        color: cs.elevatedControl,
-        border: Border.all(color: cs.cardBorder),
+        color: _tonalSurface(cs),
         boxShadow: [
           BoxShadow(
-            color: cs.primary.withValues(alpha: 0.10),
+            color: cs.shadow.withValues(alpha: 0.07),
             blurRadius: 18,
             offset: const Offset(0, 6),
           ),
@@ -2182,11 +2382,17 @@ class _RemoteScreenState extends State<RemoteScreen> {
     final targetLabel = _target == 'pc' ? 'PC' : 'TV';
     return Container(
       key: const Key('tv_keyboard_bar'),
-      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+      padding: const EdgeInsets.fromLTRB(16, 12, 14, 14),
       decoration: BoxDecoration(
-        color: cs.cardSurface,
+        color: cs.mediaCardSurface,
         borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: cs.primary.withValues(alpha: 0.45), width: 1.4),
+        boxShadow: [
+          BoxShadow(
+            color: cs.shadow.withValues(alpha: 0.06),
+            blurRadius: 12,
+            offset: const Offset(0, 4),
+          ),
+        ],
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2220,6 +2426,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
                 onPressed: () => _sendKey('Backspace'),
               ),
               IconButton(
+                key: const Key('tv_keyboard_close'),
                 tooltip: 'Close keyboard',
                 visualDensity: VisualDensity.compact,
                 icon: Icon(Icons.close_rounded, size: 18, color: cs.onSurfaceVariant),
@@ -2308,6 +2515,114 @@ class _RemoteScreenState extends State<RemoteScreen> {
     );
   }
 
+  Future<void> _openMoreSheet(ColorScheme cs) async {
+    HapticFeedback.selectionClick();
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      backgroundColor: cs.surfaceContainerLow,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (ctx) {
+        final sheetCs = Theme.of(ctx).colorScheme;
+        final sheetTonal = _tonalSurface(sheetCs);
+        return SafeArea(
+          child: Padding(
+            key: const Key('remote_more_sheet'),
+            padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  'Keypad & More',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                    color: sheetCs.onSurface,
+                  ),
+                ),
+                const SizedBox(height: 14),
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton.icon(
+                        key: const Key('remote_more_type'),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: _keyboardOpen
+                              ? sheetCs.primary
+                              : sheetTonal,
+                          foregroundColor: _keyboardOpen
+                              ? sheetCs.onPrimary
+                              : sheetCs.onSurface,
+                          elevation: 0,
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          shape: const StadiumBorder(),
+                        ),
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          _toggleKeyboardBar();
+                        },
+                        icon: const Icon(Icons.keyboard_alt_rounded, size: 18),
+                        label: const Text('Type'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: FilledButton.icon(
+                        key: const Key('remote_more_menu'),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: sheetTonal,
+                          foregroundColor: sheetCs.onSurface,
+                          elevation: 0,
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          shape: const StadiumBorder(),
+                        ),
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          _sendKey('Menu');
+                        },
+                        onLongPress: () {
+                          Navigator.pop(ctx);
+                          _sendKey('Menu', longPress: true);
+                        },
+                        icon: const Icon(Icons.menu_rounded, size: 18),
+                        label: const Text('Menu'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: FilledButton.icon(
+                        key: const Key('remote_more_input'),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: sheetTonal,
+                          foregroundColor: sheetCs.onSurface,
+                          elevation: 0,
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          shape: const StadiumBorder(),
+                        ),
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          _sendKey('TvInput');
+                        },
+                        icon: const Icon(Icons.input_rounded, size: 18),
+                        label: const Text('Input'),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                _buildNumpad(sheetCs),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   Widget _buildNumpad(ColorScheme cs) {
     final rows = [
       [('1', 'Num1'), ('2', 'Num2'), ('3', 'Num3')],
@@ -2319,9 +2634,8 @@ class _RemoteScreenState extends State<RemoteScreen> {
     return Container(
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
-        color: cs.cardSurface,
-        borderRadius: BorderRadius.circular(30),
-        border: Border.all(color: cs.cardBorder),
+        color: cs.mediaCardSurface,
+        borderRadius: BorderRadius.circular(28),
       ),
       child: Column(
         children: rows
@@ -2336,8 +2650,9 @@ class _RemoteScreenState extends State<RemoteScreen> {
                             padding: const EdgeInsets.symmetric(horizontal: 4),
                             child: FilledButton(
                               style: FilledButton.styleFrom(
-                                backgroundColor: cs.elevatedControl,
+                                backgroundColor: cs.surfaceContainerHighest,
                                 foregroundColor: cs.onSurface,
+                                elevation: 0,
                                 padding:
                                     const EdgeInsets.symmetric(vertical: 14),
                                 shape: RoundedRectangleBorder(
@@ -2527,9 +2842,8 @@ class _RemoteScreenState extends State<RemoteScreen> {
         Container(
           padding: const EdgeInsets.all(3),
           decoration: BoxDecoration(
-            color: cs.elevatedControl,
+            color: _tonalSurface(cs),
             borderRadius: BorderRadius.circular(999),
-            border: Border.all(color: cs.cardBorder),
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
@@ -2576,8 +2890,8 @@ class _RemoteScreenState extends State<RemoteScreen> {
                 color: cs.onSurface,
               ),
             ),
-            backgroundColor: cs.elevatedControl,
-            side: BorderSide(color: cs.cardBorder),
+            backgroundColor: _tonalSurface(cs),
+            side: BorderSide.none,
             shape: const StadiumBorder(),
             onPressed: _hideTvCursor,
           ),
@@ -2594,33 +2908,41 @@ class _RemoteScreenState extends State<RemoteScreen> {
     required ColorScheme cs,
     required VoidCallback onTap,
   }) {
-    return Material(
+    return AnimatedContainer(
       key: key,
-      color: selected ? cs.primary : Colors.transparent,
-      borderRadius: BorderRadius.circular(999),
-      child: InkWell(
+      duration: const Duration(milliseconds: 150),
+      curve: Curves.easeOut,
+      decoration: BoxDecoration(
+        color: selected ? cs.primary : Colors.transparent,
         borderRadius: BorderRadius.circular(999),
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                icon,
-                size: 15,
-                color: selected ? cs.onPrimary : cs.onSurfaceVariant,
-              ),
-              const SizedBox(width: 6),
-              Text(
-                label,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w900,
+      ),
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(999),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(999),
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  icon,
+                  size: 15,
                   color: selected ? cs.onPrimary : cs.onSurfaceVariant,
                 ),
-              ),
-            ],
+                const SizedBox(width: 6),
+                Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w900,
+                    color: selected ? cs.onPrimary : cs.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -2631,22 +2953,19 @@ class _RemoteScreenState extends State<RemoteScreen> {
     return Column(
       children: [
         AnimatedContainer(
-          duration: const Duration(milliseconds: 180),
+          duration: const Duration(milliseconds: 150),
+          curve: Curves.easeOut,
           height: 196,
           width: double.infinity,
           decoration: BoxDecoration(
-            color: cs.cardSurface,
+            color: cs.mediaCardSurface,
             borderRadius: BorderRadius.circular(28),
-            border: Border.all(
-              color: _mousePadTouching ? cs.primary : cs.cardBorder,
-              width: _mousePadTouching ? 1.6 : 1.0,
-            ),
             boxShadow: [
               BoxShadow(
-                color: cs.primary
+                color: (_mousePadTouching ? cs.primary : cs.shadow)
                     .withValues(alpha: _mousePadTouching ? 0.14 : 0.06),
-                blurRadius: _mousePadTouching ? 20 : 12,
-                offset: const Offset(0, 6),
+                blurRadius: _mousePadTouching ? 18 : 12,
+                offset: const Offset(0, 5),
               ),
             ],
           ),
@@ -2675,7 +2994,8 @@ class _RemoteScreenState extends State<RemoteScreen> {
                         ),
                         Center(
                           child: AnimatedOpacity(
-                            duration: const Duration(milliseconds: 160),
+                            duration: const Duration(milliseconds: 150),
+                            curve: Curves.easeOut,
                             opacity: _mousePadTouching ? 0.25 : 1.0,
                             child: Column(
                               mainAxisSize: MainAxisSize.min,
@@ -2906,6 +3226,7 @@ class _HoldRepeatControlState extends State<_HoldRepeatControl> {
         onPointerCancel: (_) => _stopHold(),
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 90),
+          curve: Curves.easeOut,
           decoration: BoxDecoration(
             color: _held ? widget.highlightColor : Colors.transparent,
             borderRadius: widget.borderRadius,

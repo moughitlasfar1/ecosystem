@@ -9,19 +9,90 @@
     online,
     onAction,
     onVolumeChange,
+    onSeek,
   }: {
     target: TargetDevice;
     targetLabel: string;
     media: MediaStateInfo | null;
     online: boolean;
-    onAction: (action: 'previous' | 'play_pause' | 'next' | 'volume_mute') => void;
+    onAction: (action: 'previous' | 'play_pause' | 'next' | 'volume_mute' | 'rewind' | 'fast_forward') => void;
     onVolumeChange: (volume: number) => void;
+    onSeek: (positionMs: number) => void;
   } = $props();
 
   let dragVolume = $state<number | null>(null);
+  let scrubPosMs = $state<number | null>(null);
+  let nowMs = $state(Date.now());
   let lastSendTs = 0;
 
   const isPlaying = $derived(media?.status === 'playing');
+
+  $effect(() => {
+    if (!isPlaying) return;
+    const t = setInterval(() => {
+      if (scrubPosMs === null) nowMs = Date.now();
+    }, 1000);
+    return () => clearInterval(t);
+  });
+
+  let basePosMs = $state(0);
+  let syncedAtMs = $state<number | null>(null);
+  let lastTrackKey = '';
+
+  $effect(() => {
+    const key = `${target}|${media?.player ?? ''}|${media?.title ?? ''}`;
+    const pos = media?.position_ms;
+    const playing = media?.status === 'playing';
+    if (key !== lastTrackKey) {
+      lastTrackKey = key;
+      scrubPosMs = null;
+    }
+    if (typeof pos === 'number' && Number.isFinite(pos) && pos >= 0) {
+      basePosMs = pos;
+      syncedAtMs = playing ? Date.now() : null;
+      nowMs = Date.now();
+    } else if (!playing) {
+      syncedAtMs = null;
+    }
+  });
+
+  const durationMs = $derived(
+    typeof media?.duration_ms === 'number' && media.duration_ms > 0 ? media.duration_ms : 0,
+  );
+  const canSeek = $derived(
+    online &&
+      media?.status !== 'stopped' &&
+      Boolean(media?.title?.trim()) &&
+      durationMs > 0 &&
+      (media?.can_seek ?? true),
+  );
+  const livePosMs = $derived.by(() => {
+    if (scrubPosMs !== null) return scrubPosMs;
+    let p = basePosMs;
+    if (isPlaying && syncedAtMs !== null) {
+      p += Math.max(0, nowMs - syncedAtMs);
+    }
+    return durationMs > 0 ? Math.min(durationMs, Math.max(0, p)) : Math.max(0, p);
+  });
+
+  function formatTime(ms: number): string {
+    const total = Math.floor(Math.max(0, ms) / 1000);
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    return `${m}:${s.toString().padStart(2, '0')}`;
+  }
+
+  function handleSeekInput(e: Event) {
+    scrubPosMs = Number((e.currentTarget as HTMLInputElement).value);
+  }
+
+  function handleSeekCommit(e: Event) {
+    const pos = Math.round(Number((e.currentTarget as HTMLInputElement).value));
+    scrubPosMs = null;
+    basePosMs = pos;
+    syncedAtMs = isPlaying ? Date.now() : null;
+    onSeek(pos);
+  }
   const isMuted = $derived(Boolean(media?.muted));
   const titleText = $derived.by(() => {
     const raw = media?.title?.trim();
@@ -78,6 +149,26 @@
       <span class="eq-bar b3"></span>
     </div>
   </div>
+
+  {#if canSeek}
+    <div class="seek-wrap">
+      <input
+        type="range"
+        min="0"
+        max={durationMs}
+        step="500"
+        value={Math.round(livePosMs)}
+        class="seek-slider"
+        aria-label={`Seek ${targetLabel} playback`}
+        oninput={handleSeekInput}
+        onchange={handleSeekCommit}
+      />
+      <div class="seek-times">
+        <span>{formatTime(livePosMs)}</span>
+        <span>{formatTime(durationMs)}</span>
+      </div>
+    </div>
+  {/if}
 
   <div class="transport-row">
     <button
@@ -358,5 +449,28 @@
     text-align: right;
     white-space: nowrap;
     flex-shrink: 0;
+  }
+
+  .seek-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .seek-slider {
+    width: 100%;
+    accent-color: var(--m3-primary);
+    height: 4px;
+    margin: 0;
+    cursor: pointer;
+  }
+
+  .seek-times {
+    display: flex;
+    justify-content: space-between;
+    font-size: 10px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    color: var(--m3-ink-muted);
   }
 </style>

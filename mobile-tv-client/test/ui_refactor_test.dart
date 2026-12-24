@@ -4,8 +4,11 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:ecosystem_mobile_tv_client/core/clipboard_bridge.dart';
+import 'package:ecosystem_mobile_tv_client/core/l10n.dart';
 import 'package:ecosystem_mobile_tv_client/core/protocol.dart';
+import 'package:ecosystem_mobile_tv_client/core/theme_manager.dart';
 import 'package:ecosystem_mobile_tv_client/core/ui_tokens.dart';
+import 'package:ecosystem_mobile_tv_client/mobile/widgets/ecosystem_mesh_sheet.dart';
 import 'package:ecosystem_mobile_tv_client/mobile/widgets/one_handed_home_sheet.dart';
 import 'package:ecosystem_mobile_tv_client/tv/tv_home.dart';
 
@@ -120,7 +123,8 @@ void main() {
                 'muted': false,
               },
               activeOnline: true,
-              onMediaControl: (a, {double? volume}) => mediaAction = a,
+              onMediaControl: (a, {double? volume, int? positionMs}) =>
+                  mediaAction = a,
               recentClipboard: ring.items,
               onCopyClip: (item) => copiedText = item.text,
               onSendClip: (item) => sentText = item.text,
@@ -198,5 +202,136 @@ void main() {
     await tester.pump();
     expect(find.text('Unmute'), findsOneWidget);
     expect(find.text('Muted'), findsOneWidget);
+  });
+
+  testWidgets(
+      'EcosystemMeshSheet deduplicates paired peers, collapses/expands categories, and renders with zero overflow at 412x915',
+      (tester) async {
+    tester.view.physicalSize = const Size(412, 915);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final tm = ThemeManager();
+    await tm.load();
+
+    const pcPeer = DiscoveredPeer(
+      deviceId: 'pc-1',
+      name: 'moughit',
+      deviceType: 'pc',
+      host: '192.168.1.6',
+      port: 8900,
+      fingerprint: 'fp-pc-1',
+    );
+    const tvPeer = DiscoveredPeer(
+      deviceId: 'tv-1',
+      name: 'Infiniton 4K Android TV',
+      deviceType: 'tv',
+      host: '192.168.1.245',
+      port: 8900,
+      fingerprint: 'fp-tv-1',
+    );
+    const newUnpairedPeer = DiscoveredPeer(
+      deviceId: 'pc-2',
+      name: 'Windows-PC',
+      deviceType: 'pc',
+      host: '192.168.1.99',
+      port: 8900,
+      fingerprint: 'fp-win-2',
+    );
+
+    // Pure dedup check when only already-paired peers are discovered
+    expect(
+      EcosystemMeshSheet.filterUnpairedDiscoveredPeers(
+        discoveredPeers: const [pcPeer, tvPeer],
+        pcPeer: pcPeer,
+        tvPeer: tvPeer,
+      ),
+      isEmpty,
+    );
+
+    Widget buildSheet(List<DiscoveredPeer> discovered) => MaterialApp(
+          theme: ThemeData.dark(useMaterial3: true),
+          home: Scaffold(
+            body: EcosystemMeshSheet(
+              l10n: const EcosystemL10n(AppLocale.en),
+              publicKey: 'ed25519_0123456789abcdef8f4c',
+              themeManager: tm,
+              pcPeer: pcPeer,
+              tvPeer: tvPeer,
+              discoveredPeers: discovered,
+              pcAuthenticated: true,
+              tvAuthenticated: true,
+              trustedWifiOnly: true,
+              currentSsid: 'HomeWiFi',
+              networkAllowed: true,
+              onPairManual: () {},
+              onRescanMdns: () async {},
+              onConnectAndPairPeer: (_) async {},
+              onSetTrustedWifiOnly: (_) async => null,
+              onAddTrustedWifiSsid: (_) async => null,
+              onRemoveTrustedWifiSsid: (_) async => null,
+              onToggleUniversalControl: (v) async =>
+                  (optIn: v, accEnabled: false),
+              onToggleCamera: () async {},
+              onFlipCameraLens: () {},
+              onToggleMic: () async {},
+              onToggleAudioReceive: () async {},
+              onOpenSidecar: () {},
+              onSnapPhotoToPc: () async {},
+              onScanDocToPc: () async {},
+              onRequestCallAutoPause: () async => true,
+              onSwitchToTv: () {},
+              onActivateScene: (_) async {},
+              onOpenNotificationSettings: () {},
+              onRequestKeepAlive: () {},
+            ),
+          ),
+        );
+
+    // 1. Only paired peers discovered -> NO DISCOVERED ON WI-FI section & zero duplicates
+    await tester.pumpWidget(buildSheet(const [pcPeer, tvPeer]));
+    await tester.pumpAndSettle();
+
+    expect(find.text('2 connected · Trusted LAN'), findsOneWidget);
+    expect(find.text('Sync On · System · Dynamic'), findsOneWidget);
+    expect(find.text('moughit'), findsOneWidget);
+    expect(find.text('Infiniton 4K Android TV'), findsOneWidget);
+    expect(find.byKey(const Key('mesh_discovered_section')), findsNothing);
+    expect(find.byKey(const Key('mesh_color_swatches')), findsNothing);
+    expect(find.text('Continuity Camera'), findsNothing);
+
+    // 2. Include an unpaired peer -> only the new peer shows under DISCOVERED ON WI-FI
+    await tester.pumpWidget(buildSheet(const [pcPeer, tvPeer, newUnpairedPeer]));
+    await tester.pumpAndSettle();
+
+    expect(find.text('moughit'), findsOneWidget);
+    expect(find.text('Infiniton 4K Android TV'), findsOneWidget);
+    expect(find.byKey(const Key('mesh_discovered_section')), findsOneWidget);
+    expect(find.text('Windows-PC'), findsOneWidget);
+
+    // 3. Expand all remaining categories & confirm zero overflow at 412x915
+    await tester.tap(find.byKey(const Key('mesh_cat_appearance')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('mesh_color_swatches')), findsOneWidget);
+
+    await tester.ensureVisible(find.byKey(const Key('mesh_cat_continuity')));
+    await tester.tap(find.byKey(const Key('mesh_cat_continuity')));
+    await tester.pumpAndSettle();
+    expect(find.text('Continuity Camera'), findsOneWidget);
+    expect(find.text('Sidecar Display'), findsOneWidget);
+
+    await tester.ensureVisible(find.byKey(const Key('mesh_cat_scenes')));
+    await tester.tap(find.byKey(const Key('mesh_cat_scenes')));
+    await tester.pumpAndSettle();
+    expect(find.text('Keep Alive'), findsOneWidget);
+
+    expect(tester.takeException(), isNull);
+
+    // 4. Collapse Devices & Network
+    await tester.ensureVisible(find.byKey(const Key('mesh_cat_devices')));
+    await tester.tap(find.byKey(const Key('mesh_cat_devices')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('mesh_rescan_mdns_btn')), findsNothing);
   });
 }

@@ -260,6 +260,7 @@ class EcosystemMessage {
     required String deviceId,
     required String action,
     double? volume,
+    int? positionMs,
     String? target,
   }) =>
       EcosystemMessage(
@@ -270,6 +271,7 @@ class EcosystemMessage {
         fields: {
           'action': action,
           if (volume != null) 'volume': volume,
+          if (positionMs != null && positionMs >= 0) 'position_ms': positionMs,
           if (target != null) 'target': target,
         },
       );

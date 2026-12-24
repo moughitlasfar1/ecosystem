@@ -702,8 +702,12 @@ fn clear_handoffs(ctx: State<'_, AppContext>) {
 }
 
 #[tauri::command]
-fn control_pc_media(action: String, volume: Option<f32>) -> Result<(), String> {
-    mpris_bridge::handle_media_control(&action, volume)
+fn control_pc_media(
+    action: String,
+    volume: Option<f32>,
+    position_ms: Option<u64>,
+) -> Result<(), String> {
+    mpris_bridge::handle_media_control(&action, volume, position_ms)
 }
 
 #[tauri::command]
@@ -711,11 +715,30 @@ fn control_tv_media(
     ctx: State<'_, AppContext>,
     action: String,
     volume: Option<f32>,
+    position_ms: Option<u64>,
 ) -> Result<(), String> {
+    // Prefer WebSocket for `seek` so the TV calls native MediaController.transportControls.seekTo().
+    if action == "seek" && has_connected_ws_peer(&ctx, "tv") {
+        let env = WireEnvelope::new(
+            ctx.device_id.clone(),
+            EcosystemEvent::MediaControl {
+                action,
+                volume,
+                position_ms,
+                target: Some("tv".to_string()),
+            },
+        );
+        let json = serde_json::to_string(&env).map_err(|e| e.to_string())?;
+        ctx.outbound_tx
+            .send(json)
+            .map_err(|e| format!("Failed to send TV media seek: {}", e))?;
+        return Ok(());
+    }
     if tv_adb_bridge::find_serial_for_target(DeviceTarget::Tv).is_some() {
         tv_adb_bridge::control_tv_media(
             &action,
             volume,
+            position_ms,
             &ctx.service_state.adb_tx,
             &ctx.service_state.tv_media,
         )?;
@@ -728,6 +751,7 @@ fn control_tv_media(
             EcosystemEvent::MediaControl {
                 action,
                 volume,
+                position_ms,
                 target: Some("tv".to_string()),
             },
         );
@@ -745,6 +769,7 @@ fn control_phone_media(
     ctx: State<'_, AppContext>,
     action: String,
     volume: Option<f32>,
+    position_ms: Option<u64>,
 ) -> Result<(), String> {
     if !has_connected_ws_peer(&ctx, "phone") {
         return Err("Phone is offline (not connected over WebSocket)".to_string());
@@ -754,6 +779,7 @@ fn control_phone_media(
         EcosystemEvent::MediaControl {
             action,
             volume,
+            position_ms,
             target: Some("phone".to_string()),
         },
     );

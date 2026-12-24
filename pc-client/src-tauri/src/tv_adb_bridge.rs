@@ -1159,6 +1159,8 @@ pub struct TvMediaStateInfo {
     pub volume_max: Option<u32>,
     pub muted: bool,
     pub position_ms: Option<u64>,
+    pub duration_ms: Option<u64>,
+    pub can_seek: bool,
     pub can_next: bool,
     pub can_prev: bool,
 }
@@ -1272,6 +1274,8 @@ struct ParsedMediaSession {
     active: bool,
     status_code: i32,
     position_ms: Option<u64>,
+    speed: f64,
+    updated_ms: Option<u64>,
     actions: u64,
     description: Option<String>,
 }
@@ -1286,9 +1290,27 @@ fn extract_int_field(line: &str, key: &str) -> Option<i64> {
     num.parse::<i64>().ok()
 }
 
+fn extract_float_field(line: &str, key: &str) -> Option<f64> {
+    let idx = line.find(key)?;
+    let rest = &line[idx + key.len()..];
+    let num: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+        .collect();
+    num.parse::<f64>().ok()
+}
+
 pub fn parse_tv_media_session(
     dumpsys_media: &str,
     dumpsys_audio: Option<&str>,
+) -> Option<TvMediaStateInfo> {
+    parse_tv_media_session_with_uptime(dumpsys_media, dumpsys_audio, None)
+}
+
+pub fn parse_tv_media_session_with_uptime(
+    dumpsys_media: &str,
+    dumpsys_audio: Option<&str>,
+    now_uptime_ms: Option<u64>,
 ) -> Option<TvMediaStateInfo> {
     let audio = dumpsys_audio.and_then(parse_audio_stream_music);
     let mut in_stack = false;
@@ -1329,6 +1351,16 @@ pub fn parse_tv_media_session(
             if let Some(pos) = extract_int_field(pb, "position=") {
                 if pos >= 0 {
                     sess.position_ms = Some(pos as u64);
+                }
+            }
+            if let Some(spd) = extract_float_field(pb, "speed=") {
+                if spd.is_finite() && spd >= 0.0 {
+                    sess.speed = spd;
+                }
+            }
+            if let Some(upd) = extract_int_field(pb, "updated=") {
+                if upd > 0 {
+                    sess.updated_ms = Some(upd as u64);
                 }
             }
             if let Some(acts) = extract_int_field(pb, "actions=") {
@@ -1403,9 +1435,20 @@ pub fn parse_tv_media_session(
         } else {
             parsed_title
         };
-        // Android PlaybackState bitmask: ACTION_SKIP_TO_PREVIOUS = 16, ACTION_SKIP_TO_NEXT = 32.
+        // Android PlaybackState bitmask: ACTION_SKIP_TO_PREVIOUS = 16, ACTION_SKIP_TO_NEXT = 32, ACTION_SEEK_TO = 256.
         let can_prev = sess.actions == 0 || (sess.actions & 16) != 0 || (sess.actions & 8) != 0;
         let can_next = sess.actions == 0 || (sess.actions & 32) != 0 || (sess.actions & 64) != 0;
+        let can_seek = (sess.actions & 256) != 0;
+
+        let live_position_ms = match (sess.position_ms, sess.updated_ms, now_uptime_ms) {
+            (Some(base), Some(updated), Some(now_ms))
+                if status == "playing" && now_ms >= updated && (now_ms - updated) < 12 * 3600 * 1000 =>
+            {
+                let spd = if sess.speed > 0.0 { sess.speed } else { 1.0 };
+                Some(base.saturating_add(((now_ms - updated) as f64 * spd).round() as u64))
+            }
+            (base, _, _) => base,
+        };
 
         return Some(TvMediaStateInfo {
             target: "tv".to_string(),
@@ -1423,7 +1466,9 @@ pub fn parse_tv_media_session(
             volume_index: vol_idx,
             volume_max: vol_max,
             muted,
-            position_ms: sess.position_ms,
+            position_ms: live_position_ms,
+            duration_ms: None,
+            can_seek,
             can_next,
             can_prev,
         });
@@ -1443,6 +1488,8 @@ pub fn parse_tv_media_session(
             volume_max: vol_max,
             muted,
             position_ms: None,
+            duration_ms: None,
+            can_seek: false,
             can_next: false,
             can_prev: false,
         });
@@ -1460,7 +1507,7 @@ fn query_tv_state_and_voice_blocking() -> (Option<TvMediaStateInfo>, bool) {
             "-s",
             &serial,
             "shell",
-            "dumpsys media_session; echo '===ECOSYSTEM_AUDIO==='; dumpsys audio | grep -A 10 'STREAM_MUSIC:'; echo '===ECOSYSTEM_VOICE==='; dumpsys window | grep -E 'mCurrentFocus' | head -n 2; dumpsys audio | grep -A 8 'RecordActivityMonitor'",
+            "dumpsys media_session; echo '===ECOSYSTEM_AUDIO==='; dumpsys audio | grep -A 10 'STREAM_MUSIC:'; echo '===ECOSYSTEM_UPTIME==='; cat /proc/uptime; echo '===ECOSYSTEM_VOICE==='; dumpsys window | grep -E 'mCurrentFocus' | head -n 2; dumpsys audio | grep -A 8 'RecordActivityMonitor'",
         ])
         .output()
     else {
@@ -1470,15 +1517,27 @@ fn query_tv_state_and_voice_blocking() -> (Option<TvMediaStateInfo>, bool) {
         return (None, false);
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let (media_and_audio, voice_part) = match stdout.split_once("===ECOSYSTEM_VOICE===") {
+    let (before_voice, voice_part) = match stdout.split_once("===ECOSYSTEM_VOICE===") {
         Some((ma, v)) => (ma, v),
         None => (stdout.as_ref(), ""),
+    };
+    let (media_and_audio, now_uptime_ms) = match before_voice.split_once("===ECOSYSTEM_UPTIME===") {
+        Some((ma, up)) => {
+            let ms = up
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| (v * 1000.0).round() as u64);
+            (ma, ms)
+        }
+        None => (before_voice, None),
     };
     let (media_part, audio_part) = match media_and_audio.split_once("===ECOSYSTEM_AUDIO===") {
         Some((m, a)) => (m, Some(a)),
         None => (media_and_audio, None),
     };
-    let media = parse_tv_media_session(media_part, audio_part);
+    let media = parse_tv_media_session_with_uptime(media_part, audio_part, now_uptime_ms);
     let voice_active = tv_voice::detect_tv_voice_prompt_active(voice_part, voice_part);
     (media, voice_active)
 }
@@ -1599,6 +1658,7 @@ fn tv_adb_friendly_pkg(pkg: &str) -> String {
 pub fn control_tv_media(
     action: &str,
     volume: Option<f32>,
+    position_ms: Option<u64>,
     adb_tx: &mpsc::UnboundedSender<DeviceCommand>,
     tv_media: &Arc<Mutex<Option<TvMediaStateInfo>>>,
 ) -> Result<(), String> {
@@ -1611,6 +1671,25 @@ pub fn control_tv_media(
         "stop" => Some(86),
         "rewind" => Some(89),
         "fast_forward" => Some(90),
+        "seek" => {
+            let target_ms =
+                position_ms.ok_or_else(|| "Missing position_ms for seek".to_string())?;
+            let current_ms = tv_media
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(|m| m.position_ms))
+                .unwrap_or(0);
+            if let Ok(mut guard) = tv_media.lock() {
+                if let Some(ref mut cur) = *guard {
+                    cur.position_ms = Some(target_ms);
+                }
+            }
+            if target_ms >= current_ms {
+                Some(90) // KEYCODE_MEDIA_FAST_FORWARD fallback when only ADB is connected
+            } else {
+                Some(89) // KEYCODE_MEDIA_REWIND
+            }
+        }
         "volume_up" => Some(24),
         "volume_down" => Some(25),
         "volume_mute" => Some(164),
@@ -1752,6 +1831,8 @@ pub async fn start_tv_media_watcher(
                 target: Some("tv".to_string()),
                 package_name: info.package_name,
                 position_ms: info.position_ms,
+                duration_ms: info.duration_ms,
+                can_seek: Some(info.can_seek),
                 muted: Some(info.muted),
             },
         );
@@ -1959,5 +2040,21 @@ adb-bad\t_adb._tcp\t127.0.0.1:5555
         assert_eq!(tv_key_to_android_keycode("Delete"), Some(67));
         assert_eq!(tv_key_to_android_keycode("ForwardDelete"), Some(112));
         assert_eq!(tv_key_to_android_keycode("Return"), Some(66));
+    }
+
+    #[test]
+    fn extrapolates_live_position_and_detects_can_seek_from_playback_state() {
+        let dumpsys = r#"MEDIA SESSION SERVICE (dumpsys media_session)
+Sessions Stack - have 1 sessions:
+  starboard com.google.android.youtube.tv/starboard (userId=0)
+    package=com.google.android.youtube.tv
+    active=true
+    state=PlaybackState {state=3, position=10000, buffered position=0, speed=1.0, updated=100000, actions=382, custom actions=[], active item id=-1, error=null}
+    metadata: size=5, description=Track, Artist, null
+"#;
+        let info = parse_tv_media_session_with_uptime(dumpsys, None, Some(125_000))
+            .expect("parsed playing YouTube session");
+        assert_eq!(info.position_ms, Some(35_000));
+        assert!(info.can_seek);
     }
 }

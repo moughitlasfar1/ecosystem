@@ -347,31 +347,70 @@ class LocalPeerServer(
                     val hasObserver = activeClients.any { isMediaCapableClient(it) } ||
                         EcosystemClipboardService.hasAuthenticatedPeer("pc")
                     if (hasObserver) {
-                        val reply = sendFastInputRequest("query_media", 3500)
-                        if (reply != null && reply.startsWith("MEDIA ")) {
-                            val b64 = reply.substring(6).trim()
-                            val decoded = try {
-                                String(
-                                    android.util.Base64.decode(b64, android.util.Base64.DEFAULT),
-                                    Charsets.UTF_8
-                                )
-                            } catch (_: Exception) {
-                                ""
+                        val directMedia = EcosystemNotificationListener.queryActiveMediaSnapshotJson(
+                            context = context,
+                            targetRole = "tv"
+                        )
+                        if (directMedia != null) {
+                            val (json, signature) = directMedia
+                            val posMs = if (json.has("position_ms")) json.optLong("position_ms", -1L).takeIf { it >= 0L } else null
+                            val durMs = if (json.has("duration_ms")) json.optLong("duration_ms", -1L).takeIf { it > 0L } else null
+                            lastTvMediaSnapshot = TvMediaSnapshot(
+                                player = json.optString("player", "Android TV"),
+                                packageName = json.optString("package_name", "").ifBlank { null },
+                                status = json.optString("status", "stopped"),
+                                title = json.optString("title", ""),
+                                artist = json.optString("artist", "").ifBlank { null },
+                                album = json.optString("album", "").ifBlank { null },
+                                volume = if (json.has("volume")) json.optDouble("volume", 0.0).toFloat() else null,
+                                volumeIndex = null,
+                                volumeMax = 100,
+                                muted = json.optBoolean("muted", false),
+                                positionMs = posMs,
+                                durationMs = durMs,
+                                canSeek = json.optBoolean("can_seek", false),
+                                canNext = json.optBoolean("can_next", true),
+                                canPrev = json.optBoolean("can_prev", true)
+                            )
+                            val posBucket = (posMs ?: 0L) / 3000L
+                            val sigWithPos = "$signature|$durMs|$posBucket"
+                            if (sigWithPos != lastHash) {
+                                lastHash = sigWithPos
+                                val payload = json.toString()
+                                latestTvMediaJson = payload
+                                broadcastMediaPayload(payload)
                             }
-                            if (decoded.isNotEmpty()) {
-                                val snap = TvMediaDumpsysParser.parse(decoded)
-                                if (snap != null) {
-                                    lastTvMediaSnapshot = snap
-                                    val signature = "${snap.packageName}|${snap.status}|${snap.title}|${snap.artist}|${snap.volumeIndex}|${snap.volumeMax}|${snap.muted}|${snap.canNext}|${snap.canPrev}"
-                                    if (signature != lastHash) {
-                                        lastHash = signature
-                                        val payload = TvMediaDumpsysParser.toMediaStateJson(
-                                            deviceId = deviceId,
-                                            timestampMs = System.currentTimeMillis(),
-                                            snap = snap
-                                        )
-                                        latestTvMediaJson = payload
-                                        broadcastMediaPayload(payload)
+                        } else {
+                            val reply = sendFastInputRequest("query_media", 3500)
+                            if (reply != null && reply.startsWith("MEDIA ")) {
+                                val b64 = reply.substring(6).trim()
+                                val decoded = try {
+                                    String(
+                                        android.util.Base64.decode(b64, android.util.Base64.DEFAULT),
+                                        Charsets.UTF_8
+                                    )
+                                } catch (_: Exception) {
+                                    ""
+                                }
+                                if (decoded.isNotEmpty()) {
+                                    val snap = TvMediaDumpsysParser.parse(
+                                        decoded,
+                                        nowElapsedMs = android.os.SystemClock.elapsedRealtime()
+                                    )
+                                    if (snap != null) {
+                                        lastTvMediaSnapshot = snap
+                                        val posBucket = (snap.positionMs ?: 0L) / 3000L
+                                        val signature = "${snap.packageName}|${snap.status}|${snap.title}|${snap.artist}|${snap.volumeIndex}|${snap.volumeMax}|${snap.muted}|${snap.canNext}|${snap.canPrev}|${snap.durationMs}|$posBucket"
+                                        if (signature != lastHash) {
+                                            lastHash = signature
+                                            val payload = TvMediaDumpsysParser.toMediaStateJson(
+                                                deviceId = deviceId,
+                                                timestampMs = System.currentTimeMillis(),
+                                                snap = snap
+                                            )
+                                            latestTvMediaJson = payload
+                                            broadcastMediaPayload(payload)
+                                        }
                                     }
                                 }
                             }
@@ -1020,7 +1059,24 @@ class LocalPeerServer(
             "media_control" -> {
                 val action = obj.optString("action", "")
                 val vol = if (obj.has("volume") && !obj.isNull("volume")) obj.optDouble("volume", Double.NaN) else Double.NaN
+                val posMs = if (obj.has("position_ms") && !obj.isNull("position_ms")) {
+                    obj.optLong("position_ms", -1L).takeIf { it >= 0L }
+                } else {
+                    null
+                }
                 inputExecutor.execute {
+                    if (action == "seek" && posMs != null) {
+                        if (EcosystemNotificationListener.dispatchMediaTransportAction(context, "seek", posMs)) {
+                            return@execute
+                        }
+                        val prevPos = lastTvMediaSnapshot?.positionMs ?: 0L
+                        if (posMs >= prevPos) {
+                            dispatchTvKey("MediaFastForward", false)
+                        } else {
+                            dispatchTvKey("MediaRewind", false)
+                        }
+                        return@execute
+                    }
                     val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
                     when (action) {
                         "play_pause" -> dispatchTvKey("MediaPlayPause", false)

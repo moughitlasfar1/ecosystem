@@ -1971,7 +1971,12 @@ class EcosystemClipboardService : Service() {
                     val target = obj.optString("target", "phone").ifBlank { "phone" }
                     if (!isMessageTargetedAtThisDevice(target, allowBlank = true)) return
                     val action = obj.optString("action", "")
-                    if (EcosystemNotificationListener.dispatchMediaTransportAction(this, action)) {
+                    val posMs = if (obj.has("position_ms") && !obj.isNull("position_ms")) {
+                        obj.optLong("position_ms", -1L).takeIf { it >= 0L }
+                    } else {
+                        null
+                    }
+                    if (EcosystemNotificationListener.dispatchMediaTransportAction(this, action, posMs)) {
                         return
                     }
                     val audio = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return

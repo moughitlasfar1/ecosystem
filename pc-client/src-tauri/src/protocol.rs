@@ -379,6 +379,10 @@ pub enum EcosystemEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         position_ms: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        can_seek: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         muted: Option<bool>,
     },
 
@@ -387,6 +391,8 @@ pub enum EcosystemEvent {
         action: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         volume: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        position_ms: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         target: Option<String>,
     },

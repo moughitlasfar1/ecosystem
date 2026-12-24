@@ -1724,8 +1724,10 @@ async fn handle_connection(
                                                         can_prev: Some(pc_info.can_prev),
                                                         target: Some("pc".to_string()),
                                                         package_name: None,
-                                                        position_ms: None,
-                                                        muted: None,
+                                                        position_ms: pc_info.position_ms,
+                                                        duration_ms: pc_info.duration_ms,
+                                                        can_seek: pc_info.can_seek,
+                                                        muted: pc_info.muted,
                                                     },
                                                 );
                                                 if let Ok(mj) = serde_json::to_string(&env) {
@@ -1749,6 +1751,8 @@ async fn handle_connection(
                                                         target: Some("tv".to_string()),
                                                         package_name: tv_info.package_name,
                                                         position_ms: tv_info.position_ms,
+                                                        duration_ms: tv_info.duration_ms,
+                                                        can_seek: Some(tv_info.can_seek),
                                                         muted: Some(tv_info.muted),
                                                     },
                                                 );
@@ -2740,12 +2744,14 @@ async fn process_envelope_async(
                 EcosystemEvent::MediaControl {
                     action,
                     volume,
+                    position_ms,
                     target,
                 } => {
                     if target.as_deref() == Some("tv") {
                         if let Err(err) = tv_adb_bridge::control_tv_media(
                             &action,
                             volume,
+                            position_ms,
                             &state.adb_tx,
                             &state.tv_media,
                         ) {
@@ -2753,7 +2759,9 @@ async fn process_envelope_async(
                         } else {
                             state.tv_media_refresh.notify_one();
                         }
-                    } else if let Err(err) = mpris_bridge::handle_media_control(&action, volume) {
+                    } else if let Err(err) =
+                        mpris_bridge::handle_media_control(&action, volume, position_ms)
+                    {
                         eprintln!("[Ecosystem][MPRIS] control '{}' failed: {}", action, err);
                     }
                 }
@@ -3000,6 +3008,8 @@ async fn process_envelope_async(
                     target,
                     package_name,
                     position_ms,
+                    duration_ms,
+                    can_seek,
                     muted,
                 } => {
                     if target.as_deref() == Some("tv") {
@@ -3033,6 +3043,8 @@ async fn process_envelope_async(
                                         target: Some("tv".to_string()),
                                         package_name: existing.package_name.clone(),
                                         position_ms: existing.position_ms,
+                                        duration_ms: existing.duration_ms,
+                                        can_seek: Some(existing.can_seek),
                                         muted: Some(existing.muted),
                                     })
                                 } else {
@@ -3053,6 +3065,8 @@ async fn process_envelope_async(
                                         volume_max: Some(100),
                                         muted: muted.unwrap_or(false),
                                         position_ms,
+                                        duration_ms,
+                                        can_seek: can_seek.unwrap_or(false),
                                         can_next: can_next.unwrap_or(true),
                                         can_prev: can_prev.unwrap_or(true),
                                     });
@@ -3081,6 +3095,8 @@ async fn process_envelope_async(
                                         volume_max: Some(100),
                                         muted: muted.unwrap_or(false),
                                         position_ms,
+                                        duration_ms,
+                                        can_seek: can_seek.unwrap_or(false),
                                         can_next: can_next.unwrap_or(false),
                                         can_prev: can_prev.unwrap_or(false),
                                     });
@@ -3108,6 +3124,8 @@ async fn process_envelope_async(
                                     volume_max: Some(100),
                                     muted: muted.unwrap_or(false),
                                     position_ms,
+                                    duration_ms,
+                                    can_seek: can_seek.unwrap_or(false),
                                     can_next: can_next.unwrap_or(true),
                                     can_prev: can_prev.unwrap_or(true),
                                 });
@@ -4551,6 +4569,9 @@ mod tests {
                 album: None,
                 volume: Some(0.8),
                 muted: Some(false),
+                position_ms: Some(12000),
+                duration_ms: Some(180000),
+                can_seek: Some(true),
                 can_next: true,
                 can_prev: true,
             });
@@ -4569,6 +4590,8 @@ mod tests {
                 volume_max: Some(100),
                 muted: false,
                 position_ms: Some(1000),
+                duration_ms: Some(60000),
+                can_seek: true,
                 can_next: true,
                 can_prev: true,
             });
@@ -4672,6 +4695,8 @@ mod tests {
                 target: Some("pc".into()),
                 package_name: None,
                 position_ms: None,
+                duration_ms: None,
+                can_seek: None,
                 muted: Some(false),
             },
         );
@@ -5038,6 +5063,8 @@ mod tests {
                 target: Some("phone".into()),
                 package_name: None,
                 position_ms: Some(12000),
+                duration_ms: Some(240000),
+                can_seek: Some(true),
                 muted: Some(false),
             },
         );

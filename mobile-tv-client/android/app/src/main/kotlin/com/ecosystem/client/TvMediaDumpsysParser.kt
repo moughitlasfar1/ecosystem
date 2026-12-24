@@ -12,6 +12,8 @@ data class TvMediaSnapshot(
     val volumeMax: Int?,
     val muted: Boolean,
     val positionMs: Long?,
+    val durationMs: Long? = null,
+    val canSeek: Boolean = false,
     val canNext: Boolean,
     val canPrev: Boolean
 )
@@ -26,6 +28,8 @@ object TvMediaDumpsysParser {
         var active: Boolean = false,
         var statusCode: Int = 0,
         var positionMs: Long? = null,
+        var speed: Double = 1.0,
+        var updatedMs: Long? = null,
         var actions: Long = 0L,
         var description: String? = null
     )
@@ -124,7 +128,15 @@ object TvMediaDumpsysParser {
         return Triple(idx, span, muted)
     }
 
-    fun parse(combined: String): TvMediaSnapshot? {
+    private fun extractDoubleField(line: String, key: String): Double? {
+        val idx = line.indexOf(key)
+        if (idx < 0) return null
+        val rest = line.substring(idx + key.length)
+        val num = rest.takeWhile { it.isDigit() || it == '.' || it == '-' }
+        return num.toDoubleOrNull()
+    }
+
+    fun parse(combined: String, nowElapsedMs: Long? = null): TvMediaSnapshot? {
         val parts = combined.split("===ECOSYSTEM_AUDIO===", limit = 2)
         val mediaPart = parts[0]
         val audioPart = if (parts.size > 1) parts[1] else null
@@ -160,6 +172,8 @@ object TvMediaDumpsysParser {
                         ?: Regex("""state=[A-Z_]+\((\d+)\)""").find(body)?.groupValues?.getOrNull(1)?.toLongOrNull()
                     numericState?.let { s.statusCode = it.toInt() }
                     extractIntField(body, "position=")?.takeIf { it >= 0 }?.let { s.positionMs = it }
+                    extractDoubleField(body, "speed=")?.takeIf { it.isFinite() && it >= 0.0 }?.let { s.speed = it }
+                    extractIntField(body, "updated=")?.takeIf { it > 0 }?.let { s.updatedMs = it }
                     extractIntField(body, "actions=")?.takeIf { it >= 0 }?.let { s.actions = it }
                 }
                 trimmed.startsWith("metadata:") -> {
@@ -208,6 +222,20 @@ object TvMediaDumpsysParser {
             val title = parsedTitle.ifEmpty { "$player on TV" }
             val canPrev = best.actions == 0L || (best.actions and 16L) != 0L || (best.actions and 8L) != 0L
             val canNext = best.actions == 0L || (best.actions and 32L) != 0L || (best.actions and 64L) != 0L
+            val canSeek = (best.actions and 256L) != 0L
+            val livePosMs = if (
+                status == "playing" &&
+                best.positionMs != null &&
+                best.updatedMs != null &&
+                nowElapsedMs != null &&
+                nowElapsedMs >= best.updatedMs!! &&
+                (nowElapsedMs - best.updatedMs!!) < 12L * 3600L * 1000L
+            ) {
+                val spd = if (best.speed > 0.0) best.speed else 1.0
+                best.positionMs!! + ((nowElapsedMs - best.updatedMs!!) * spd).toLong()
+            } else {
+                best.positionMs
+            }
             return TvMediaSnapshot(
                 player = player,
                 packageName = best.pkg.takeIf { it.isNotEmpty() },
@@ -219,7 +247,9 @@ object TvMediaDumpsysParser {
                 volumeIndex = volIdx,
                 volumeMax = volMax,
                 muted = muted,
-                positionMs = best.positionMs,
+                positionMs = livePosMs,
+                durationMs = null,
+                canSeek = canSeek,
                 canNext = canNext,
                 canPrev = canPrev
             )
@@ -273,6 +303,10 @@ object TvMediaDumpsysParser {
         if (snap.positionMs != null) {
             sb.append(",\"position_ms\":").append(snap.positionMs)
         }
+        if (snap.durationMs != null && snap.durationMs > 0L) {
+            sb.append(",\"duration_ms\":").append(snap.durationMs)
+        }
+        sb.append(",\"can_seek\":").append(snap.canSeek)
         sb.append('}')
         return sb.toString()
     }

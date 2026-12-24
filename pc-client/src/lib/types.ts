@@ -113,6 +113,8 @@ export interface MediaStateInfo {
   volume_max?: number | null;
   muted?: boolean;
   position_ms?: number | null;
+  duration_ms?: number | null;
+  can_seek?: boolean | null;
   can_next: boolean;
   can_prev: boolean;
 }
