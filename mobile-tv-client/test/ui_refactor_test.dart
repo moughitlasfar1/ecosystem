@@ -1,0 +1,202 @@
+import 'dart:async';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:ecosystem_mobile_tv_client/core/clipboard_bridge.dart';
+import 'package:ecosystem_mobile_tv_client/core/protocol.dart';
+import 'package:ecosystem_mobile_tv_client/core/ui_tokens.dart';
+import 'package:ecosystem_mobile_tv_client/mobile/widgets/one_handed_home_sheet.dart';
+import 'package:ecosystem_mobile_tv_client/tv/tv_home.dart';
+
+class _FakeTvPlatformBridge extends PlatformBridge {
+  final StreamController<EcosystemMessage> _localCtrl =
+      StreamController<EcosystemMessage>.broadcast();
+  bool pairingEnabledCalled = false;
+
+  @override
+  Stream<EcosystemMessage> get localPeerMessages => _localCtrl.stream;
+
+  @override
+  Future<void> startClipboardService({
+    String? deviceId,
+    String? privateSeedB64,
+  }) async {}
+
+  @override
+  Future<Map<String, dynamic>?> getLocalServerInfo() async => {
+        'pairingOpen': true,
+        'pairingRemainingSecs': 120,
+        'pin': '482913',
+        'fingerprint': 'ed25519abcdef1234567890fedcba8f4c',
+      };
+
+  @override
+  Future<DiscoveredPeer?> getSavedPeer({String role = 'pc'}) async => null;
+
+  @override
+  Future<String?> enableLocalPairing() async {
+    pairingEnabledCalled = true;
+    return '482913';
+  }
+
+  void disposeFake() {
+    _localCtrl.close();
+  }
+}
+
+void main() {
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+  });
+
+  test('middleTruncate preserves extensions/hashes and never truncates numbers',
+      () {
+    expect(middleTruncate('ecosystem-release-build-v1.9.apk', maxChars: 20),
+        contains('…'));
+    expect(middleTruncate('ecosystem-release-build-v1.9.apk', maxChars: 20),
+        endsWith('.apk'));
+    expect(middleTruncate('ed25519_0123456789abcdef8f4c.pub', maxChars: 18),
+        contains('…'));
+    expect(middleTruncate('ed25519_0123456789abcdef8f4c.pub', maxChars: 18),
+        endsWith('.pub'));
+    expect(middleTruncate('100%', maxChars: 3), '100%');
+    expect(middleTruncate('1234567890', maxChars: 5), '1234567890');
+    expect(formatClipPreview('https://example.com/very/long/path/to/file.apk', maxChars: 28),
+        contains('…'));
+  });
+
+  test('InMemoryClipboardRingBuffer caps at 3, deduplicates, and orders newest first',
+      () {
+    final ring = InMemoryClipboardRingBuffer(maxItems: 3);
+    ring.push('first', source: 'CachyOS');
+    ring.push('second', source: 'Pixel 9');
+    ring.push('third', source: 'Smart TV');
+    ring.push('fourth', source: 'CachyOS');
+    expect(ring.items.length, 3);
+    expect(ring.items.map((e) => e.text).toList(), ['fourth', 'third', 'second']);
+
+    // Re-pushing existing item moves it to front without duplicating
+    ring.push('second', source: 'Pixel 9');
+    expect(ring.items.length, 3);
+    expect(ring.items.map((e) => e.text).toList(), ['second', 'fourth', 'third']);
+  });
+
+  testWidgets('OneHandedHomeSheet renders 3 device pills, unified media card, and max 3 clip items',
+      (tester) async {
+    tester.view.physicalSize = const Size(412, 915);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    String selected = 'pc';
+    String? copiedText;
+    String? sentText;
+    String? mediaAction;
+    final ring = InMemoryClipboardRingBuffer(maxItems: 3)
+      ..push('one', source: 'CachyOS')
+      ..push('two', source: 'Pixel 9')
+      ..push('https://example.com/some/very/long/url/ecosystem.apk', source: 'CachyOS');
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Align(
+            alignment: Alignment.bottomCenter,
+            child: OneHandedHomeSheet(
+              devices: const [
+                HomeDevicePill(id: 'pc', label: 'CachyOS', connected: true),
+                HomeDevicePill(id: 'phone', label: 'Pixel 9', connected: true),
+                HomeDevicePill(id: 'tv', label: 'Smart TV', connected: false),
+              ],
+              activeTarget: selected,
+              onSelectTarget: (t) => selected = t,
+              activeMedia: const {
+                'title': 'Midnight City',
+                'artist': 'M83',
+                'player': 'Spotify',
+                'status': 'paused',
+                'volume': 0.72,
+                'muted': false,
+              },
+              activeOnline: true,
+              onMediaControl: (a, {double? volume}) => mediaAction = a,
+              recentClipboard: ring.items,
+              onCopyClip: (item) => copiedText = item.text,
+              onSendClip: (item) => sentText = item.text,
+              onPushCurrentClipboard: () {},
+              onOpenTouchpad: () {},
+              onOpenRemote: () {},
+              onOpenFiles: () {},
+              onOpenDesk: () {},
+            ),
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('CachyOS'), findsAtLeastNWidgets(1));
+    expect(find.text('Pixel 9'), findsAtLeastNWidgets(1));
+    expect(find.text('Smart TV'), findsOneWidget);
+    expect(find.text('Midnight City'), findsOneWidget);
+    expect(find.text('72%'), findsOneWidget);
+    expect(find.text('Copy'), findsNWidgets(3));
+    expect(find.text('Send'), findsNWidgets(3));
+
+    await tester.tap(find.text('Smart TV'));
+    expect(selected, 'tv');
+
+    await tester.tap(find.byIcon(Icons.play_arrow_rounded));
+    expect(mediaAction, 'play_pause');
+
+    await tester.tap(find.text('Copy').first);
+    expect(copiedText, ring.items.first.text);
+
+    await tester.tap(find.text('Send').first);
+    expect(sentText, ring.items.first.text);
+  });
+
+  testWidgets('TvHomeScreen renders 4 D-pad controls, wide volume bar, and unpaired overlay',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final bridge = _FakeTvPlatformBridge();
+    addTearDown(bridge.disposeFake);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: TvHomeScreen(
+          platformBridge: bridge,
+          onSwitchToMobile: () {},
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(find.text('Prev'), findsOneWidget);
+    expect(find.text('Play/Pause'), findsOneWidget);
+    expect(find.text('Next'), findsOneWidget);
+    expect(find.text('Mute'), findsOneWidget);
+    expect(find.text('50%'), findsOneWidget);
+    expect(find.text('Pair this TV'), findsOneWidget);
+
+    // D-pad Up increases volume immediately with zero animation
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pump();
+    expect(find.text('55%'), findsOneWidget);
+
+    // D-pad Right moves focus to Next instantaneously
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await tester.pump();
+    expect(find.text('Unmute'), findsOneWidget);
+    expect(find.text('Muted'), findsOneWidget);
+  });
+}

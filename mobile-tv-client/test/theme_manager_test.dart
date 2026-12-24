@@ -133,4 +133,41 @@ void main() {
     await sub.cancel();
     manager.dispose();
   });
+
+  test('themeSyncEnabled defaults to true, persists, and gates sync events',
+      () async {
+    final manager = ThemeManager();
+    await manager.load();
+    expect(manager.themeSyncEnabled, isTrue);
+
+    final emitted = <Map<String, dynamic>>[];
+    final sub = manager.localChanges.listen(emitted.add);
+
+    await manager.setThemeSyncEnabled(false);
+    expect(manager.themeSyncEnabled, isFalse);
+
+    await manager.setThemeMode(ThemeMode.light);
+    await manager.applyRemoteThemeSync(
+      seed: 0xFF7038A5,
+      mode: 'dark',
+      useDynamicColor: false,
+      presetId: 'amethyst',
+    );
+    await Future<void>.delayed(Duration.zero);
+
+    expect(emitted, isEmpty);
+    expect(manager.themeMode, ThemeMode.light);
+
+    final reloaded = ThemeManager();
+    await reloaded.load();
+    expect(reloaded.themeSyncEnabled, isFalse);
+
+    await reloaded.setThemeSyncEnabled(true);
+    await Future<void>.delayed(Duration.zero);
+    expect(reloaded.themeSyncEnabled, isTrue);
+
+    await sub.cancel();
+    manager.dispose();
+    reloaded.dispose();
+  });
 }

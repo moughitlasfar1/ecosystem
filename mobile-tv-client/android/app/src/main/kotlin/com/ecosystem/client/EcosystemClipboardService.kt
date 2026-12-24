@@ -181,6 +181,7 @@ class EcosystemClipboardService : Service() {
             val tileClasses = listOf(
                 QuickRemoteTileService::class.java,
                 SendClipboardTileService::class.java,
+                TvMuteTileService::class.java,
                 FindPcTileService::class.java
             )
             for (cls in tileClasses) {

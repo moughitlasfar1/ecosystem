@@ -118,9 +118,11 @@ class ThemeManager extends ChangeNotifier {
   static const _prefDynamicKey = 'ecosystem_theme_dynamic_v1';
   static const _prefSeedKey = 'ecosystem_theme_seed_v1';
   static const _prefPresetKey = 'ecosystem_theme_preset_v1';
+  static const _prefSyncEnabledKey = 'ecosystem_theme_sync_enabled_v1';
 
   ThemeMode _themeMode = ThemeMode.system;
   bool _useDynamicColor = true;
+  bool _themeSyncEnabled = true;
   int _seedValue = 0xFFD2693C; // Burnt Copper fallback when wallpaper dynamic color is off
   int? _capturedDynamicSeed;
   String _presetId = 'burnt_copper';
@@ -131,6 +133,7 @@ class ThemeManager extends ChangeNotifier {
 
   ThemeMode get themeMode => _themeMode;
   bool get useDynamicColor => _useDynamicColor;
+  bool get themeSyncEnabled => _themeSyncEnabled;
   int get seedValue => _seedValue;
   int? get capturedDynamicSeed => _capturedDynamicSeed;
   int get effectiveSyncSeed =>
@@ -199,9 +202,11 @@ class ThemeManager extends ChangeNotifier {
       final rawDynamic = prefs.getBool(_prefDynamicKey);
       final rawSeed = prefs.getInt(_prefSeedKey);
       final rawPreset = prefs.getString(_prefPresetKey);
+      final rawSyncEnabled = prefs.getBool(_prefSyncEnabledKey);
 
       if (rawMode != null) _themeMode = wireToMode(rawMode);
       if (rawDynamic != null) _useDynamicColor = rawDynamic;
+      if (rawSyncEnabled != null) _themeSyncEnabled = rawSyncEnabled;
       if (rawSeed != null) _seedValue = rawSeed & 0xFFFFFFFF;
       if (rawPreset != null && rawPreset.isNotEmpty) {
         _presetId = rawPreset;
@@ -218,6 +223,7 @@ class ThemeManager extends ChangeNotifier {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_prefModeKey, modeToWire(_themeMode));
       await prefs.setBool(_prefDynamicKey, _useDynamicColor);
+      await prefs.setBool(_prefSyncEnabledKey, _themeSyncEnabled);
       await prefs.setInt(_prefSeedKey, _seedValue);
       await prefs.setString(_prefPresetKey, _presetId);
     } catch (_) {}
@@ -233,8 +239,19 @@ class ThemeManager extends ChangeNotifier {
       };
 
   void _emitLocalChange() {
+    if (!_themeSyncEnabled) return;
     if (!_localChangesController.isClosed) {
       _localChangesController.add(toSyncPayload());
+    }
+  }
+
+  Future<void> setThemeSyncEnabled(bool enabled) async {
+    if (_themeSyncEnabled == enabled) return;
+    _themeSyncEnabled = enabled;
+    notifyListeners();
+    await _persist();
+    if (enabled) {
+      _emitLocalChange();
     }
   }
 
@@ -280,6 +297,7 @@ class ThemeManager extends ChangeNotifier {
     bool? useDynamicColor,
     String? presetId,
   }) async {
+    if (!_themeSyncEnabled) return;
     final normalizedSeed = (seed | 0xFF000000) & 0xFFFFFFFF;
     _themeMode = wireToMode(mode);
     _seedValue = normalizedSeed;
