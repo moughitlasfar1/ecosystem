@@ -809,6 +809,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
       ),
     );
     if (added != true) return;
+    if (!mounted) return;
     final name = nameCtrl.text.trim();
     final pkg = pkgCtrl.text.trim();
     if (name.isEmpty || pkg.isEmpty) return;

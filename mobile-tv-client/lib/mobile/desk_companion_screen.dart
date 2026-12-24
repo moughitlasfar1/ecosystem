@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -42,14 +41,13 @@ class DeskAppItem {
 }
 
 class _SignatureStroke {
+  static const double strokeWidth = 3.2;
   final List<Offset> points;
   final Color color;
-  final double width;
 
   _SignatureStroke({
     required this.points,
     required this.color,
-    this.width = 3.2,
   });
 }
 
@@ -66,11 +64,11 @@ class _SignaturePainter extends CustomPainter {
         ..strokeCap = StrokeCap.round
         ..strokeJoin = StrokeJoin.round
         ..style = PaintingStyle.stroke
-        ..strokeWidth = stroke.width;
+        ..strokeWidth = _SignatureStroke.strokeWidth;
       if (stroke.points.length == 1) {
         canvas.drawCircle(
           stroke.points.first,
-          stroke.width / 2,
+          _SignatureStroke.strokeWidth / 2,
           Paint()..color = stroke.color,
         );
         continue;
