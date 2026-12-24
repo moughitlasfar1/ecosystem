@@ -1,5 +1,6 @@
 pub mod config;
 pub mod db;
+pub mod drives;
 pub mod duplicates;
 pub mod ecosystem_ipc;
 pub mod google_photos;
@@ -68,6 +69,35 @@ async fn scan_library(state: State<'_, GalleryAppState>) -> Result<ScanResult, S
         *last = Some(res.clone());
     }
     Ok(res)
+}
+
+#[tauri::command]
+fn list_mounted_drives() -> Vec<drives::DriveInfo> {
+    drives::list_mounted_drives()
+}
+
+#[tauri::command]
+async fn scan_folder_on_demand(
+    state: State<'_, GalleryAppState>,
+    path: String,
+) -> Result<ScanResult, String> {
+    let target = if path == "/" {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("/"))
+            .to_string_lossy()
+            .to_string()
+    } else {
+        path
+    };
+    let recents = state
+        .config
+        .lock()
+        .map(|c| c.phone_recents_folders.clone())
+        .unwrap_or_default();
+    let favs = state.db.list_favorites();
+    tokio::task::spawn_blocking(move || scanner::scan_folders(&[target], &recents, &favs))
+        .await
+        .map_err(|e| format!("Drive scan failed: {}", e))
 }
 
 #[tauri::command]
@@ -291,6 +321,8 @@ pub fn run() {
             get_config,
             save_gallery_config,
             scan_library,
+            list_mounted_drives,
+            scan_folder_on_demand,
             toggle_favorite,
             trash_files,
             undo_trash,

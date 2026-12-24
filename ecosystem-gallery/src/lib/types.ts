@@ -1,6 +1,48 @@
-export type ViewMode = 'grid' | 'list' | 'folders' | 'recents';
-export type ThemeMode = 'light' | 'graphite' | 'midnight' | 'pure-black';
-export type AccentId = 'indigo' | 'teal' | 'coral' | 'sage' | 'amber' | 'violet';
+export type ViewMode = 'grid' | 'list' | 'folders';
+export type TimeBucket = 'years' | 'months' | 'days' | 'all';
+export type SidebarSection =
+  | 'library'
+  | 'favorites'
+  | 'recents'
+  | 'screenshots'
+  | 'animated'
+  | 'folder'
+  | 'drive'
+  | 'duplicates';
+
+export type ThemeMode =
+  | 'light'
+  | 'dark'
+  | 'midnight'
+  | 'graphite'
+  | 'oled-black'
+  | 'mocha'
+  | 'forest'
+  | 'aubergine'
+  | 'arctic-night'
+  | 'ocean'
+  | 'crimson'
+  | 'slate'
+  | 'espresso';
+
+export type AccentId =
+  | 'blue'
+  | 'indigo'
+  | 'violet'
+  | 'purple'
+  | 'pink'
+  | 'rose'
+  | 'red'
+  | 'orange'
+  | 'coral'
+  | 'amber'
+  | 'gold'
+  | 'green'
+  | 'emerald'
+  | 'teal'
+  | 'cyan'
+  | 'sky'
+  | 'slate';
 
 export interface ToolbarConfig {
   show_search: boolean;
@@ -37,6 +79,8 @@ export interface MediaItem {
   modified_at: number;
   is_favorite: boolean;
   is_phone_recent: boolean;
+  is_screenshot: boolean;
+  is_animated: boolean;
 }
 
 export interface FolderSummary {
@@ -45,6 +89,13 @@ export interface FolderSummary {
   count: number;
   cover_path: string | null;
   latest_modified_at: number;
+}
+
+export interface DriveInfo {
+  name: string;
+  mount_path: string;
+  free_bytes: number;
+  free_label: string;
 }
 
 export interface ScanResult {
@@ -109,6 +160,15 @@ export function formatBytes(bytes: number): string {
   return `${(mb / 1024).toFixed(2)} GB`;
 }
 
+export function formatShortDate(epochSecs: number): string {
+  if (!epochSecs) return '—';
+  return new Date(epochSecs * 1000).toLocaleDateString(undefined, {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  });
+}
+
 export function formatDate(epochSecs: number): string {
   if (!epochSecs) return '—';
   return new Date(epochSecs * 1000).toLocaleString(undefined, {
@@ -118,4 +178,28 @@ export function formatDate(epochSecs: number): string {
     hour: '2-digit',
     minute: '2-digit',
   });
+}
+
+export function formatLightboxDate(epochSecs: number): { date: string; time: string } {
+  if (!epochSecs) return { date: '', time: '' };
+  const d = new Date(epochSecs * 1000);
+  return {
+    date: d.toLocaleDateString(undefined, {
+      weekday: 'long',
+      day: 'numeric',
+      month: 'long',
+      year: 'numeric',
+    }),
+    time: d.toLocaleTimeString(undefined, {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }),
+  };
+}
+
+export function folderBaseName(path: string): string {
+  const cleaned = path.replace(/\/+$/, '');
+  const parts = cleaned.split('/');
+  return parts[parts.length - 1] || path;
 }

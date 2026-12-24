@@ -19,6 +19,8 @@ pub struct MediaItem {
     pub modified_at: i64,
     pub is_favorite: bool,
     pub is_phone_recent: bool,
+    pub is_screenshot: bool,
+    pub is_animated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,6 +81,9 @@ fn build_item(path: PathBuf, favorites: &HashSet<String>, phone_roots: &[PathBuf
     let (width, height) = read_dimensions_fast(&path, &ext);
     let path_str = path.to_string_lossy().to_string();
     let is_phone_recent = phone_roots.iter().any(|r| path.starts_with(r));
+    let lower_path = path_str.to_ascii_lowercase();
+    let is_screenshot = lower_path.contains("screenshot") || lower_path.contains("capture");
+    let is_animated = ext == "gif" || ext == "webp";
 
     Some(MediaItem {
         is_favorite: favorites.contains(&path_str),
@@ -91,6 +96,8 @@ fn build_item(path: PathBuf, favorites: &HashSet<String>, phone_roots: &[PathBuf
         height,
         modified_at,
         is_phone_recent,
+        is_screenshot,
+        is_animated,
     })
 }
 
@@ -213,9 +220,11 @@ mod tests {
 
         let img = ImageBuffer::from_pixel(16, 12, Rgb([10u8, 20u8, 30u8]));
         let p_png = dir.join("photo.png");
-        let p_recent = recents.join("phone_shot.png");
+        let p_recent = recents.join("Screenshot_phone_shot.png");
+        let p_gif = dir.join("loop.gif");
         img.save(&p_png).unwrap();
         img.save(&p_recent).unwrap();
+        std::fs::write(&p_gif, b"GIF89a").unwrap();
         std::fs::write(dir.join("ignore.txt"), b"nope").unwrap();
         std::fs::write(dir.join("vector.svg"), b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>").unwrap();
 
@@ -227,13 +236,18 @@ mod tests {
             &[recents.to_string_lossy().to_string()],
             &favs,
         );
-        assert_eq!(res.items.len(), 3);
+        assert_eq!(res.items.len(), 4);
         assert_eq!(res.phone_recents_count, 1);
         let png = res.items.iter().find(|i| i.name == "photo.png").unwrap();
         assert_eq!((png.width, png.height), (16, 12));
         assert!(png.is_favorite);
-        let rec = res.items.iter().find(|i| i.name == "phone_shot.png").unwrap();
+        assert!(!png.is_screenshot);
+        assert!(!png.is_animated);
+        let rec = res.items.iter().find(|i| i.name == "Screenshot_phone_shot.png").unwrap();
         assert!(rec.is_phone_recent);
+        assert!(rec.is_screenshot);
+        let gif = res.items.iter().find(|i| i.name == "loop.gif").unwrap();
+        assert!(gif.is_animated);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -294,6 +294,8 @@ mod tests {
             modified_at: mtime,
             is_favorite: false,
             is_phone_recent: false,
+            is_screenshot: false,
+            is_animated: false,
         };
 
         let db = GalleryDb::open_in_memory().unwrap();

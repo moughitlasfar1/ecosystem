@@ -64,8 +64,8 @@ impl Default for GalleryConfig {
             root_folders,
             phone_recents_folders,
             upload_watch_folders: vec![eco_pictures.to_string_lossy().to_string()],
-            theme_mode: "graphite".to_string(),
-            accent_id: "indigo".to_string(),
+            theme_mode: "light".to_string(),
+            accent_id: "blue".to_string(),
             thumbnail_size: "large".to_string(),
             grid_cell_px: 196,
             toolbar: ToolbarConfig::default(),
@@ -150,7 +150,8 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("eco-gal-cfg-{}.json", std::process::id()));
         let _ = fs::remove_file(&tmp);
         let def = load_config_from(&tmp);
-        assert_eq!(def.theme_mode, "graphite");
+        assert_eq!(def.theme_mode, "light");
+        assert_eq!(def.accent_id, "blue");
         assert!(def.toolbar.show_duplicates);
 
         let mut custom = def.clone();

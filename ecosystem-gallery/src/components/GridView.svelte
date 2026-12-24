@@ -1,10 +1,11 @@
 <script lang="ts">
-  import { formatBytes, thumbUrl, type MediaItem } from '../lib/types';
+  import { thumbUrl, type MediaItem, type TimeBucket } from '../lib/types';
 
   let {
     items,
-    cellPx = 196,
+    cellPx = 190,
     tier = 'large',
+    timeBucket = 'all',
     selectedIndex = -1,
     onOpen,
     onSelect,
@@ -13,104 +14,145 @@
     items: MediaItem[];
     cellPx?: number;
     tier?: 'normal' | 'large';
+    timeBucket?: TimeBucket;
     selectedIndex?: number;
     onOpen: (index: number) => void;
     onSelect: (index: number) => void;
     onToggleFavorite: (path: string) => void;
   } = $props();
+
+  interface PhotoGroup {
+    label: string;
+    entries: { item: MediaItem; idx: number }[];
+  }
+
+  function bucketLabel(epochSecs: number, bucket: TimeBucket): string {
+    if (!epochSecs) return 'Unknown Date';
+    const d = new Date(epochSecs * 1000);
+    if (bucket === 'years') return String(d.getFullYear());
+    if (bucket === 'months') {
+      return d.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+    }
+    return d.toLocaleDateString(undefined, {
+      weekday: 'short',
+      day: 'numeric',
+      month: 'long',
+      year: 'numeric',
+    });
+  }
+
+  let groups = $derived.by((): PhotoGroup[] => {
+    if (timeBucket === 'all') {
+      return [{ label: '', entries: items.map((item, idx) => ({ item, idx })) }];
+    }
+    const map = new Map<string, { item: MediaItem; idx: number }[]>();
+    items.forEach((item, idx) => {
+      const label = bucketLabel(item.modified_at, timeBucket);
+      let list = map.get(label);
+      if (!list) {
+        list = [];
+        map.set(label, list);
+      }
+      list.push({ item, idx });
+    });
+    return Array.from(map.entries()).map(([label, entries]) => ({ label, entries }));
+  });
 </script>
 
 {#if items.length === 0}
   <div class="empty">
-    <h3>No images found</h3>
-    <p>Add a folder in Settings or refresh the library.</p>
+    <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+      <rect x="3" y="4" width="18" height="16" rx="3" />
+      <circle cx="9" cy="10" r="1.5" />
+      <path d="M21 16l-5-5-4 4-3-3-6 6" />
+    </svg>
+    <h3>No photos here</h3>
+    <p>Add a folder from the sidebar or switch your filter.</p>
   </div>
 {:else}
-  <div class="grid" style={`grid-template-columns: repeat(auto-fill, minmax(${cellPx}px, 1fr));`}>
-    {#each items as item, idx (item.path)}
+  <div class="wall">
+    {#each groups as group (group.label || '__all__')}
+      {#if group.label}
+        <h3 class="group-heading">{group.label}</h3>
+      {/if}
       <div
-        class="card"
-        class:selected={idx === selectedIndex}
-        role="button"
-        tabindex="0"
-        onclick={() => onSelect(idx)}
-        ondblclick={() => onOpen(idx)}
-        onkeydown={(e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            onOpen(idx);
-          }
-        }}
+        class="grid"
+        style={`grid-template-columns: repeat(auto-fill, minmax(${cellPx}px, 1fr));`}
       >
-        <div class="thumb-wrap">
-          <img
-            src={thumbUrl(item.path, tier)}
-            alt={item.name}
-            loading="lazy"
-            decoding="async"
-          />
-          <button
-            class="fav-btn"
-            class:active={item.is_favorite}
-            title="Toggle favorite (F)"
-            onclick={(e) => {
-              e.stopPropagation();
-              onToggleFavorite(item.path);
+        {#each group.entries as { item, idx } (item.path)}
+          <div
+            class={idx === selectedIndex ? 'tile selected' : 'tile'}
+            role="button"
+            tabindex="0"
+            title={item.name}
+            onclick={() => onSelect(idx)}
+            ondblclick={() => onOpen(idx)}
+            onkeydown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onOpen(idx);
+              }
             }}
           >
-            {item.is_favorite ? '★' : '☆'}
-          </button>
-          {#if item.is_phone_recent}
-            <span class="phone-badge">Phone</span>
-          {/if}
-        </div>
-        <div class="meta">
-          <div class="name" title={item.name}>{item.name}</div>
-          <div class="sub">
-            {#if item.width > 0 && item.height > 0}
-              {item.width}×{item.height} ·
+            <img
+              src={thumbUrl(item.path, tier)}
+              alt={item.name}
+              loading="lazy"
+              decoding="async"
+            />
+            <button
+              class={item.is_favorite ? 'heart active' : 'heart'}
+              title="Favorite (F)"
+              aria-label="Favorite"
+              onclick={(e) => {
+                e.stopPropagation();
+                onToggleFavorite(item.path);
+              }}
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill={item.is_favorite ? 'currentColor' : 'none'} stroke="currentColor" stroke-width="2">
+                <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78L12 21.23l8.84-8.84a5.5 5.5 0 0 0 0-7.78z" />
+              </svg>
+            </button>
+            {#if item.is_phone_recent}
+              <span class="phone-dot" title="From Phone"></span>
             {/if}
-            {formatBytes(item.size_bytes)}
           </div>
-        </div>
+        {/each}
       </div>
     {/each}
   </div>
 {/if}
 
 <style>
+  .wall {
+    padding: 8px 16px 24px;
+  }
+
+  .group-heading {
+    margin: 16px 0 8px;
+    font-size: 16px;
+    font-weight: 800;
+    color: var(--ink);
+  }
+
   .grid {
     display: grid;
-    gap: 12px;
-    padding: 16px;
+    gap: 6px;
     align-content: start;
   }
 
-  .card {
-    background: var(--surface);
-    border: 1px solid var(--outline);
-    border-radius: var(--radius-md);
+  .tile {
+    position: relative;
+    aspect-ratio: 1 / 1;
+    border-radius: 10px;
     overflow: hidden;
-    display: flex;
-    flex-direction: column;
+    background: var(--surface-alt);
     cursor: pointer;
     outline: none;
   }
 
-  .card:hover {
-    border-color: var(--accent);
-  }
-
-  .card.selected {
-    border-color: var(--accent);
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 40%, transparent);
-  }
-
-  .thumb-wrap {
-    position: relative;
-    aspect-ratio: 4 / 3;
-    background: var(--surface-alt);
-    overflow: hidden;
+  .tile.selected {
+    box-shadow: 0 0 0 3px var(--accent);
   }
 
   img {
@@ -120,66 +162,61 @@
     display: block;
   }
 
-  .fav-btn {
+  .heart {
     position: absolute;
-    top: 8px;
-    right: 8px;
+    top: 7px;
+    right: 7px;
     width: 28px;
     height: 28px;
-    border-radius: 50%;
-    border: 1px solid var(--outline);
-    background: var(--surface);
-    color: var(--ink-muted);
-    font-size: 14px;
+    border-radius: 999px;
+    border: 0;
+    background: rgba(15, 17, 23, 0.55);
+    color: #ffffff;
     display: grid;
     place-items: center;
-    opacity: 0.85;
+    opacity: 0;
+    transition: opacity 120ms ease;
   }
 
-  .fav-btn.active {
-    color: #f5bf5b;
-    border-color: #f5bf5b;
+  .tile:hover .heart,
+  .heart.active {
     opacity: 1;
   }
 
-  .phone-badge {
+  .heart.active {
+    color: #ff5c72;
+    background: rgba(255, 255, 255, 0.92);
+  }
+
+  .phone-dot {
     position: absolute;
-    bottom: 8px;
-    left: 8px;
-    padding: 2px 7px;
-    border-radius: 8px;
-    font-size: 11px;
-    font-weight: 700;
+    bottom: 7px;
+    left: 7px;
+    width: 9px;
+    height: 9px;
+    border-radius: 999px;
     background: var(--accent);
-    color: var(--accent-ink);
-  }
-
-  .meta {
-    padding: 8px 10px 10px;
-  }
-
-  .name {
-    font-size: 13px;
-    font-weight: 600;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .sub {
-    margin-top: 2px;
-    font-size: 11px;
-    color: var(--ink-muted);
+    box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.9);
   }
 
   .empty {
-    padding: 72px 24px;
+    padding: 96px 24px;
     text-align: center;
     color: var(--ink-muted);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
   }
 
   .empty h3 {
     color: var(--ink);
-    margin: 0 0 6px;
+    margin: 4px 0 0;
+    font-size: 16px;
+  }
+
+  .empty p {
+    margin: 0;
+    font-size: 13px;
   }
 </style>

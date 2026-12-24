@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { formatBytes, formatDate, thumbUrl, type MediaItem } from '../lib/types';
+  import { formatBytes, formatShortDate, thumbUrl, type MediaItem } from '../lib/types';
 
   let {
     items,
@@ -14,155 +14,139 @@
     onSelect: (index: number) => void;
     onToggleFavorite: (path: string) => void;
   } = $props();
-
-  let sortKey = $state<'name' | 'size_bytes' | 'modified_at'>('modified_at');
-  let sortAsc = $state(false);
-
-  function setSort(key: 'name' | 'size_bytes' | 'modified_at') {
-    if (sortKey === key) {
-      sortAsc = !sortAsc;
-    } else {
-      sortKey = key;
-      sortAsc = key === 'name';
-    }
-  }
-
-  let sorted = $derived(
-    items
-      .map((item, origIdx) => ({ item, origIdx }))
-      .sort((a, b) => {
-        const dir = sortAsc ? 1 : -1;
-        if (sortKey === 'name') return a.item.name.localeCompare(b.item.name) * dir;
-        return (a.item[sortKey] - b.item[sortKey]) * dir;
-      }),
-  );
 </script>
 
-<div class="list-wrap">
-  <table>
-    <thead>
-      <tr>
-        <th style="width: 52px;"></th>
-        <th><button class="th-btn" onclick={() => setSort('name')}>Name</button></th>
-        <th>Folder</th>
-        <th>Dimensions</th>
-        <th><button class="th-btn" onclick={() => setSort('size_bytes')}>Size</button></th>
-        <th><button class="th-btn" onclick={() => setSort('modified_at')}>Modified</button></th>
-        <th style="width: 48px;">Fav</th>
-      </tr>
-    </thead>
-    <tbody>
-      {#each sorted as row (row.item.path)}
-        <tr
-          class:selected={row.origIdx === selectedIndex}
-          onclick={() => onSelect(row.origIdx)}
-          ondblclick={() => onOpen(row.origIdx)}
+{#if items.length === 0}
+  <div class="empty">No photos match the current view.</div>
+{:else}
+  <div class="list">
+    {#each items as item, idx (item.path)}
+      <div
+        class={idx === selectedIndex ? 'row selected' : 'row'}
+        role="button"
+        tabindex="0"
+        onclick={() => onSelect(idx)}
+        ondblclick={() => onOpen(idx)}
+        onkeydown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onOpen(idx);
+          }
+        }}
+      >
+        <img
+          class="thumb"
+          src={thumbUrl(item.path, 'normal')}
+          alt=""
+          loading="lazy"
+          decoding="async"
+        />
+        <div class="info">
+          <div class="name">{item.name}</div>
+          <div class="sub">
+            {formatBytes(item.size_bytes)} · {formatShortDate(item.modified_at)}
+            {#if item.width > 0 && item.height > 0}
+              · {item.width}×{item.height}
+            {/if}
+          </div>
+        </div>
+        <button
+          class={item.is_favorite ? 'heart active' : 'heart'}
+          title="Favorite (F)"
+          aria-label="Favorite"
+          onclick={(e) => {
+            e.stopPropagation();
+            onToggleFavorite(item.path);
+          }}
         >
-          <td>
-            <img
-              class="mini"
-              src={thumbUrl(row.item.path, 'normal')}
-              alt=""
-              loading="lazy"
-              decoding="async"
-            />
-          </td>
-          <td class="name-cell">{row.item.name}</td>
-          <td class="muted">{row.item.folder}</td>
-          <td class="muted">
-            {row.item.width > 0 ? `${row.item.width}×${row.item.height}` : row.item.ext.toUpperCase()}
-          </td>
-          <td class="muted">{formatBytes(row.item.size_bytes)}</td>
-          <td class="muted">{formatDate(row.item.modified_at)}</td>
-          <td>
-            <button
-              class="star"
-              class:active={row.item.is_favorite}
-              onclick={(e) => {
-                e.stopPropagation();
-                onToggleFavorite(row.item.path);
-              }}
-            >
-              {row.item.is_favorite ? '★' : '☆'}
-            </button>
-          </td>
-        </tr>
-      {/each}
-    </tbody>
-  </table>
-</div>
+          <svg width="17" height="17" viewBox="0 0 24 24" fill={item.is_favorite ? 'currentColor' : 'none'} stroke="currentColor" stroke-width="1.8">
+            <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78L12 21.23l8.84-8.84a5.5 5.5 0 0 0 0-7.78z" />
+          </svg>
+        </button>
+      </div>
+    {/each}
+  </div>
+{/if}
 
 <style>
-  .list-wrap {
-    padding: 8px 16px 24px;
-    overflow: auto;
+  .list {
+    padding: 4px 16px 24px;
+    display: flex;
+    flex-direction: column;
   }
 
-  table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 13px;
-  }
-
-  th {
-    text-align: left;
-    padding: 10px 8px;
-    border-bottom: 1px solid var(--outline);
-    color: var(--ink-muted);
-    font-weight: 700;
-  }
-
-  .th-btn {
-    border: 0;
-    background: transparent;
-    color: inherit;
-    font-weight: 700;
-    padding: 0;
-  }
-
-  td {
-    padding: 6px 8px;
-    border-bottom: 1px solid color-mix(in srgb, var(--outline) 50%, transparent);
-    vertical-align: middle;
-  }
-
-  tr {
+  .row {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 9px 10px;
+    border-bottom: 1px solid var(--hairline);
+    border-radius: 10px;
     cursor: pointer;
+    outline: none;
   }
 
-  tr:hover {
+  .row:hover {
     background: var(--surface);
   }
 
-  tr.selected {
+  .row.selected {
     background: var(--accent-soft);
   }
 
-  .mini {
-    width: 40px;
-    height: 30px;
+  .thumb {
+    width: 44px;
+    height: 44px;
+    border-radius: 8px;
     object-fit: cover;
-    border-radius: 6px;
-    display: block;
+    flex: none;
     background: var(--surface-alt);
   }
 
-  .name-cell {
-    font-weight: 600;
+  .info {
+    min-width: 0;
+    flex: 1;
   }
 
-  .muted {
+  .name {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .sub {
+    margin-top: 2px;
+    font-size: 12px;
     color: var(--ink-muted);
   }
 
-  .star {
+  .heart {
+    width: 34px;
+    height: 34px;
     border: 0;
     background: transparent;
     color: var(--ink-muted);
-    font-size: 16px;
+    display: grid;
+    place-items: center;
+    border-radius: 999px;
   }
 
-  .star.active {
-    color: #f5bf5b;
+  .heart:hover {
+    background: var(--surface-alt);
+    color: var(--ink);
+  }
+
+  .heart.active {
+    color: var(--accent);
+  }
+
+  .empty {
+    padding: 80px 24px;
+    text-align: center;
+    color: var(--ink-muted);
+    font-size: 13px;
   }
 </style>
