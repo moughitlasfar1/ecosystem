@@ -12,7 +12,7 @@ use crate::protocol::{EcosystemEvent, WireEnvelope};
 use crate::AppContext;
 
 pub fn setup_tray(app: &App) -> tauri::Result<()> {
-    let show_item = MenuItem::with_id(app, "show", "Open Ecosystem Hub", true, None::<&str>)?;
+    let show_item = MenuItem::with_id(app, "show", "Toggle Control Center", true, None::<&str>)?;
     let tv_mouse_item = MenuItem::with_id(
         app,
         "toggle_tv_mouse",
@@ -98,22 +98,19 @@ pub fn setup_tray(app: &App) -> tauri::Result<()> {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
+                rect,
                 ..
             } = event
             {
                 let app = tray.app_handle();
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.unminimize();
-                    let _ = window.set_focus();
-                }
+                crate::toggle_main_popover_at_rect(app, Some(rect));
             }
         })
         .on_menu_event(|app, event| {
             let ctx = app.state::<AppContext>();
             match event.id.as_ref() {
                 "show" => {
-                    crate::show_main_window_internal(app);
+                    crate::toggle_main_popover_internal(app);
                 }
                 "toggle_tv_mouse" => {
                     crate::toggle_tv_mouse_overlay_internal(app);

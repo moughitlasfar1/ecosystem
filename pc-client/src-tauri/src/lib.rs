@@ -75,7 +75,7 @@ pub struct AppContext {
     pub media_registry: MediaRegistry,
     pub guest_remote: Arc<GuestRemoteManager>,
     pub outbound_tx: broadcast::Sender<String>,
-    pub _advertiser: Option<DiscoveryAdvertiser>,
+    pub advertiser: std::sync::Mutex<Option<DiscoveryAdvertiser>>,
 }
 
 #[derive(Serialize)]
@@ -2247,6 +2247,7 @@ fn cast_local_file(
 }
 
 static LAST_OVERLAY_TOGGLE_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_POPOVER_TOGGLE_MS: AtomicU64 = AtomicU64::new(0);
 
 pub fn show_main_window_internal(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
@@ -2254,6 +2255,109 @@ pub fn show_main_window_internal(app: &tauri::AppHandle) {
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
+}
+
+pub fn hide_main_popover_internal(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+}
+
+pub fn toggle_main_popover_at_rect(
+    app: &tauri::AppHandle,
+    tray_rect: Option<tauri::Rect>,
+) -> bool {
+    let now = crate::protocol::now_millis();
+    let prev = LAST_POPOVER_TOGGLE_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) < 200 {
+        return app
+            .get_webview_window("main")
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false);
+    }
+    LAST_POPOVER_TOGGLE_MS.store(now, Ordering::Relaxed);
+
+    let Some(window) = app.get_webview_window("main") else {
+        return false;
+    };
+    let visible = window.is_visible().unwrap_or(false);
+    if visible {
+        let _ = window.hide();
+        return false;
+    }
+
+    if let Some(rect) = tray_rect {
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let pos = rect.position.to_physical::<f64>(scale);
+        let size = rect.size.to_physical::<f64>(scale);
+        if size.width > 0.0 && size.height > 0.0 {
+            let win_w = 392.0 * scale;
+            let win_h = 600.0 * scale;
+            let mut target_x = pos.x + (size.width / 2.0) - (win_w / 2.0);
+            let mut target_y = pos.y + size.height + (8.0 * scale);
+            if let Ok(Some(monitor)) = window.current_monitor() {
+                let m_pos = monitor.position();
+                let m_size = monitor.size();
+                let min_x = m_pos.x as f64 + 8.0 * scale;
+                let max_x = m_pos.x as f64 + m_size.width as f64 - win_w - 8.0 * scale;
+                let max_y = m_pos.y as f64 + m_size.height as f64 - win_h - 8.0 * scale;
+                if target_y > max_y {
+                    target_y = (pos.y - win_h - 8.0 * scale).max(m_pos.y as f64 + 8.0 * scale);
+                }
+                if max_x >= min_x {
+                    target_x = target_x.clamp(min_x, max_x);
+                }
+            }
+            let _ = window.set_position(tauri::PhysicalPosition::new(
+                target_x.round() as i32,
+                target_y.round() as i32,
+            ));
+        }
+    }
+
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+    true
+}
+
+pub fn toggle_main_popover_internal(app: &tauri::AppHandle) -> bool {
+    toggle_main_popover_at_rect(app, None)
+}
+
+#[tauri::command]
+fn toggle_main_popover(app: tauri::AppHandle) -> bool {
+    toggle_main_popover_internal(&app)
+}
+
+#[tauri::command]
+fn hide_main_popover(app: tauri::AppHandle) {
+    hide_main_popover_internal(&app);
+}
+
+#[tauri::command]
+fn get_popover_shortcut_label() -> String {
+    global_shortcut::active_popover_shortcut_label()
+}
+
+#[tauri::command]
+fn rescan_mdns(ctx: State<'_, AppContext>) -> Result<String, String> {
+    let mut guard = ctx
+        .advertiser
+        .lock()
+        .map_err(|_| "mDNS advertiser lock poisoned".to_string())?;
+    if let Some(old) = guard.take() {
+        old.shutdown();
+    }
+    let next = DiscoveryAdvertiser::start(
+        &ctx.device_id,
+        &ctx.device_name,
+        WS_PORT,
+        &ctx.pairing.fingerprint(),
+    )
+    .map_err(|e| format!("mDNS rescan failed: {}", e))?;
+    *guard = Some(next);
+    Ok("mDNS re-announced".to_string())
 }
 
 pub fn show_tv_mouse_overlay_internal(app: &tauri::AppHandle) {
@@ -2528,7 +2632,7 @@ pub fn run() {
         media_registry: media_registry.clone(),
         guest_remote: Arc::new(GuestRemoteManager::new()),
         outbound_tx: outbound_tx.clone(),
-        _advertiser: advertiser,
+        advertiser: std::sync::Mutex::new(advertiser),
     };
 
     let guest_remote_for_server = Arc::clone(&app_ctx.guest_remote);
@@ -2638,6 +2742,10 @@ pub fn run() {
             revoke_guest_remote,
             toggle_tv_mouse_overlay,
             close_tv_mouse_overlay,
+            toggle_main_popover,
+            hide_main_popover,
+            get_popover_shortcut_label,
+            rescan_mdns,
             toggle_desktop_widget,
             open_main_hub,
             get_desktop_widget_prefs,
@@ -2650,9 +2758,10 @@ pub fn run() {
 
             let show_widget_on_boot = load_widget_prefs_from(&widget_prefs_path()).show_on_boot;
             match launch_action {
-                global_shortcut::LaunchAction::ShowMain => {
+                global_shortcut::LaunchAction::ShowMain
+                | global_shortcut::LaunchAction::TogglePopover => {
                     show_main_window_internal(app.handle());
-                    if show_widget_on_boot {
+                    if show_widget_on_boot && matches!(launch_action, global_shortcut::LaunchAction::ShowMain) {
                         let app_handle = app.handle().clone();
                         tauri::async_runtime::spawn(async move {
                             tokio::time::sleep(std::time::Duration::from_millis(350)).await;

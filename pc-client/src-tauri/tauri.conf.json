@@ -13,11 +13,15 @@
     "windows": [
       {
         "label": "main",
-        "title": "Ecosystem PC Hub",
-        "width": 1180,
-        "height": 760,
+        "title": "Ecosystem Control Center",
+        "width": 392,
+        "height": 600,
         "visible": false,
-        "resizable": true
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": false,
+        "skipTaskbar": true,
+        "resizable": false
       },
       {
         "label": "tv_mouse_overlay",

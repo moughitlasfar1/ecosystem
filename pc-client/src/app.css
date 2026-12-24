@@ -37,7 +37,7 @@
   --m3-outline: var(--md-sys-color-outline);
   --m3-surface: var(--md-sys-color-surface-container-lowest);
   --m3-surface-soft: var(--md-sys-color-surface-container-low);
-  --m3-card-border: color-mix(in srgb, var(--md-sys-color-outline-variant) 40%, transparent);
+  --m3-card-border: color-mix(in srgb, var(--md-sys-color-outline-variant) 42%, transparent);
 
   --m3-primary: var(--md-sys-color-primary);
   --m3-primary-container: var(--md-sys-color-primary-container);
@@ -54,8 +54,13 @@
   --m3-on-teal-container: var(--md-sys-color-on-secondary-container);
   --m3-teal-muted: var(--md-sys-color-on-secondary-container);
 
-  --m3-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
-  --m3-ease: cubic-bezier(0.2, 0, 0, 1);
+  /* Strict Motion Tokens: ease-out only, transform/opacity only, <=200ms controls / <=240ms drawers */
+  --motion-fast: 160ms;
+  --motion-drawer: 220ms;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+
+  --status-connected: #22c55e;
+  --status-discovering: #f59e0b;
 }
 
 * {
@@ -63,14 +68,17 @@
 }
 
 html,
-body {
+body,
+#app {
   margin: 0;
   padding: 0;
-  background: var(--m3-canvas);
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
   color: var(--m3-ink);
   font-family: 'Figtree', 'Plus Jakarta Sans', 'Google Sans', 'Inter', system-ui, -apple-system, sans-serif;
   -webkit-font-smoothing: antialiased;
-  transition: background-color 220ms var(--m3-ease), color 220ms var(--m3-ease);
 }
 
 button,
@@ -80,11 +88,34 @@ select {
 }
 
 button {
-  transition: transform 180ms var(--m3-spring), background-color 180ms var(--m3-ease), box-shadow 180ms var(--m3-ease);
+  transition: transform 140ms var(--ease-out), opacity 140ms var(--ease-out);
 }
 
 button:active:not(:disabled) {
   transform: scale(0.96);
+}
+
+button:focus-visible,
+input:focus-visible {
+  outline: 2px solid var(--m3-primary);
+  outline-offset: 2px;
+}
+
+/* Zero animation on keyboard-initiated actions */
+:root[data-input-mode='keyboard'] *,
+:root[data-input-mode='keyboard'] *::before,
+:root[data-input-mode='keyboard'] *::after {
+  transition-duration: 0ms !important;
+  animation-duration: 0ms !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0ms !important;
+    animation-duration: 0ms !important;
+  }
 }
 
 html.tv-mouse-overlay-root,

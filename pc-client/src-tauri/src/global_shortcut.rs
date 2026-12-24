@@ -1,10 +1,12 @@
 use std::path::PathBuf;
+use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchAction {
     ShowMain,
     Background,
+    TogglePopover,
     ToggleTvMouse,
     ToggleWidget,
 }
@@ -13,6 +15,7 @@ pub enum LaunchAction {
 pub enum IpcCommand {
     ShowMain,
     Ping,
+    TogglePopover,
     ToggleTvMouse,
     ToggleWidget,
     CastImage(String),
@@ -30,6 +33,29 @@ pub const WIDGET_COMPONENT_FRIENDLY: &str = "Toggle Ecosystem Desktop Widget";
 /// Qt::CTRL (0x04000000) | Qt::SHIFT (0x02000000) | Qt::Key_E (0x45)
 pub const CTRL_SHIFT_E_QT_KEY: i32 = 0x0400_0000 | 0x0200_0000 | 0x45;
 
+pub const POPOVER_DESKTOP_ID: &str = "ecosystem-popover.desktop";
+pub const POPOVER_COMPONENT_FRIENDLY: &str = "Toggle Ecosystem Control Center";
+/// Qt::META (0x10000000) | Qt::Key_E (0x45)
+pub const META_E_QT_KEY: i32 = 0x1000_0000 | 0x45;
+/// Qt::META (0x10000000) | Qt::SHIFT (0x02000000) | Qt::Key_E (0x45)
+pub const META_SHIFT_E_QT_KEY: i32 = 0x1000_0000 | 0x0200_0000 | 0x45;
+
+static ACTIVE_POPOVER_SHORTCUT: OnceLock<RwLock<String>> = OnceLock::new();
+
+fn set_active_popover_shortcut_label(label: &str) {
+    let lock = ACTIVE_POPOVER_SHORTCUT.get_or_init(|| RwLock::new("Super+E".to_string()));
+    if let Ok(mut guard) = lock.write() {
+        *guard = label.to_string();
+    }
+}
+
+pub fn active_popover_shortcut_label() -> String {
+    let lock = ACTIVE_POPOVER_SHORTCUT.get_or_init(|| RwLock::new("Super+E".to_string()));
+    lock.read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "Super+E".to_string())
+}
+
 pub const KDE_LAUNCH_ACTION_ID: &str = "_launch";
 
 #[cfg(target_os = "linux")]
@@ -41,10 +67,23 @@ struct KdeShortcutSpec {
     icon: &'static str,
     qt_key: i32,
     shortcut_label: &'static str,
+    fallback_qt_key: Option<i32>,
+    fallback_label: Option<&'static str>,
 }
 
 #[cfg(target_os = "linux")]
-const KDE_SHORTCUTS: [KdeShortcutSpec; 2] = [
+const KDE_SHORTCUTS: [KdeShortcutSpec; 3] = [
+    KdeShortcutSpec {
+        desktop_id: POPOVER_DESKTOP_ID,
+        name: POPOVER_COMPONENT_FRIENDLY,
+        comment: "Toggle the Ecosystem Control Center popover (Super+E or Super+Shift+E)",
+        cli_flag: "--toggle-popover",
+        icon: "preferences-system-network",
+        qt_key: META_E_QT_KEY,
+        shortcut_label: "Super+E",
+        fallback_qt_key: Some(META_SHIFT_E_QT_KEY),
+        fallback_label: Some("Super+Shift+E"),
+    },
     KdeShortcutSpec {
         desktop_id: TV_MOUSE_DESKTOP_ID,
         name: TV_MOUSE_COMPONENT_FRIENDLY,
@@ -53,6 +92,8 @@ const KDE_SHORTCUTS: [KdeShortcutSpec; 2] = [
         icon: "input-mouse",
         qt_key: CTRL_SHIFT_M_QT_KEY,
         shortcut_label: "Ctrl+Shift+M",
+        fallback_qt_key: None,
+        fallback_label: None,
     },
     KdeShortcutSpec {
         desktop_id: WIDGET_DESKTOP_ID,
@@ -62,6 +103,8 @@ const KDE_SHORTCUTS: [KdeShortcutSpec; 2] = [
         icon: "network-wireless",
         qt_key: CTRL_SHIFT_E_QT_KEY,
         shortcut_label: "Ctrl+Shift+E",
+        fallback_qt_key: None,
+        fallback_label: None,
     },
 ];
 
@@ -73,6 +116,7 @@ where
     let mut background = false;
     for arg in args.into_iter().skip(1) {
         match arg.as_ref().trim() {
+            "--toggle-popover" => return LaunchAction::TogglePopover,
             "--toggle-tv-mouse" => return LaunchAction::ToggleTvMouse,
             "--toggle-widget" => return LaunchAction::ToggleWidget,
             "--background" | "--minimized" | "--hidden" => background = true,
@@ -103,6 +147,7 @@ pub fn parse_ipc_command(line: &str) -> Option<IpcCommand> {
         return None;
     }
     match trimmed {
+        "toggle_popover" => Some(IpcCommand::TogglePopover),
         "toggle_tv_mouse" => Some(IpcCommand::ToggleTvMouse),
         "toggle_widget" => Some(IpcCommand::ToggleWidget),
         "show_main" => Some(IpcCommand::ShowMain),
@@ -136,6 +181,7 @@ pub fn try_forward_to_running_instance(action: LaunchAction) -> bool {
     }
 
     let cmd_str = match action {
+        LaunchAction::TogglePopover => "toggle_popover\n",
         LaunchAction::ToggleTvMouse => "toggle_tv_mouse\n",
         LaunchAction::ToggleWidget => "toggle_widget\n",
         LaunchAction::Background => "ping\n",
@@ -213,6 +259,10 @@ pub fn start_ipc_listener(app: tauri::AppHandle) {
                 let mut line = String::new();
                 if reader.read_line(&mut line).await.is_ok() {
                     let reply = match parse_ipc_command(&line) {
+                        Some(IpcCommand::TogglePopover) => {
+                            crate::toggle_main_popover_internal(&app_clone);
+                            "ok\n".to_string()
+                        }
                         Some(IpcCommand::ToggleTvMouse) => {
                             crate::toggle_tv_mouse_overlay_internal(&app_clone);
                             "ok\n".to_string()
@@ -370,40 +420,74 @@ fn bind_kde_shortcut_spec(spec: &KdeShortcutSpec, exe_path: &str) -> bool {
     if let Ok(out) = &current {
         let stdout = String::from_utf8_lossy(&out.stdout);
         if out.status.success() && parse_busctl_int_array_nonempty(&stdout) {
+            if spec.desktop_id == POPOVER_DESKTOP_ID {
+                if let (Some(fb_key), Some(fb_label)) = (spec.fallback_qt_key, spec.fallback_label) {
+                    if stdout.contains(&fb_key.to_string()) {
+                        set_active_popover_shortcut_label(fb_label);
+                    } else {
+                        set_active_popover_shortcut_label(spec.shortcut_label);
+                    }
+                }
+            }
             return true;
         }
     }
 
-    let conflict = Command::new("busctl")
-        .args([
-            "--user",
-            "call",
-            "org.kde.kglobalaccel",
-            "/kglobalaccel",
-            "org.kde.KGlobalAccel",
-            "getGlobalShortcutsByKey",
-            "i",
-            &spec.qt_key.to_string(),
-        ])
-        .output();
+    let is_key_taken = |qt_key: i32| -> bool {
+        Command::new("busctl")
+            .args([
+                "--user",
+                "call",
+                "org.kde.kglobalaccel",
+                "/kglobalaccel",
+                "org.kde.KGlobalAccel",
+                "getGlobalShortcutsByKey",
+                "i",
+                &qt_key.to_string(),
+            ])
+            .output()
+            .ok()
+            .map(|o| {
+                let s = String::from_utf8_lossy(&o.stdout);
+                !s.trim().ends_with(" 0") && !s.contains(spec.desktop_id)
+            })
+            .unwrap_or(false)
+    };
 
-    let key_taken_by_other = conflict
-        .ok()
-        .map(|o| {
-            let s = String::from_utf8_lossy(&o.stdout);
-            !s.trim().ends_with(" 0") && !s.contains(spec.desktop_id)
-        })
-        .unwrap_or(false);
+    let (chosen_key, chosen_label) = if is_key_taken(spec.qt_key) {
+        if let (Some(fb_key), Some(fb_label)) = (spec.fallback_qt_key, spec.fallback_label) {
+            if !is_key_taken(fb_key) {
+                eprintln!(
+                    "[Ecosystem][Shortcut] {} is already bound by another KDE app; binding {} instead",
+                    spec.shortcut_label, fb_label
+                );
+                (fb_key, fb_label)
+            } else {
+                eprintln!(
+                    "[Ecosystem][Shortcut] Both {} and {} are already bound; set shortcut in System Settings under '{}'",
+                    spec.shortcut_label, fb_label, spec.name
+                );
+                if spec.desktop_id == POPOVER_DESKTOP_ID {
+                    set_active_popover_shortcut_label("Unbound");
+                }
+                return true;
+            }
+        } else {
+            eprintln!(
+                "[Ecosystem][Shortcut] {} is already bound by another KDE app; set shortcut in System Settings under '{}'",
+                spec.shortcut_label, spec.name
+            );
+            return true;
+        }
+    } else {
+        (spec.qt_key, spec.shortcut_label)
+    };
 
-    if key_taken_by_other {
-        eprintln!(
-            "[Ecosystem][Shortcut] {} is already bound by another KDE app; set shortcut in System Settings under '{}'",
-            spec.shortcut_label, spec.name
-        );
-        return true;
+    if spec.desktop_id == POPOVER_DESKTOP_ID {
+        set_active_popover_shortcut_label(chosen_label);
     }
 
-    let key_str = spec.qt_key.to_string();
+    let key_str = chosen_key.to_string();
     let set_res = Command::new("busctl")
         .args([
             "--user",
@@ -520,8 +604,8 @@ pub fn start_global_shortcut_listener(app: tauri::AppHandle) {
 
         if bound_kde {
             println!(
-                "[Ecosystem][Shortcut] Global Ctrl+Shift+M & Ctrl+Shift+E bound via KDE KGlobalAccel ({}, {})",
-                TV_MOUSE_DESKTOP_ID, WIDGET_DESKTOP_ID
+                "[Ecosystem][Shortcut] Global popover ({}), Ctrl+Shift+M & Ctrl+Shift+E bound via KDE KGlobalAccel",
+                active_popover_shortcut_label()
             );
             return;
         }
@@ -548,6 +632,12 @@ pub fn start_global_shortcut_listener(app: tauri::AppHandle) {
         };
 
         let mut to_bind = Vec::new();
+        if !existing.iter().any(|s| s.id() == "toggle_popover") {
+            to_bind.push(
+                NewShortcut::new("toggle_popover", "Toggle Ecosystem Control Center")
+                    .preferred_trigger(Some("LOGO+e")),
+            );
+        }
         if !existing.iter().any(|s| s.id() == "toggle_tv_mouse") {
             to_bind.push(
                 NewShortcut::new("toggle_tv_mouse", "Toggle Android TV Mouse Control")
@@ -571,6 +661,9 @@ pub fn start_global_shortcut_listener(app: tauri::AppHandle) {
                 println!("[Ecosystem][Shortcut] Global Ctrl+Shift+M & Ctrl+Shift+E bound via XDG Portal");
                 while let Some(ev) = stream.next().await {
                     match ev.shortcut_id() {
+                        "toggle_popover" => {
+                            crate::toggle_main_popover_internal(&app);
+                        }
                         "toggle_tv_mouse" => {
                             crate::toggle_tv_mouse_overlay_internal(&app);
                         }
@@ -618,6 +711,10 @@ mod tests {
             LaunchAction::ToggleWidget
         );
         assert_eq!(
+            parse_launch_args(["ecosystem-pc", "--toggle-popover"]),
+            LaunchAction::TogglePopover
+        );
+        assert_eq!(
             parse_launch_args(["ecosystem-pc", "--background", "--toggle-tv-mouse"]),
             LaunchAction::ToggleTvMouse
         );
@@ -625,6 +722,10 @@ mod tests {
 
     #[test]
     fn parses_ipc_commands_strictly() {
+        assert_eq!(
+            parse_ipc_command("toggle_popover\n"),
+            Some(IpcCommand::TogglePopover)
+        );
         assert_eq!(
             parse_ipc_command("toggle_tv_mouse\n"),
             Some(IpcCommand::ToggleTvMouse)
@@ -655,6 +756,10 @@ mod tests {
         assert_eq!(CTRL_SHIFT_M_QT_KEY, 100_663_373);
         assert_eq!(CTRL_SHIFT_E_QT_KEY, 0x0600_0045);
         assert_eq!(CTRL_SHIFT_E_QT_KEY, 100_663_365);
+        assert_eq!(META_E_QT_KEY, 0x1000_0045);
+        assert_eq!(META_E_QT_KEY, 268_435_525);
+        assert_eq!(META_SHIFT_E_QT_KEY, 0x1200_0045);
+        assert_eq!(META_SHIFT_E_QT_KEY, 301_989_957);
     }
 
     #[cfg(target_os = "linux")]
