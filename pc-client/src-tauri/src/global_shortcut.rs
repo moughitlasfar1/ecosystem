@@ -19,8 +19,11 @@ pub enum IpcCommand {
     ToggleTvMouse,
     ToggleWidget,
     CastImage(String),
+    CastStop,
     CopyImage(String),
     GetTheme,
+    TvStatus,
+    TvWake,
 }
 
 pub const TV_MOUSE_DESKTOP_ID: &str = "ecosystem-tv-mouse.desktop";
@@ -152,6 +155,9 @@ pub fn parse_ipc_command(line: &str) -> Option<IpcCommand> {
         "toggle_widget" => Some(IpcCommand::ToggleWidget),
         "show_main" => Some(IpcCommand::ShowMain),
         "get_theme" => Some(IpcCommand::GetTheme),
+        "tv_status" => Some(IpcCommand::TvStatus),
+        "tv_wake" => Some(IpcCommand::TvWake),
+        "cast_stop" => Some(IpcCommand::CastStop),
         "ping" => Some(IpcCommand::Ping),
         _ => None,
     }
@@ -276,8 +282,14 @@ pub fn start_ipc_listener(app: tauri::AppHandle) {
                             "ok\n".to_string()
                         }
                         Some(IpcCommand::CastImage(path)) => {
-                            match crate::cast_image_internal(&app_clone, path) {
+                            match crate::cast_image_internal_async(&app_clone, path).await {
                                 Ok(url) => format!("{}\n", url),
+                                Err(err) => format!("error:{}\n", err),
+                            }
+                        }
+                        Some(IpcCommand::CastStop) => {
+                            match crate::cast_stop_internal(&app_clone) {
+                                Ok(()) => "ok\n".to_string(),
                                 Err(err) => format!("error:{}\n", err),
                             }
                         }
@@ -289,6 +301,15 @@ pub fn start_ipc_listener(app: tauri::AppHandle) {
                         }
                         Some(IpcCommand::GetTheme) => {
                             format!("{}\n", crate::get_theme_json_internal(&app_clone))
+                        }
+                        Some(IpcCommand::TvStatus) => {
+                            format!("{{\"tv_connected\":{}}}\n", crate::has_tv_connected_internal(&app_clone))
+                        }
+                        Some(IpcCommand::TvWake) => {
+                            match crate::ensure_tv_connected_internal(&app_clone, true).await {
+                                Ok(()) => "{\"tv_connected\":true}\n".to_string(),
+                                Err(err) => format!("error:{}\n", err),
+                            }
                         }
                         Some(IpcCommand::Ping) | None => "ok\n".to_string(),
                     };
@@ -739,6 +760,8 @@ mod tests {
             Some(IpcCommand::CopyImage("/tmp/b.jpg".to_string()))
         );
         assert_eq!(parse_ipc_command("get_theme"), Some(IpcCommand::GetTheme));
+        assert_eq!(parse_ipc_command("tv_status"), Some(IpcCommand::TvStatus));
+        assert_eq!(parse_ipc_command("cast_stop"), Some(IpcCommand::CastStop));
         assert_eq!(parse_ipc_command("cast_image:  "), None);
         assert_eq!(
             parse_ipc_command("toggle_widget\n"),

@@ -1,18 +1,27 @@
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use serde::Serialize;
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::Emitter;
 
 use crate::google_photos::GooglePhotosManager;
-use crate::scanner::is_supported_image;
+use crate::scanner::{is_supported_image, is_supported_media, is_supported_video};
 
 pub struct FolderWatcherHandle {
     _watcher: RecommendedWatcher,
 }
 
-/// Watches Phone Recents folders (emitting `gallery:recents-updated`) and optional Google Photos
-/// upload watch folders (enqueueing new/modified images into the uploader worker).
+#[derive(Debug, Clone, Serialize)]
+pub struct PixelDropPayload {
+    pub path: String,
+    pub name: String,
+    pub kind: String, // "image" | "video"
+}
+
+/// Watches Phone Recents folders (emitting `gallery:recents-updated` and per-file
+/// `gallery:pixel-drop` events with 3s dedup) and Google Photos upload watch folders.
 pub fn start_folder_watchers(
     app: tauri::AppHandle,
     recents_folders: Vec<String>,
@@ -30,8 +39,10 @@ pub fn start_folder_watchers(
         .map(PathBuf::from)
         .collect();
 
-    let last_emit = Arc::new(std::sync::Mutex::new(Instant::now() - Duration::from_secs(10)));
+    let last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(10)));
     let last_emit_cb = Arc::clone(&last_emit);
+    let recent_drops: Arc<Mutex<HashMap<PathBuf, Instant>>> = Arc::new(Mutex::new(HashMap::new()));
+    let recent_drops_cb = Arc::clone(&recent_drops);
 
     let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
         let Ok(event) = res else {
@@ -42,13 +53,51 @@ pub fn start_folder_watchers(
         }
         let mut saw_recent = false;
         for path in event.paths {
-            if !is_supported_image(&path) {
+            if !is_supported_media(&path) {
                 continue;
             }
             if recents_roots.iter().any(|r| path.starts_with(r)) {
                 saw_recent = true;
+                if let Ok(meta) = std::fs::metadata(&path) {
+                    if meta.is_file() && meta.len() > 0 {
+                        let should_drop = recent_drops_cb
+                            .lock()
+                            .map(|mut map| {
+                                map.retain(|_, t| t.elapsed() < Duration::from_secs(30));
+                                match map.get(&path) {
+                                    Some(prev) if prev.elapsed() < Duration::from_secs(3) => false,
+                                    _ => {
+                                        map.insert(path.clone(), Instant::now());
+                                        true
+                                    }
+                                }
+                            })
+                            .unwrap_or(false);
+                        if should_drop {
+                            let name = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("media")
+                                .to_string();
+                            let kind = if is_supported_video(&path) {
+                                "video"
+                            } else {
+                                "image"
+                            }
+                            .to_string();
+                            let _ = app.emit(
+                                "gallery:pixel-drop",
+                                PixelDropPayload {
+                                    path: path.to_string_lossy().to_string(),
+                                    name,
+                                    kind,
+                                },
+                            );
+                        }
+                    }
+                }
             }
-            if upload_roots.iter().any(|r| path.starts_with(r)) {
+            if is_supported_image(&path) && upload_roots.iter().any(|r| path.starts_with(r)) {
                 uploader.enqueue_path(path);
             }
         }

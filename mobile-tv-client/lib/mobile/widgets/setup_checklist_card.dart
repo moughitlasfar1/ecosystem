@@ -449,6 +449,7 @@ class _PhoneStepTile extends StatelessWidget {
 /// Uses Duration.zero high-contrast focus borders (instant D-pad response).
 class TvSetupChecklistOverlay extends StatelessWidget {
   final bool isPaired;
+  final bool? isPcPaired;
   final bool notifAccessEnabled;
   final bool accessibilityEnabled;
   final String pinDisplay;
@@ -463,6 +464,7 @@ class TvSetupChecklistOverlay extends StatelessWidget {
   const TvSetupChecklistOverlay({
     super.key,
     required this.isPaired,
+    this.isPcPaired,
     required this.notifAccessEnabled,
     required this.accessibilityEnabled,
     required this.pinDisplay,
@@ -478,7 +480,8 @@ class TvSetupChecklistOverlay extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final doneCount = (isPaired ? 1 : 0) +
+    final pcLinked = isPcPaired ?? isPaired;
+    final doneCount = (pcLinked ? 1 : 0) +
         (notifAccessEnabled ? 1 : 0) +
         (accessibilityEnabled ? 1 : 0);
 
@@ -547,12 +550,14 @@ class TvSetupChecklistOverlay extends StatelessWidget {
                 // Step 1: Pair with PC or Phone
                 _TvStepCard(
                   key: const Key('tv_setup_step_pair'),
-                  done: isPaired,
+                  done: pcLinked,
                   title: '1. Pair with PC or Phone',
-                  subtitle: isPaired
+                  subtitle: pcLinked
                       ? 'Paired and encrypted on local Wi-Fi'
-                      : 'Enter this PIN on your PC Hub or Phone${pairingOpen && pairingRemainingSecs > 0 ? ' (${pairingRemainingSecs}s)' : ''}',
-                  extra: isPaired
+                      : (isPaired
+                          ? 'Phone connected · Pair with your PC Hub to cast from Desktop'
+                          : 'Enter this PIN on your PC Hub or Phone${pairingOpen && pairingRemainingSecs > 0 ? ' (${pairingRemainingSecs}s)' : ''}'),
+                  extra: pcLinked
                       ? null
                       : Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
@@ -580,7 +585,7 @@ class TvSetupChecklistOverlay extends StatelessWidget {
                               ),
                           ],
                         ),
-                  trailing: isPaired
+                  trailing: pcLinked
                       ? null
                       : _TvFocusButton(
                           label: 'Pair PC by IP/PIN',

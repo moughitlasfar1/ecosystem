@@ -37,6 +37,9 @@ class MainActivity : FlutterActivity() {
     companion object {
         const val CHANNEL = "com.ecosystem.client/platform"
         const val EXTRA_LAUNCH_ACTION = "ecosystem_launch_action"
+        const val EXTRA_PAIR_HOST = "ecosystem_pair_host"
+        const val EXTRA_PAIR_PORT = "ecosystem_pair_port"
+        const val EXTRA_PAIR_PIN = "ecosystem_pair_pin"
         private const val REQ_PICK_FILE = 8901
 
         @Volatile
@@ -86,6 +89,7 @@ class MainActivity : FlutterActivity() {
     private var pendingSharedFileTarget: String = ""
     private val pendingSharedTexts = mutableListOf<Map<String, String>>()
     private var pendingLaunchAction: String? = null
+    private var pendingPairHubPayload: Map<String, Any>? = null
     private var pendingClipboardSendOnFocus: Boolean = false
     private var lastAutoSyncedClipboardHash: String? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -663,6 +667,12 @@ class MainActivity : FlutterActivity() {
                     result.success(act)
                 }
 
+                "consumePendingPairHub" -> {
+                    val payload = pendingPairHubPayload
+                    pendingPairHubPayload = null
+                    result.success(payload)
+                }
+
                 "getAutomationSettings" -> {
                     result.success(EcosystemClipboardService.getAutomationSettings(this))
                 }
@@ -750,6 +760,7 @@ class MainActivity : FlutterActivity() {
 
         handleShareIntent(intent)
         handleLaunchActionIntent(intent)
+        handlePairHubIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -757,6 +768,7 @@ class MainActivity : FlutterActivity() {
         setIntent(intent)
         handleShareIntent(intent)
         handleLaunchActionIntent(intent)
+        handlePairHubIntent(intent)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -845,6 +857,26 @@ class MainActivity : FlutterActivity() {
         mainHandler.post {
             pendingLaunchAction = normalized
             platformChannel?.invokeMethod("onLaunchAction", normalized)
+        }
+    }
+
+    private fun handlePairHubIntent(intent: Intent?) {
+        val host = intent?.getStringExtra(EXTRA_PAIR_HOST)?.trim().orEmpty()
+        if (host.isEmpty()) return
+        val port = intent?.getIntExtra(EXTRA_PAIR_PORT, 8900) ?: 8900
+        val pin = intent?.getStringExtra(EXTRA_PAIR_PIN)?.trim().orEmpty()
+        intent?.removeExtra(EXTRA_PAIR_HOST)
+        intent?.removeExtra(EXTRA_PAIR_PORT)
+        intent?.removeExtra(EXTRA_PAIR_PIN)
+        if (port !in 1..65535) return
+        val payload = mapOf<String, Any>(
+            "host" to host,
+            "port" to port,
+            "pin" to pin
+        )
+        pendingPairHubPayload = payload
+        mainHandler.post {
+            platformChannel?.invokeMethod("onPairHubIntent", payload)
         }
     }
 

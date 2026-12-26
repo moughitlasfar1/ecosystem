@@ -210,7 +210,7 @@ pub fn find_duplicates(
     if include_perceptual {
         let mut candidates: Vec<(&MediaItem, u64)> = Vec::new();
         for item in items {
-            if exact_grouped_paths.contains(&item.path) || item.ext == "svg" {
+            if exact_grouped_paths.contains(&item.path) || item.ext == "svg" || item.kind == "video" {
                 continue;
             }
             let cached = db.get_cached_hash(&item.path, item.size_bytes, item.modified_at);
@@ -288,9 +288,12 @@ mod tests {
             name: p.file_name().unwrap().to_string_lossy().to_string(),
             folder: dir.to_string_lossy().to_string(),
             ext: "png".into(),
+            kind: "image".into(),
             size_bytes: std::fs::metadata(p).unwrap().len(),
             width: w,
             height: h,
+            duration_secs: None,
+            video_codec: None,
             modified_at: mtime,
             is_favorite: false,
             is_phone_recent: false,

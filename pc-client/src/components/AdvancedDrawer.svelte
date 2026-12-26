@@ -45,6 +45,7 @@
 
   let tab = $state<DrawerTab>('network');
   let rescanning = $state(false);
+  let pairingTv = $state(false);
   let doctorReport = $state<DoctorReport | null>(null);
   let runningDoctor = $state(false);
   let qrDataUrl = $state('');
@@ -115,6 +116,19 @@
       onRefresh();
     } catch (e) {
       onToast(String(e));
+    }
+  }
+
+  async function pairSmartTv() {
+    pairingTv = true;
+    try {
+      const msg = await invoke<string>('pair_smart_tv_adb');
+      onToast(msg);
+      onRefresh();
+    } catch (e) {
+      onToast(String(e));
+    } finally {
+      pairingTv = false;
     }
   }
 
@@ -296,6 +310,9 @@
             {status?.pairing_open ? 'Close Pairing' : 'Pair Device'}
           </button>
         </div>
+        <button type="button" class="btn-soft" style="width:100%;" onclick={pairSmartTv} disabled={pairingTv}>
+          {pairingTv ? 'Pairing Smart TV…' : 'Pair Smart TV (1-Click ADB)'}
+        </button>
         {#if onOpenSetupChecklist}
           <button type="button" class="btn-soft" style="width:100%;" onclick={onOpenSetupChecklist}>
             Setup Checklist

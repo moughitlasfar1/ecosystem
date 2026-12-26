@@ -2,21 +2,28 @@
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
-  import { applyTheme } from './lib/theme';
+  import { applyTheme, findTheme } from './lib/theme';
+  import { matchesFolderSearch, matchesMediaSearch } from './lib/search';
   import {
     folderBaseName,
     type AccentId,
+    type ClipboardCopyMode,
+    type CopyResult,
     type DriveInfo,
     type DuplicateGroup,
     type FolderSummary,
     type GalleryConfig,
+    type MediaFilter,
     type MediaItem,
+    type MemoryHighlight,
+    type PixelDropPayload,
     type ScanResult,
     type SidebarSection,
     type ThemeMode,
     type TimeBucket,
     type TrashResult,
     type UploadStatus,
+    type VideoMetadata,
     type ViewMode,
   } from './lib/types';
   import GridView from './components/GridView.svelte';
@@ -25,6 +32,10 @@
   import DuplicatesView from './components/DuplicatesView.svelte';
   import Lightbox from './components/Lightbox.svelte';
   import SettingsModal from './components/SettingsModal.svelte';
+  import CommandPalette from './components/CommandPalette.svelte';
+  import CompareView from './components/CompareView.svelte';
+  import MemoryStrip from './components/MemoryStrip.svelte';
+  import TvSlideshowBar from './components/TvSlideshowBar.svelte';
 
   interface NavEntry {
     section: SidebarSection;
@@ -39,11 +50,14 @@
   let folders = $state<FolderSummary[]>([]);
   let drives = $state<DriveInfo[]>([]);
   let phoneRecentsCount = $state(0);
+  let videosCount = $state(0);
   let loading = $state(false);
   let search = $state('');
+  let searchInputEl = $state<HTMLInputElement | null>(null);
 
   let section = $state<SidebarSection>('library');
   let view = $state<ViewMode>('grid');
+  let mediaFilter = $state<MediaFilter>('all');
   let timeBucket = $state<TimeBucket>('all');
   let activeFolder = $state<string | null>(null);
   let activeDrivePath = $state<string | null>(null);
@@ -51,43 +65,111 @@
   let historyIdx = $state(0);
 
   let selectedIndex = $state(-1);
+  let selectedPaths = $state<Set<string>>(new Set());
   let lightboxIndex = $state<number | null>(null);
   let showSettings = $state(false);
+  let showCommandPalette = $state(false);
+  let showCompare = $state(false);
   let scanningDuplicates = $state(false);
   let includePerceptual = $state(false);
   let duplicateGroups = $state<DuplicateGroup[]>([]);
   let canUndoTrash = $state(false);
   let uploadStatus = $state<UploadStatus | null>(null);
+  let autoAccentHex = $state<string | null>(null);
+  let cacheBust = $state(0);
+  let memoryHighlights = $state<MemoryHighlight[]>([]);
+  let activeMemory = $state<MemoryHighlight | null>(null);
+  let memoryDismissed = $state(false);
+  let pixelDrop = $state<PixelDropPayload | null>(null);
+  let pixelDropTimer: ReturnType<typeof setTimeout> | null = null;
+  let tvSlideshowActive = $state(false);
+  let tvSlideshowPlaying = $state(true);
+  let tvSlideshowIdx = $state(0);
+  let tvSlideshowInterval = $state<5 | 10 | 30>(10);
+  let tvSlideshowPaths = $state<string[]>([]);
   let toast = $state('');
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
+  const probedVideos = new Set<string>();
+  let libraryReqId = 0;
+  let driveReqId = 0;
 
-  function showToast(msg: string) {
+  function seedToHex(seed?: number | null): string | null {
+    if (typeof seed !== 'number' || !Number.isFinite(seed)) return null;
+    const rgb = (seed >>> 0) & 0xffffff;
+    return `#${rgb.toString(16).padStart(6, '0')}`;
+  }
+
+  function showToast(msg: string, durationMs = 3200) {
     toast = msg;
     if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => (toast = ''), 3200);
+    toastTimer = setTimeout(() => (toast = ''), durationMs);
   }
 
   let activeItems = $derived(section === 'drive' ? driveItems : libraryItems);
 
+  let activeMemorySet = $derived(activeMemory ? new Set(activeMemory.paths) : null);
+
   let filteredItems = $derived.by(() => {
-    const q = search.trim().toLowerCase();
-    return activeItems.filter((item) => {
+    const nowSecs = Math.floor(Date.now() / 1000);
+    const list = activeItems.filter((item) => {
+      if (activeMemorySet && !activeMemorySet.has(item.path)) return false;
       if (section === 'favorites' && !item.is_favorite) return false;
       if (section === 'recents' && !item.is_phone_recent) return false;
+      if (section === 'videos' && item.kind !== 'video') return false;
       if (section === 'screenshots' && !item.is_screenshot) return false;
       if (section === 'animated' && !item.is_animated) return false;
-      if (section === 'folder' && activeFolder && !item.path.startsWith(activeFolder)) return false;
-      if (q && !item.name.toLowerCase().includes(q) && !item.folder.toLowerCase().includes(q)) {
-        return false;
+      if (section === 'folder' && activeFolder) {
+        const prefix = activeFolder.endsWith('/') ? activeFolder : `${activeFolder}/`;
+        if (item.path !== activeFolder && !item.path.startsWith(prefix)) return false;
       }
+      if (mediaFilter === 'images' && item.kind !== 'image') return false;
+      if (mediaFilter === 'videos' && item.kind !== 'video') return false;
+      if (mediaFilter === 'favorites' && !item.is_favorite) return false;
+      if (search.trim() && !matchesMediaSearch(item, search, nowSecs)) return false;
       return true;
+    });
+    const order = config?.sort_order ?? 'newest';
+    return list.toSorted((a, b) => {
+      if (order === 'oldest') return a.modified_at - b.modified_at || a.name.localeCompare(b.name);
+      if (order === 'name_asc') return a.name.localeCompare(b.name);
+      if (order === 'name_desc') return b.name.localeCompare(a.name);
+      if (order === 'size_desc') return b.size_bytes - a.size_bytes || a.name.localeCompare(b.name);
+      return b.modified_at - a.modified_at || a.name.localeCompare(b.name);
     });
   });
 
+  let filteredFolders = $derived.by(() => {
+    const q = search.trim();
+    if (!q) return folders;
+    const matchedDirs = new Set(filteredItems.map((i) => i.folder));
+    return folders.filter((f) => matchesFolderSearch(f, q) || matchedDirs.has(f.path));
+  });
+
+  let compareItems = $derived.by(() => {
+    const paths = Array.from(selectedPaths);
+    const byPath = new Map(activeItems.map((i) => [i.path, i]));
+    return paths.map((p) => byPath.get(p)).filter((x): x is MediaItem => !!x);
+  });
+
+  $effect(() => {
+    if (selectedIndex >= filteredItems.length) {
+      selectedIndex = filteredItems.length > 0 ? filteredItems.length - 1 : -1;
+    }
+    if (lightboxIndex !== null && lightboxIndex >= filteredItems.length) {
+      lightboxIndex = filteredItems.length > 0 ? filteredItems.length - 1 : null;
+    }
+  });
+
+  let scrollResetKey = $derived(
+    `${section}|${activeFolder ?? ''}|${activeDrivePath ?? ''}|${mediaFilter}|${timeBucket}|${activeMemory?.id ?? ''}|${search.trim()}`,
+  );
+
   let pageTitle = $derived.by(() => {
+    if (activeMemory) return activeMemory.title;
     if (section === 'library') return 'Library';
     if (section === 'favorites') return 'Favorites';
     if (section === 'recents') return 'Recents';
+    if (section === 'videos') return 'Videos';
     if (section === 'screenshots') return 'Screenshots';
     if (section === 'animated') return 'Animated';
     if (section === 'duplicates') return 'Duplicates';
@@ -103,6 +185,7 @@
     view = entry.view;
     activeFolder = entry.folder;
     activeDrivePath = entry.drivePath;
+    activeMemory = null;
     selectedIndex = -1;
     const sliced = history.slice(0, historyIdx + 1);
     sliced.push(entry);
@@ -111,8 +194,7 @@
   }
 
   function openSection(next: SidebarSection, folder: string | null = null, drivePath: string | null = null) {
-    const nextView = next === 'duplicates' ? view : view;
-    pushNav({ section: next, view: nextView, folder, drivePath });
+    pushNav({ section: next, view, folder, drivePath });
     if (next === 'duplicates') {
       runDuplicateScan();
     } else if (next === 'drive' && drivePath) {
@@ -128,7 +210,10 @@
     view = e.view;
     activeFolder = e.folder;
     activeDrivePath = e.drivePath;
+    activeMemory = null;
     selectedIndex = -1;
+    if (e.section === 'duplicates') runDuplicateScan();
+    else if (e.section === 'drive' && e.drivePath) loadDrive(e.drivePath);
   }
 
   function goForward() {
@@ -139,36 +224,49 @@
     view = e.view;
     activeFolder = e.folder;
     activeDrivePath = e.drivePath;
+    activeMemory = null;
     selectedIndex = -1;
+    if (e.section === 'duplicates') runDuplicateScan();
+    else if (e.section === 'drive' && e.drivePath) loadDrive(e.drivePath);
   }
 
   async function refreshLibrary() {
+    const myReq = ++libraryReqId;
     loading = true;
     try {
       const [res, drv] = await Promise.all([
         invoke<ScanResult>('scan_library'),
         invoke<DriveInfo[]>('list_mounted_drives'),
       ]);
+      if (myReq !== libraryReqId) return;
       libraryItems = res.items;
       folders = res.folders;
       phoneRecentsCount = res.phone_recents_count;
+      videosCount = res.videos_count;
       drives = drv;
+      invoke<MemoryHighlight[]>('get_memory_highlights')
+        .then((m) => {
+          if (myReq === libraryReqId) memoryHighlights = m;
+        })
+        .catch(() => {});
     } catch (err) {
-      showToast(`Scan error: ${err}`);
+      if (myReq === libraryReqId) showToast(`Scan error: ${err}`, 5000);
     } finally {
-      loading = false;
+      if (myReq === libraryReqId) loading = false;
     }
   }
 
   async function loadDrive(path: string) {
+    const myReq = ++driveReqId;
     loading = true;
     try {
       const res = await invoke<ScanResult>('scan_folder_on_demand', { path });
+      if (myReq !== driveReqId) return;
       driveItems = res.items;
     } catch (err) {
-      showToast(`Drive scan error: ${err}`);
+      if (myReq === driveReqId) showToast(`Drive scan error: ${err}`, 5000);
     } finally {
-      loading = false;
+      if (myReq === driveReqId) loading = false;
     }
   }
 
@@ -179,12 +277,86 @@
   }
 
   async function addWatchedFolder() {
-    const picked = await invoke<string | null>('pick_folder');
-    if (!picked || !config) return;
-    if (!config.root_folders.includes(picked)) {
-      await saveSettings({ ...config, root_folders: [...config.root_folders, picked] });
+    try {
+      const picked = await invoke<string | null>('pick_folder');
+      if (!picked || !config) return;
+      if (!config.root_folders.includes(picked)) {
+        await saveSettings({ ...$state.snapshot(config), root_folders: [...config.root_folders, picked] });
+      }
+    } catch (err) {
+      showToast(`Folder picker error: ${err}`, 5000);
     }
   }
+
+  function toggleSelectPath(path: string) {
+    const next = new Set(selectedPaths);
+    if (next.has(path)) {
+      next.delete(path);
+    } else if (next.size < 4) {
+      next.add(path);
+    } else {
+      showToast('Select up to 4 items for side-by-side Compare');
+      return;
+    }
+    selectedPaths = next;
+  }
+
+  function openCompare() {
+    if (compareItems.length < 2) {
+      showToast('Select 2–4 items (checkbox or Ctrl+Click) to Compare');
+      return;
+    }
+    showCompare = true;
+  }
+
+  function showPixelDropToast(payload: PixelDropPayload) {
+    pixelDrop = payload;
+    if (pixelDropTimer) clearTimeout(pixelDropTimer);
+    pixelDropTimer = setTimeout(() => (pixelDrop = null), 8000);
+  }
+
+  async function castSlideAt(idx: number) {
+    const path = tvSlideshowPaths[idx];
+    if (!path) return false;
+    try {
+      await invoke<string>('cast_to_tv', { path });
+      return true;
+    } catch (err) {
+      tvSlideshowActive = false;
+      tvSlideshowPlaying = false;
+      showToast(`TV slideshow stopped: ${err}`, 6500);
+      return false;
+    }
+  }
+
+  async function startTvSlideshow() {
+    const sourcePaths =
+      selectedPaths.size >= 2
+        ? Array.from(selectedPaths)
+        : filteredItems.filter((i) => i.kind === 'image').map((i) => i.path);
+    if (sourcePaths.length === 0) {
+      showToast('No images available for TV Slideshow');
+      return;
+    }
+    tvSlideshowPaths = sourcePaths;
+    tvSlideshowIdx = 0;
+    const ok = await castSlideAt(0);
+    if (ok) {
+      tvSlideshowActive = true;
+      tvSlideshowPlaying = true;
+      showToast(`TV Slideshow started (${sourcePaths.length} photos)`);
+    }
+  }
+
+  $effect(() => {
+    if (!tvSlideshowActive || !tvSlideshowPlaying || tvSlideshowPaths.length <= 1) return;
+    const timer = setInterval(() => {
+      const next = (tvSlideshowIdx + 1) % tvSlideshowPaths.length;
+      tvSlideshowIdx = next;
+      void castSlideAt(next);
+    }, tvSlideshowInterval * 1000);
+    return () => clearInterval(timer);
+  });
 
   async function toggleFavorite(path: string) {
     try {
@@ -202,16 +374,52 @@
       await invoke<string>('cast_to_tv', { path });
       showToast('Casting to Android TV via Ecosystem Hub');
     } catch (err) {
+      showToast(String(err), 6500);
+    }
+  }
+
+  async function copyMedia(item: MediaItem, modeOverride?: ClipboardCopyMode) {
+    const mode = modeOverride ?? config?.clipboard_copy_mode ?? 'smart';
+    try {
+      const res = await invoke<CopyResult>('copy_media_to_clipboard', {
+        path: item.path,
+        mode,
+        isVideo: item.kind === 'video',
+      });
+      showToast(res.label);
+    } catch (err) {
+      showToast(`Copy error: ${err}`);
+    }
+  }
+
+  async function openExternal(path: string) {
+    try {
+      const msg = await invoke<string>('open_in_external_player', { path });
+      showToast(msg);
+    } catch (err) {
       showToast(String(err));
     }
   }
 
-  async function copyImage(path: string) {
+  async function probeVideo(path: string) {
+    if (probedVideos.has(path)) return;
+    probedVideos.add(path);
     try {
-      await invoke<string>('copy_image_to_ecosystem', { path });
-      showToast('Copied image to Ecosystem clipboard');
-    } catch (err) {
-      showToast(String(err));
+      const meta = await invoke<VideoMetadata>('probe_video_metadata', { path });
+      const patch = (i: MediaItem) =>
+        i.path === path
+          ? {
+              ...i,
+              duration_secs: meta.duration_secs,
+              width: meta.width > 0 ? meta.width : i.width,
+              height: meta.height > 0 ? meta.height : i.height,
+              video_codec: meta.codec,
+            }
+          : i;
+      libraryItems = libraryItems.map(patch);
+      driveItems = driveItems.map(patch);
+    } catch {
+      // Leave unprobed so user can retry in lightbox if ffprobe failed transiently
     }
   }
 
@@ -223,6 +431,11 @@
         const trashedSet = new Set(res.trashed);
         libraryItems = libraryItems.filter((i) => !trashedSet.has(i.path));
         driveItems = driveItems.filter((i) => !trashedSet.has(i.path));
+        if (selectedPaths.size > 0) {
+          const nextSel = new Set(selectedPaths);
+          for (const tp of trashedSet) nextSel.delete(tp);
+          selectedPaths = nextSel;
+        }
         canUndoTrash = true;
         if (lightboxIndex !== null && lightboxIndex >= filteredItems.length) {
           lightboxIndex = filteredItems.length > 0 ? filteredItems.length - 1 : null;
@@ -262,7 +475,7 @@
   async function saveSettings(next: GalleryConfig) {
     try {
       config = await invoke<GalleryConfig>('save_gallery_config', { cfg: next });
-      applyTheme(config.theme_mode, config.accent_id);
+      applyTheme(config.theme_mode, config.accent_id, config.match_system_theme ?? false, autoAccentHex);
       await Promise.all([refreshLibrary(), refreshUploadStatus()]);
       showToast('Settings saved');
     } catch (err) {
@@ -274,13 +487,69 @@
     if (!config) return;
     const nextPx = Math.min(320, Math.max(110, config.grid_cell_px + delta));
     config = { ...config, grid_cell_px: nextPx };
-    invoke('save_gallery_config', { cfg: config }).catch(() => {});
+    invoke('save_gallery_config', { cfg: $state.snapshot(config) }).catch(() => {});
+  }
+
+  async function runPaletteAction(
+    action:
+      | 'settings'
+      | 'toggle_theme'
+      | 'duplicates'
+      | 'clear_cache'
+      | 'upload_status'
+      | 'cast_current'
+      | 'start_tv_slideshow'
+      | 'compare'
+      | 'refresh',
+  ) {
+    if (action === 'settings') {
+      showSettings = true;
+    } else if (action === 'toggle_theme' && config) {
+      const current = findTheme(config.theme_mode, config.match_system_theme ?? false);
+      const nextMode: ThemeMode = current.isLight ? 'dark' : 'light';
+      await saveSettings({ ...$state.snapshot(config), theme_mode: nextMode, match_system_theme: false });
+    } else if (action === 'duplicates') {
+      openSection('duplicates');
+    } else if (action === 'clear_cache') {
+      try {
+        await invoke('clear_thumb_cache');
+        cacheBust += 1;
+        showToast('Thumbnail cache cleared');
+      } catch (err) {
+        showToast(`Clear cache error: ${err}`, 5000);
+      }
+    } else if (action === 'upload_status') {
+      await refreshUploadStatus();
+      const s = uploadStatus;
+      showToast(
+        s
+          ? `Google Photos: ${s.signed_in ? (s.paused ? 'Paused' : 'Active') : 'Signed out'} · ${s.uploaded_count} uploaded · ${s.queue_count} queued`
+          : 'Google Photos status unavailable',
+        4500,
+      );
+    } else if (action === 'cast_current') {
+      const idx = lightboxIndex !== null ? lightboxIndex : selectedIndex;
+      const item = idx >= 0 ? filteredItems[idx] : null;
+      if (item) await castImage(item.path);
+    } else if (action === 'start_tv_slideshow') {
+      await startTvSlideshow();
+    } else if (action === 'compare') {
+      openCompare();
+    } else if (action === 'refresh') {
+      await refreshLibrary();
+    }
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    const tag = (e.target as HTMLElement | null)?.tagName ?? '';
+    const target = e.target as HTMLElement | null;
+    const tag = target?.tagName ?? '';
     const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
+      e.preventDefault();
+      showCommandPalette = !showCommandPalette;
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && e.key === ',') {
       e.preventDefault();
       showSettings = !showSettings;
@@ -297,21 +566,37 @@
       return;
     }
     if (e.key === 'Escape') {
-      if (lightboxIndex !== null) lightboxIndex = null;
+      if (showCommandPalette) showCommandPalette = false;
+      else if (showCompare) showCompare = false;
+      else if (lightboxIndex !== null) lightboxIndex = null;
       else if (showSettings) showSettings = false;
+      else if (target === searchInputEl && search) {
+        search = '';
+        searchInputEl?.blur();
+      } else if (selectedPaths.size > 0) {
+        selectedPaths = new Set();
+      }
       return;
     }
-    if (typing || showSettings || section === 'duplicates') return;
+    if (showCommandPalette || showCompare || showSettings) return;
+    if (e.key === '/' && !typing && !e.ctrlKey && !e.metaKey && !e.altKey && lightboxIndex === null && section !== 'duplicates') {
+      e.preventDefault();
+      searchInputEl?.focus();
+      searchInputEl?.select();
+      return;
+    }
+    if (typing || section === 'duplicates') return;
 
     const currentIdx = lightboxIndex !== null ? lightboxIndex : selectedIndex;
     const currentItem = currentIdx >= 0 ? filteredItems[currentIdx] : null;
+    const videoInLightbox = lightboxIndex !== null && currentItem?.kind === 'video';
 
-    if (e.key === 'ArrowRight' && filteredItems.length > 0) {
+    if (e.key === 'ArrowRight' && filteredItems.length > 0 && !videoInLightbox) {
       e.preventDefault();
       const next = Math.min(filteredItems.length - 1, currentIdx + 1);
       if (lightboxIndex !== null) lightboxIndex = next;
       else selectedIndex = next;
-    } else if (e.key === 'ArrowLeft' && filteredItems.length > 0) {
+    } else if (e.key === 'ArrowLeft' && filteredItems.length > 0 && !videoInLightbox) {
       e.preventDefault();
       const prev = Math.max(0, currentIdx - 1);
       if (lightboxIndex !== null) lightboxIndex = prev;
@@ -319,10 +604,22 @@
     } else if ((e.key === 'f' || e.key === 'F') && currentItem) {
       e.preventDefault();
       toggleFavorite(currentItem.path);
+    } else if ((e.key === 'v' || e.key === 'V') && !e.ctrlKey && !e.metaKey && lightboxIndex === null) {
+      e.preventDefault();
+      openCompare();
+    } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'c' || e.key === 'C') && currentItem) {
+      e.preventDefault();
+      copyMedia(currentItem, 'uri');
     } else if ((e.ctrlKey || e.metaKey) && (e.key === 'c' || e.key === 'C') && currentItem) {
       e.preventDefault();
-      copyImage(currentItem.path);
-    } else if ((e.key === 'c' || e.key === 'C') && !e.ctrlKey && !e.metaKey && currentItem) {
+      copyMedia(currentItem);
+    } else if (e.shiftKey && (e.key === 'c' || e.key === 'C') && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      startTvSlideshow();
+    } else if ((e.key === 'o' || e.key === 'O') && !e.ctrlKey && !e.metaKey && currentItem && lightboxIndex === null) {
+      e.preventDefault();
+      openExternal(currentItem.path);
+    } else if ((e.key === 'c' || e.key === 'C') && !e.ctrlKey && !e.metaKey && !e.shiftKey && currentItem) {
       e.preventDefault();
       castImage(currentItem.path);
     } else if (e.key === 'Delete' && currentItem) {
@@ -334,38 +631,81 @@
     }
   }
 
-  onMount(async () => {
+  onMount(() => {
+    let disposed = false;
+    const unlisteners: (() => void)[] = [];
     window.addEventListener('keydown', handleKeydown);
-    config = await invoke<GalleryConfig>('get_config');
-    applyTheme(config.theme_mode, config.accent_id);
-    if (config.sync_theme_with_pc) {
-      const pcTheme = await invoke<{ mode: string } | null>('fetch_pc_theme');
-      if (pcTheme?.mode === 'dark' && config.theme_mode === 'light') {
-        applyTheme('dark', config.accent_id);
-      } else if (pcTheme?.mode === 'light' && config.theme_mode !== 'light') {
-        applyTheme('light', config.accent_id);
-      }
-    }
-    await Promise.all([refreshLibrary(), refreshUploadStatus()]);
 
-    const unlistenRecents = await listen('gallery:recents-updated', () => refreshLibrary());
-    const unlistenUpload = await listen<UploadStatus>('gallery:upload-status', (ev) => {
-      uploadStatus = ev.payload;
-    });
-    const unlistenTheme = await listen<string>('gallery:theme-sync', (ev) => {
+    const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+    const onSchemeChange = () => {
+      if (config && (config.match_system_theme || config.theme_mode === 'system')) {
+        applyTheme(config.theme_mode, config.accent_id, config.match_system_theme ?? false, autoAccentHex);
+      }
+    };
+    mediaQuery.addEventListener('change', onSchemeChange);
+
+    (async () => {
       try {
-        const parsed = JSON.parse(ev.payload);
-        if (config && config.sync_theme_with_pc && parsed.mode) {
-          applyTheme(parsed.mode === 'light' ? 'light' : 'dark', config.accent_id);
+        const loaded = await invoke<GalleryConfig>('get_config');
+        if (disposed) return;
+        config = loaded;
+        view = loaded.default_view ?? 'grid';
+        applyTheme(loaded.theme_mode, loaded.accent_id, loaded.match_system_theme ?? false, autoAccentHex);
+
+        if (loaded.sync_theme_with_pc) {
+          const pcTheme = await invoke<{ mode: string; seed?: number; preset_id?: string | null } | null>('fetch_pc_theme');
+          if (disposed) return;
+          if (pcTheme?.seed) autoAccentHex = seedToHex(pcTheme.seed);
+          if (pcTheme?.mode === 'dark' && loaded.theme_mode === 'light' && !loaded.match_system_theme) {
+            applyTheme('dark', loaded.accent_id, false, autoAccentHex);
+          } else if (pcTheme?.mode === 'light' && loaded.theme_mode !== 'light' && !loaded.match_system_theme && loaded.theme_mode !== 'system') {
+            applyTheme('light', loaded.accent_id, false, autoAccentHex);
+          } else if (autoAccentHex && loaded.accent_id === 'auto') {
+            applyTheme(loaded.theme_mode, loaded.accent_id, loaded.match_system_theme ?? false, autoAccentHex);
+          }
         }
-      } catch {}
-    });
+        await Promise.all([refreshLibrary(), refreshUploadStatus()]);
+        if (disposed) return;
+
+        const u1 = await listen('gallery:recents-updated', () => refreshLibrary());
+        const u2 = await listen<UploadStatus>('gallery:upload-status', (ev) => {
+          uploadStatus = ev.payload;
+        });
+        const u3 = await listen<string>('gallery:theme-sync', (ev) => {
+          try {
+            const parsed = JSON.parse(ev.payload);
+            if (parsed.seed) autoAccentHex = seedToHex(parsed.seed);
+            if (config && config.sync_theme_with_pc && parsed.mode) {
+              const nextMode: ThemeMode =
+                parsed.mode === 'light'
+                  ? 'light'
+                  : config.theme_mode !== 'light'
+                    ? config.theme_mode
+                    : 'dark';
+              applyTheme(nextMode, config.accent_id, false, autoAccentHex);
+            }
+          } catch {}
+        });
+        const u4 = await listen<PixelDropPayload>('gallery:pixel-drop', (ev) => {
+          showPixelDropToast(ev.payload);
+        });
+        if (disposed) {
+          u1(); u2(); u3(); u4();
+        } else {
+          unlisteners.push(u1, u2, u3, u4);
+        }
+      } catch (err) {
+        if (!disposed) showToast(`Startup error: ${err}`, 6000);
+      }
+    })();
 
     return () => {
+      disposed = true;
       window.removeEventListener('keydown', handleKeydown);
-      unlistenRecents();
-      unlistenUpload();
-      unlistenTheme();
+      mediaQuery.removeEventListener('change', onSchemeChange);
+      if (toastTimer) clearTimeout(toastTimer);
+      if (pixelDropTimer) clearTimeout(pixelDropTimer);
+      for (const u of unlisteners) u();
     };
   });
 </script>
@@ -388,6 +728,13 @@
           <span>Recents</span>
           {#if phoneRecentsCount > 0}
             <span class="sb-meta">{phoneRecentsCount}</span>
+          {/if}
+        </button>
+        <button class={section === 'videos' ? 'sb-item active' : 'sb-item'} onclick={() => openSection('videos')}>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="5" width="15" height="14" rx="2.5" /><polygon points="17 10 22 7 22 17 17 14 17 10" /></svg>
+          <span>Videos</span>
+          {#if videosCount > 0}
+            <span class="sb-meta">{videosCount}</span>
           {/if}
         </button>
       </div>
@@ -452,9 +799,13 @@
         <button
           class="sb-item"
           onclick={async () => {
-            uploadStatus = await invoke<UploadStatus>('set_upload_paused', {
-              paused: !uploadStatus!.paused,
-            });
+            try {
+              uploadStatus = await invoke<UploadStatus>('set_upload_paused', {
+                paused: !uploadStatus!.paused,
+              });
+            } catch (err) {
+              showToast(`Upload toggle error: ${err}`, 5000);
+            }
           }}
         >
           <span class={uploadStatus.paused ? 'dot paused' : 'dot live'}></span>
@@ -479,6 +830,19 @@
       </div>
 
       <div class="tb-right">
+        {#if section !== 'duplicates'}
+          <div class="seg-pill" role="tablist" aria-label="Media filter">
+            {#each ['all', 'images', 'videos', 'favorites'] as const as mf}
+              <button
+                class={mediaFilter === mf ? 'seg-item active' : 'seg-item'}
+                onclick={() => (mediaFilter = mf)}
+              >
+                {mf[0].toUpperCase() + mf.slice(1)}
+              </button>
+            {/each}
+          </div>
+        {/if}
+
         {#if config?.toolbar.show_favorites_filter !== false && section !== 'duplicates'}
           <div class="seg-pill">
             {#each ['years', 'months', 'days', 'all'] as const as b}
@@ -486,7 +850,7 @@
                 class={timeBucket === b ? 'seg-item active' : 'seg-item'}
                 onclick={() => (timeBucket = b)}
               >
-                {b === 'all' ? 'All Photos' : b[0].toUpperCase() + b.slice(1)}
+                {b === 'all' ? 'All Dates' : b[0].toUpperCase() + b.slice(1)}
               </button>
             {/each}
           </div>
@@ -532,13 +896,73 @@
           <button class="circle-btn" onclick={refreshLibrary} disabled={loading} title="Refresh">↻</button>
         {/if}
 
-        {#if config?.toolbar.show_search !== false && section !== 'duplicates'}
-          <input class="search" type="search" placeholder="Search" bind:value={search} />
+        {#if selectedPaths.size >= 2 && section !== 'duplicates'}
+          <button class="pill-btn primary" onclick={openCompare} title="Compare side-by-side (V)">
+            Compare ({selectedPaths.size})
+          </button>
         {/if}
+
+        <button
+          class="circle-btn"
+          onclick={() => (showCommandPalette = true)}
+          title="Command Palette (Ctrl+K)"
+          aria-label="Command Palette"
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z" /></svg>
+        </button>
+
+        {#if config?.toolbar.show_search !== false && section !== 'duplicates'}
+          <div class="search-wrap">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="11" cy="11" r="7" /><line x1="21" y1="21" x2="16.65" y2="16.65" /></svg>
+            <input
+              bind:this={searchInputEl}
+              class="search"
+              type="text"
+              placeholder="Search  /  (type:video, fav…)"
+              bind:value={search}
+            />
+            {#if search}
+              <button
+                class="search-clear"
+                title="Clear search (Esc)"
+                aria-label="Clear search"
+                onclick={() => {
+                  search = '';
+                  searchInputEl?.focus();
+                }}
+              >×</button>
+            {/if}
+          </div>
+        {/if}
+
+        <button
+          class="circle-btn"
+          onclick={() => (showSettings = true)}
+          title="Paramètres / Settings (Ctrl+,)"
+          aria-label="Settings"
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" /></svg>
+        </button>
       </div>
     </header>
 
-    <main class="content">
+    <main class={section !== 'duplicates' && (view === 'grid' || view === 'list') ? 'content virtual' : 'content'}>
+      {#if section === 'library' && !memoryDismissed && config?.show_memory_strip !== false && !activeMemory && !search.trim() && memoryHighlights.length > 0 && view !== 'folders'}
+        <MemoryStrip
+          highlights={memoryHighlights}
+          onOpenHighlight={(h) => {
+            activeMemory = h;
+            view = 'grid';
+          }}
+          onDismiss={() => (memoryDismissed = true)}
+        />
+      {/if}
+      {#if activeMemory}
+        <div class="mem-banner">
+          <span><strong>{activeMemory.title}</strong> · {filteredItems.length} item{filteredItems.length === 1 ? '' : 's'}</span>
+          <button class="pill-btn" onclick={() => (activeMemory = null)}>Back to Library</button>
+        </div>
+      {/if}
       {#if section === 'duplicates'}
         <DuplicatesView
           groups={duplicateGroups}
@@ -561,7 +985,7 @@
         />
       {:else if view === 'folders'}
         <FoldersView
-          {folders}
+          folders={filteredFolders}
           {phoneRecentsCount}
           onOpenFolder={(folderPath) => {
             view = 'grid';
@@ -573,56 +997,190 @@
           }}
         />
       {:else if view === 'list'}
-        <ListView
-          items={filteredItems}
-          {selectedIndex}
-          onSelect={(idx) => (selectedIndex = idx)}
-          onOpen={(idx) => (lightboxIndex = idx)}
-          onToggleFavorite={toggleFavorite}
-        />
+        <div class="view-host">
+          <ListView
+            items={filteredItems}
+            {selectedIndex}
+            {selectedPaths}
+            {cacheBust}
+            resetKey={scrollResetKey}
+            onSelect={(idx) => (selectedIndex = idx)}
+            onToggleSelectPath={toggleSelectPath}
+            onOpen={(idx) => (lightboxIndex = idx)}
+            onToggleFavorite={toggleFavorite}
+            onProbeVideo={probeVideo}
+          />
+        </div>
       {:else}
-        <GridView
-          items={filteredItems}
-          cellPx={config?.grid_cell_px ?? 190}
-          tier={config?.thumbnail_size ?? 'large'}
-          {timeBucket}
-          {selectedIndex}
-          onSelect={(idx) => (selectedIndex = idx)}
-          onOpen={(idx) => (lightboxIndex = idx)}
-          onToggleFavorite={toggleFavorite}
-        />
+        <div class="view-host">
+          <GridView
+            items={filteredItems}
+            cellPx={config?.grid_cell_px ?? 190}
+            tier={config?.thumbnail_size ?? 'large'}
+            {timeBucket}
+            {selectedIndex}
+            {selectedPaths}
+            {cacheBust}
+            resetKey={scrollResetKey}
+            onSelect={(idx) => (selectedIndex = idx)}
+            onToggleSelectPath={toggleSelectPath}
+            onOpen={(idx) => (lightboxIndex = idx)}
+            onToggleFavorite={toggleFavorite}
+            onProbeVideo={probeVideo}
+          />
+        </div>
       {/if}
     </main>
   </section>
 </div>
 
-{#if lightboxIndex !== null && filteredItems.length > 0}
+{#if lightboxIndex !== null && filteredItems.length > 0 && config}
   <Lightbox
     items={filteredItems}
     index={lightboxIndex}
+    {config}
     onClose={() => (lightboxIndex = null)}
     onChangeIndex={(idx) => (lightboxIndex = idx)}
     onToggleFavorite={toggleFavorite}
-    onCopy={copyImage}
+    onCopy={(it) => copyMedia(it)}
+    onCopyUri={(it) => copyMedia(it, 'uri')}
     onCast={castImage}
     onTrash={(p) => trashPaths([p])}
+    onOpenExternal={openExternal}
+    onProbeVideo={probeVideo}
+    onNotify={(msg) => showToast(msg, 4200)}
+    onImageEdited={() => refreshLibrary()}
   />
+{/if}
+
+{#if showCompare && compareItems.length > 0}
+  <CompareView
+    items={compareItems}
+    onClose={() => (showCompare = false)}
+    onKeepBest={(path) => {
+      showToast(`Marked best copy: ${path.split('/').pop() ?? path}`);
+    }}
+    onTrash={(path) => trashPaths([path])}
+  />
+{/if}
+
+{#if showCommandPalette && config}
+  <CommandPalette
+    folders={config.root_folders}
+    canCompare={compareItems.length >= 2}
+    hasActiveItem={(lightboxIndex !== null ? lightboxIndex : selectedIndex) >= 0}
+    onClose={() => (showCommandPalette = false)}
+    onOpenSection={(s, f) => openSection(s, f ?? null)}
+    onSelectTheme={(m) => {
+      if (config) saveSettings({ ...$state.snapshot(config), theme_mode: m, match_system_theme: false });
+    }}
+    onSelectAccent={(a) => {
+      if (config) saveSettings({ ...$state.snapshot(config), accent_id: a });
+    }}
+    onAction={runPaletteAction}
+  />
+{/if}
+
+{#if tvSlideshowActive && tvSlideshowPaths.length > 0}
+  <TvSlideshowBar
+    currentName={tvSlideshowPaths[tvSlideshowIdx]?.split('/').pop() ?? ''}
+    index={tvSlideshowIdx}
+    total={tvSlideshowPaths.length}
+    playing={tvSlideshowPlaying}
+    intervalSecs={tvSlideshowInterval}
+    onPrev={() => {
+      tvSlideshowIdx = (tvSlideshowIdx - 1 + tvSlideshowPaths.length) % tvSlideshowPaths.length;
+      void castSlideAt(tvSlideshowIdx);
+    }}
+    onNext={() => {
+      tvSlideshowIdx = (tvSlideshowIdx + 1) % tvSlideshowPaths.length;
+      void castSlideAt(tvSlideshowIdx);
+    }}
+    onTogglePlay={() => (tvSlideshowPlaying = !tvSlideshowPlaying)}
+    onChangeInterval={(secs) => (tvSlideshowInterval = secs)}
+    onStop={() => {
+      tvSlideshowActive = false;
+      tvSlideshowPlaying = false;
+      invoke('stop_tv_cast').catch(() => {});
+      showToast('TV Slideshow stopped');
+    }}
+  />
+{/if}
+
+{#if pixelDrop}
+  <div class="pixel-toast" role="status">
+    <span class="pixel-msg">New from Pixel: <strong>{pixelDrop.name}</strong></span>
+    <div class="pixel-actions">
+      <button
+        class="px-btn primary"
+        onclick={async () => {
+          const drop = pixelDrop!;
+          pixelDrop = null;
+          await refreshLibrary();
+          const idx = filteredItems.findIndex((i) => i.path === drop.path);
+          if (idx >= 0) lightboxIndex = idx;
+          else {
+            section = 'recents';
+            const rIdx = libraryItems.findIndex((i) => i.path === drop.path);
+            if (rIdx >= 0) lightboxIndex = rIdx;
+          }
+        }}
+      >Open</button>
+      <button
+        class="px-btn"
+        onclick={() => {
+          const drop = pixelDrop!;
+          copyMedia({
+            path: drop.path,
+            name: drop.name,
+            folder: '',
+            ext: drop.name.split('.').pop() ?? '',
+            kind: drop.kind,
+            size_bytes: 0,
+            width: 0,
+            height: 0,
+            duration_secs: null,
+            video_codec: null,
+            modified_at: 0,
+            is_favorite: false,
+            is_phone_recent: true,
+            is_screenshot: false,
+            is_animated: false,
+          });
+        }}
+      >Copy</button>
+      <button class="px-btn" onclick={() => castImage(pixelDrop!.path)}>Cast TV</button>
+      <button class="px-close" aria-label="Dismiss" onclick={() => (pixelDrop = null)}>×</button>
+    </div>
+  </div>
 {/if}
 
 {#if showSettings && config}
   <SettingsModal
     {config}
     {uploadStatus}
-    onPreviewTheme={(m: ThemeMode, a: AccentId) => applyTheme(m, a)}
+    {autoAccentHex}
+    onPreviewTheme={(m: ThemeMode, a: AccentId, ms: boolean) => applyTheme(m, a, ms, autoAccentHex)}
     onSave={saveSettings}
     onPickFolder={() => invoke<string | null>('pick_folder')}
-    onGoogleSignIn={async () => {
+    onGoogleSignIn={async (clientId: string, clientSecret: string) => {
+      if (config) {
+        config = {
+          ...config,
+          google_client_id: clientId.trim(),
+          google_client_secret: clientSecret.trim(),
+        };
+      }
       try {
-        const msg = await invoke<string>('google_photos_sign_in');
-        showToast(msg);
-        await refreshUploadStatus();
+        const msg = await invoke<string>('google_photos_sign_in', {
+          clientId,
+          clientSecret,
+        });
+        showToast(msg, 4500);
       } catch (err) {
-        showToast(String(err));
+        showToast(String(err), 7000);
+      } finally {
+        await refreshUploadStatus();
       }
     }}
     onGoogleSignOut={async () => {
@@ -632,8 +1190,12 @@
     onToggleUploadPaused={async (paused) => {
       uploadStatus = await invoke<UploadStatus>('set_upload_paused', { paused });
     }}
+    onCacheCleared={() => {
+      cacheBust += 1;
+      showToast('Thumbnail cache cleared');
+    }}
     onClose={() => {
-      if (config) applyTheme(config.theme_mode, config.accent_id);
+      if (config) applyTheme(config.theme_mode, config.accent_id, config.match_system_theme ?? false, autoAccentHex);
       showSettings = false;
     }}
   />
@@ -807,25 +1369,141 @@
     color: var(--ink);
   }
 
-  .search {
-    width: 148px;
-    padding: 6px 11px;
+  .search-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 10px;
+    height: 32px;
     border-radius: 999px;
-    border: 1px solid var(--hairline);
+    border: 1px solid var(--border);
     background: var(--pill-bg);
-    font-size: 12px;
-    outline: none;
+    color: var(--text-muted);
   }
 
-  .search:focus {
+  .search-wrap:focus-within {
     border-color: var(--accent);
-    background: var(--main-bg);
+    background: var(--bg);
+    color: var(--text);
+  }
+
+  .search {
+    width: 175px;
+    border: 0;
+    background: transparent;
+    color: var(--text);
+    font-size: 12px;
+    outline: none;
+    padding: 4px 0;
+  }
+
+  .search-clear {
+    width: 18px;
+    height: 18px;
+    border: 0;
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: var(--text-muted);
+    display: grid;
+    place-items: center;
+    font-size: 13px;
+    padding: 0;
+    line-height: 1;
+  }
+
+  .search-clear:hover {
+    color: var(--text);
+  }
+
+  .mem-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 16px;
+    border-bottom: 1px solid var(--border);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 13px;
+    flex: none;
+  }
+
+  .pixel-toast {
+    position: fixed;
+    top: 62px;
+    right: 18px;
+    z-index: 210;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 14px;
+    border-radius: 14px;
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--accent);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+    max-width: min(520px, calc(100vw - 32px));
+    font-size: 13px;
+  }
+
+  .pixel-msg {
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .pixel-actions {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex: none;
+  }
+
+  .px-btn {
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 700;
+  }
+
+  .px-btn.primary {
+    background: var(--accent);
+    color: var(--accent-ink);
+    border-color: transparent;
+  }
+
+  .px-close {
+    border: 0;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 16px;
+    padding: 0 4px;
   }
 
   .content {
     flex: 1;
     overflow-y: auto;
     min-height: 0;
+  }
+
+  .content.virtual {
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+  }
+
+  .view-host {
+    flex: 1 1 0;
+    min-height: 0;
+    width: 100%;
+    position: relative;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
   }
 
   .toast {

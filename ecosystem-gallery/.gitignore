@@ -1,5 +1,26 @@
+# Dependencies & build outputs
 node_modules/
 dist/
 src-tauri/target/
 src-tauri/gen/
 *.log
+
+# Secrets, OAuth credentials & config
+.env
+.env.*
+*client_secret*.json
+*credentials*.json
+config.json
+*.pem
+*.key
+*.jks
+*.keystore
+
+# Local databases & release bundles
+*.db
+*.sqlite
+*.sqlite3
+*.AppImage
+*.deb
+*.rpm
+*.pkg.tar.*

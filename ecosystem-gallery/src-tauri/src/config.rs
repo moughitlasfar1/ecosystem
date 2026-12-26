@@ -31,10 +31,24 @@ pub struct GalleryConfig {
     pub root_folders: Vec<String>,
     pub phone_recents_folders: Vec<String>,
     pub upload_watch_folders: Vec<String>,
-    pub theme_mode: String, // "light" | "graphite" | "midnight" | "pure-black"
-    pub accent_id: String,  // "indigo" | "teal" | "coral" | "sage" | "amber" | "violet"
+    pub theme_mode: String, // "light" | 12 dark styles ("dark" | "midnight" | ...)
+    pub match_system_theme: bool,
+    pub accent_id: String,  // "auto" | 17 curated vibrant accents (legacy ids mapped)
+    pub default_view: String, // "grid" | "list" | "folders"
+    pub sort_order: String, // "newest" | "oldest" | "name_asc" | "name_desc" | "size_desc"
+    pub recursive_scan: bool,
+    pub show_hidden_files: bool,
     pub thumbnail_size: String, // "normal" | "large"
     pub grid_cell_px: u32,
+    pub video_autoplay: bool,
+    pub video_mute_default: bool,
+    pub video_loop: bool,
+    pub generate_video_thumbnails: bool,
+    pub preferred_video_player: String, // "mpv" | "vlc" | "system"
+    pub clipboard_copy_mode: String,    // "smart" | "image" | "uri"
+    pub thumb_cache_limit_mb: u64,
+    pub max_workers: usize,
+    pub show_memory_strip: bool,
     pub toolbar: ToolbarConfig,
     pub google_client_id: String,
     pub google_client_secret: String,
@@ -65,9 +79,23 @@ impl Default for GalleryConfig {
             phone_recents_folders,
             upload_watch_folders: vec![eco_pictures.to_string_lossy().to_string()],
             theme_mode: "light".to_string(),
-            accent_id: "blue".to_string(),
+            match_system_theme: false,
+            accent_id: "cobalt".to_string(),
+            default_view: "grid".to_string(),
+            sort_order: "newest".to_string(),
+            recursive_scan: true,
+            show_hidden_files: false,
             thumbnail_size: "large".to_string(),
             grid_cell_px: 196,
+            video_autoplay: true,
+            video_mute_default: false,
+            video_loop: false,
+            generate_video_thumbnails: true,
+            preferred_video_player: "mpv".to_string(),
+            clipboard_copy_mode: "smart".to_string(),
+            thumb_cache_limit_mb: 512,
+            max_workers: 4,
+            show_memory_strip: true,
             toolbar: ToolbarConfig::default(),
             google_client_id: String::new(),
             google_client_secret: String::new(),
@@ -151,16 +179,44 @@ mod tests {
         let _ = fs::remove_file(&tmp);
         let def = load_config_from(&tmp);
         assert_eq!(def.theme_mode, "light");
-        assert_eq!(def.accent_id, "blue");
+        assert!(!def.match_system_theme);
+        assert_eq!(def.accent_id, "cobalt");
         assert!(def.toolbar.show_duplicates);
 
         let mut custom = def.clone();
         custom.accent_id = "teal".to_string();
         custom.grid_cell_px = 240;
+        custom.default_view = "list".to_string();
+        custom.preferred_video_player = "vlc".to_string();
+        custom.clipboard_copy_mode = "uri".to_string();
+        custom.max_workers = 6;
         save_config_to(&tmp, &custom).unwrap();
         let loaded = load_config_from(&tmp);
         assert_eq!(loaded.accent_id, "teal");
         assert_eq!(loaded.grid_cell_px, 240);
+        assert_eq!(loaded.default_view, "list");
+        assert_eq!(loaded.preferred_video_player, "vlc");
+        assert_eq!(loaded.clipboard_copy_mode, "uri");
+        assert_eq!(loaded.max_workers, 6);
+
+        // Verify backward compatibility with legacy config JSON missing new fields
+        let legacy = r#"{"theme_mode":"dark","accent_id":"indigo","grid_cell_px":180}"#;
+        fs::write(&tmp, legacy).unwrap();
+        let migrated = load_config_from(&tmp);
+        assert_eq!(migrated.theme_mode, "dark");
+        assert_eq!(migrated.accent_id, "indigo");
+        assert_eq!(migrated.grid_cell_px, 180);
+        assert_eq!(migrated.default_view, "grid");
+        assert_eq!(migrated.sort_order, "newest");
+        assert!(migrated.recursive_scan);
+        assert!(!migrated.show_hidden_files);
+        assert!(migrated.video_autoplay);
+        assert!(migrated.generate_video_thumbnails);
+        assert_eq!(migrated.preferred_video_player, "mpv");
+        assert_eq!(migrated.clipboard_copy_mode, "smart");
+        assert_eq!(migrated.thumb_cache_limit_mb, 512);
+        assert_eq!(migrated.max_workers, 4);
+
         let _ = fs::remove_file(&tmp);
     }
 }

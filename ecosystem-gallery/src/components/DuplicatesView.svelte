@@ -60,11 +60,11 @@
         {#if scanning}
           Scanning for duplicates…
         {:else}
-          {totalPhotos} photo{totalPhotos === 1 ? '' : 's'} in {groups.length} group{groups.length === 1 ? '' : 's'}
+          {totalPhotos} item{totalPhotos === 1 ? '' : 's'} in {groups.length} group{groups.length === 1 ? '' : 's'}
         {/if}
       </h2>
       {#if !scanning && groups.length > 0}
-        <p class="sub">{formatBytes(reclaimBytes)} will move safely to Trash. Nothing is deleted for good.</p>
+        <p class="sub">{formatBytes(reclaimBytes)} will move safely to Trash. Nothing is deleted permanently.</p>
       {/if}
     </div>
     <div class="header-actions">
@@ -81,7 +81,7 @@
         <button class="pill-btn" onclick={onUndo}>Undo</button>
       {/if}
       <button
-        class="pill-btn cta-orange"
+        class="pill-btn primary"
         disabled={scanning || toRemovePaths.length === 0}
         onclick={() => onCleanUp(toRemovePaths)}
       >
@@ -102,21 +102,20 @@
       {#each groups as g (g.group_id)}
         <div class="group">
           {#each g.items as item (item.path)}
-            {@const keeping = keepSet.has(item.path)}
             <button
-              class={keeping ? 'dup-row keep' : 'dup-row remove'}
+              class={keepSet.has(item.path) ? 'dup-row keep' : 'dup-row remove'}
               onclick={() => toggleKeep(item.path)}
               title="Click to toggle Keep / Remove"
             >
-              <img src={thumbUrl(item.path, 'normal')} alt="" loading="lazy" />
+              <img src={thumbUrl(item.path, 'normal')} alt="" loading="lazy" decoding="async" />
               <div class="info">
                 <div class="name">{item.name}</div>
                 <div class="meta">
                   {formatBytes(item.size_bytes)}{item.is_best ? ' · best copy' : ''}{g.kind === 'similar' ? ' · similar' : ''}
                 </div>
               </div>
-              <span class={keeping ? 'badge-keep' : 'badge-remove'}>
-                {keeping ? 'Keep' : 'Remove'}
+              <span class={keepSet.has(item.path) ? 'badge-keep' : 'badge-remove'}>
+                {keepSet.has(item.path) ? 'Keep' : 'Remove'}
               </span>
             </button>
           {/each}

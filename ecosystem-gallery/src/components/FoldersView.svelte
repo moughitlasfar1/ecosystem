@@ -12,6 +12,15 @@
     onOpenFolder: (folderPath: string) => void;
     onOpenRecents: () => void;
   } = $props();
+
+  let failedCovers = $state<Set<string>>(new Set());
+
+  function markCoverFailed(path: string) {
+    if (failedCovers.has(path)) return;
+    const next = new Set(failedCovers);
+    next.add(path);
+    failedCovers = next;
+  }
 </script>
 
 <div class="folders">
@@ -34,6 +43,9 @@
     <div class="sub">{phoneRecentsCount} photo{phoneRecentsCount === 1 ? '' : 's'}</div>
   </div>
 
+  {#if folders.length === 0}
+    <div class="empty-folders">No folders match the current search.</div>
+  {/if}
   {#each folders as f (f.path)}
     <div
       class="folder-card"
@@ -45,8 +57,18 @@
       }}
     >
       <div class="cover">
-        {#if f.cover_path}
-          <img src={thumbUrl(f.cover_path, 'large')} alt="" loading="lazy" decoding="async" />
+        {#if f.cover_path && !failedCovers.has(f.cover_path)}
+          <img
+            src={thumbUrl(f.cover_path, 'large')}
+            alt=""
+            loading="lazy"
+            decoding="async"
+            onerror={() => markCoverFailed(f.cover_path!)}
+          />
+        {:else}
+          <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" style="color:var(--ink-muted);">
+            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
+          </svg>
         {/if}
       </div>
       <div class="title" title={f.path}>{f.name}</div>
@@ -108,5 +130,13 @@
     margin-top: 1px;
     font-size: 12px;
     color: var(--ink-muted);
+  }
+
+  .empty-folders {
+    grid-column: 1 / -1;
+    padding: 40px 16px;
+    text-align: center;
+    color: var(--text-muted);
+    font-size: 13px;
   }
 </style>

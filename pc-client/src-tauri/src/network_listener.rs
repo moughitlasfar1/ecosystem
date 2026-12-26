@@ -2108,50 +2108,61 @@ async fn process_envelope_async(
                 }
             };
 
-            let rx = state.pairing.request_user_approval(
-                source_device_id.clone(),
-                device_name.clone(),
-                device_type.clone(),
-                fingerprint.clone(),
-                auth_code,
-                timestamp,
-            );
+            let granted_perms = if state
+                .pairing
+                .consume_one_shot_tv_auto_approve(&pin, &device_type)
+            {
+                println!(
+                    "[Ecosystem] Auto-approved ADB-initiated Smart TV pairing: {} ({})",
+                    device_name, source_device_id
+                );
+                crate::pairing::PeerPermissions::default_for_device_type(&device_type)
+            } else {
+                let rx = state.pairing.request_user_approval(
+                    source_device_id.clone(),
+                    device_name.clone(),
+                    device_type.clone(),
+                    fingerprint.clone(),
+                    auth_code,
+                    timestamp,
+                );
 
-            let approval = tokio::time::timeout(Duration::from_secs(45), rx).await;
-            let granted_perms = match approval {
-                Ok(Ok(Some(perms))) => perms,
-                Ok(Ok(None)) => {
-                    return Some(
-                        WireEnvelope::new(
-                            state.device_id.clone(),
-                            EcosystemEvent::PairResponse {
-                                accepted: false,
-                                public_key: None,
-                                session_token: None,
-                                negotiated_caps: None,
-                                trust_circle_sync: None,
-                                reason: Some("Pairing denied by user on PC".to_string()),
-                            },
-                        )
-                        .with_ref(msg_id),
-                    );
-                }
-                _ => {
-                    state.pairing.cancel_pending_pair(&source_device_id);
-                    return Some(
-                        WireEnvelope::new(
-                            state.device_id.clone(),
-                            EcosystemEvent::PairResponse {
-                                accepted: false,
-                                public_key: None,
-                                session_token: None,
-                                negotiated_caps: None,
-                                trust_circle_sync: None,
-                                reason: Some("Pairing confirmation timed out on PC".to_string()),
-                            },
-                        )
-                        .with_ref(msg_id),
-                    );
+                let approval = tokio::time::timeout(Duration::from_secs(45), rx).await;
+                match approval {
+                    Ok(Ok(Some(perms))) => perms,
+                    Ok(Ok(None)) => {
+                        return Some(
+                            WireEnvelope::new(
+                                state.device_id.clone(),
+                                EcosystemEvent::PairResponse {
+                                    accepted: false,
+                                    public_key: None,
+                                    session_token: None,
+                                    negotiated_caps: None,
+                                    trust_circle_sync: None,
+                                    reason: Some("Pairing denied by user on PC".to_string()),
+                                },
+                            )
+                            .with_ref(msg_id),
+                        );
+                    }
+                    _ => {
+                        state.pairing.cancel_pending_pair(&source_device_id);
+                        return Some(
+                            WireEnvelope::new(
+                                state.device_id.clone(),
+                                EcosystemEvent::PairResponse {
+                                    accepted: false,
+                                    public_key: None,
+                                    session_token: None,
+                                    negotiated_caps: None,
+                                    trust_circle_sync: None,
+                                    reason: Some("Pairing confirmation timed out on PC".to_string()),
+                                },
+                            )
+                            .with_ref(msg_id),
+                        );
+                    }
                 }
             };
 

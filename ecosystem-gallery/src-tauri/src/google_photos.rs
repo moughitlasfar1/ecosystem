@@ -103,6 +103,74 @@ pub fn generate_pkce_pair() -> (String, String) {
     (verifier, challenge)
 }
 
+pub fn parse_oauth_error_body(status: reqwest::StatusCode, body: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
+        let err = val.get("error").and_then(|v| v.as_str()).unwrap_or("");
+        let desc = val
+            .get("error_description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let mut msg = if !err.is_empty() && !desc.is_empty() {
+            format!("Google OAuth token error ({}): {} — {}", status.as_u16(), err, desc)
+        } else if !desc.is_empty() {
+            format!("Google OAuth token error ({}): {}", status.as_u16(), desc)
+        } else if !err.is_empty() {
+            format!("Google OAuth token error ({}): {}", status.as_u16(), err)
+        } else {
+            format!("Google OAuth token error HTTP {}", status.as_u16())
+        };
+        if desc.to_ascii_lowercase().contains("client_secret")
+            || body.to_ascii_lowercase().contains("client_secret")
+        {
+            msg.push_str(" Paste your Google OAuth Desktop Client Secret in Settings → Ecosystem & Sync.");
+        }
+        return msg;
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        format!("Google OAuth token exchange failed (HTTP {}).", status.as_u16())
+    } else {
+        format!("Google OAuth token error ({}): {}", status.as_u16(), trimmed)
+    }
+}
+
+pub fn parse_callback_query(
+    request_line: &str,
+) -> Option<(String, Option<String>, Option<String>, Option<String>)> {
+    let target = request_line.split_whitespace().nth(1)?;
+    let url = url::Url::parse(&format!("http://127.0.0.1{}", target)).ok()?;
+    let path = url.path().to_string();
+    let mut code = None;
+    let mut error = None;
+    let mut error_description = None;
+    for (k, v) in url.query_pairs() {
+        match k.as_ref() {
+            "code" => code = Some(v.to_string()),
+            "error" => error = Some(v.to_string()),
+            "error_description" => error_description = Some(v.to_string()),
+            _ => {}
+        }
+    }
+    Some((path, code, error, error_description))
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+async fn write_html_response(stream: &mut tokio::net::TcpStream, status_line: &str, html: &str) {
+    let resp = format!(
+        "HTTP/1.1 {}\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+        status_line,
+        html.len(),
+        html
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.flush().await;
+}
+
 impl GooglePhotosManager {
     pub fn new(db: Arc<GalleryDb>, client_id: String, client_secret: String, paused: bool) -> Self {
         Self {
@@ -133,6 +201,12 @@ impl GooglePhotosManager {
     pub fn set_paused(&self, paused: bool) {
         if let Ok(mut s) = self.state.lock() {
             s.paused = paused;
+        }
+    }
+
+    pub fn record_error(&self, msg: &str) {
+        if let Ok(mut s) = self.state.lock() {
+            s.last_error = Some(msg.to_string());
         }
     }
 
@@ -178,14 +252,19 @@ impl GooglePhotosManager {
         let (client_id, client_secret) = {
             let s = self.state.lock().map_err(|_| "Lock poisoned".to_string())?;
             if s.client_id.trim().is_empty() {
-                return Err("Set your Google OAuth Desktop Client ID in Settings first.".to_string());
+                let msg = "Set your Google OAuth Desktop Client ID in Settings first.".to_string();
+                drop(s);
+                self.record_error(&msg);
+                return Err(msg);
             }
             (s.client_id.trim().to_string(), s.client_secret.trim().to_string())
         };
 
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| format!("Loopback bind failed: {}", e))?;
+        let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
+            let msg = format!("Loopback bind failed: {}", e);
+            self.record_error(&msg);
+            msg
+        })?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let redirect_uri = format!("http://127.0.0.1:{}/oauth2callback", port);
         let (verifier, challenge) = generate_pkce_pair();
@@ -198,33 +277,95 @@ impl GooglePhotosManager {
             challenge
         );
 
-        let _ = std::process::Command::new("xdg-open").arg(&auth_url).spawn();
+        if let Err(e) = std::process::Command::new("xdg-open").arg(&auth_url).spawn() {
+            let msg = format!("Could not open browser with xdg-open: {}", e);
+            self.record_error(&msg);
+            return Err(msg);
+        }
 
-        let accept = tokio::time::timeout(Duration::from_secs(180), listener.accept())
-            .await
-            .map_err(|_| "OAuth sign-in timed out after 3 minutes.".to_string())?
-            .map_err(|e| format!("OAuth callback accept failed: {}", e))?;
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let (mut stream, code, oauth_err, oauth_err_desc) = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let msg = "OAuth sign-in timed out after 3 minutes.".to_string();
+                self.record_error(&msg);
+                return Err(msg);
+            }
+            let accept = tokio::time::timeout(remaining, listener.accept())
+                .await
+                .map_err(|_| {
+                    let msg = "OAuth sign-in timed out after 3 minutes.".to_string();
+                    self.record_error(&msg);
+                    msg
+                })?
+                .map_err(|e| {
+                    let msg = format!("OAuth callback accept failed: {}", e);
+                    self.record_error(&msg);
+                    msg
+                })?;
 
-        let (mut stream, _) = accept;
-        let mut buf = [0u8; 4096];
-        let n = stream.read(&mut buf).await.map_err(|e| e.to_string())?;
-        let req = String::from_utf8_lossy(&buf[..n]);
-        let code = req
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .and_then(|path| url::Url::parse(&format!("http://127.0.0.1{}", path)).ok())
-            .and_then(|u| u.query_pairs().find(|(k, _)| k == "code").map(|(_, v)| v.to_string()));
-
-        let body = if code.is_some() {
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<h2>Ecosystem Gallery connected to Google Photos.</h2><p>You can close this tab.</p>"
-        } else {
-            "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\n\r\n<h2>Authorization cancelled or missing code.</h2>"
+            let (mut s, _) = accept;
+            let mut buf = [0u8; 4096];
+            let n = match tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await {
+                Ok(Ok(n)) => n,
+                _ => continue,
+            };
+            if n == 0 {
+                // Speculative TCP preconnect from browser; wait for real callback.
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let Some(req_line) = req.lines().next() else {
+                continue;
+            };
+            let Some((path, code, err, err_desc)) = parse_callback_query(req_line) else {
+                continue;
+            };
+            if path != "/oauth2callback" {
+                let _ = s
+                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .await;
+                let _ = s.flush().await;
+                continue;
+            }
+            break (s, code, err, err_desc);
         };
-        let _ = stream.write_all(body.as_bytes()).await;
-        let _ = stream.flush().await;
 
-        let auth_code = code.ok_or_else(|| "OAuth authorization code not received.".to_string())?;
+        if let Some(err) = oauth_err {
+            let detail = oauth_err_desc.unwrap_or_default();
+            let msg = if detail.is_empty() {
+                format!("Google OAuth denied: {}", err)
+            } else {
+                format!("Google OAuth denied ({}): {}", err, detail)
+            };
+            write_html_response(
+                &mut stream,
+                "400 Bad Request",
+                &format!(
+                    "<!doctype html><html><body style='font-family:system-ui;padding:32px;'><h2>Google Photos sign-in failed</h2><p>{}</p><p>You can close this tab and return to Ecosystem Gallery.</p></body></html>",
+                    escape_html(&msg)
+                ),
+            )
+            .await;
+            self.record_error(&msg);
+            return Err(msg);
+        }
+
+        let Some(auth_code) = code else {
+            let msg = "OAuth authorization code was missing from callback.".to_string();
+            write_html_response(
+                &mut stream,
+                "400 Bad Request",
+                &format!(
+                    "<!doctype html><html><body style='font-family:system-ui;padding:32px;'><h2>Authorization cancelled</h2><p>{}</p></body></html>",
+                    escape_html(&msg)
+                ),
+            )
+            .await;
+            self.record_error(&msg);
+            return Err(msg);
+        };
+
         let mut form = vec![
             ("code", auth_code),
             ("client_id", client_id),
@@ -236,27 +377,120 @@ impl GooglePhotosManager {
             form.push(("client_secret", client_secret));
         }
 
-        let resp: TokenResponse = self
+        let http_resp = match self
             .http
             .post("https://oauth2.googleapis.com/token")
             .form(&form)
             .send()
             .await
-            .map_err(|e| format!("Token exchange failed: {}", e))?
-            .error_for_status()
-            .map_err(|e| format!("Token exchange error: {}", e))?
-            .json()
-            .await
-            .map_err(|e| format!("Token parse error: {}", e))?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("Token exchange network error: {}", e);
+                write_html_response(
+                    &mut stream,
+                    "502 Bad Gateway",
+                    &format!(
+                        "<!doctype html><html><body style='font-family:system-ui;padding:32px;'><h2>Token exchange failed</h2><p>{}</p></body></html>",
+                        escape_html(&msg)
+                    ),
+                )
+                .await;
+                self.record_error(&msg);
+                return Err(msg);
+            }
+        };
+
+        let status = http_resp.status();
+        let raw_body = http_resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let msg = parse_oauth_error_body(status, &raw_body);
+            write_html_response(
+                &mut stream,
+                "400 Bad Request",
+                &format!(
+                    "<!doctype html><html><body style='font-family:system-ui;padding:32px;'><h2>Google Photos sign-in failed</h2><p>{}</p><p>You can close this tab and update Settings → Ecosystem &amp; Sync.</p></body></html>",
+                    escape_html(&msg)
+                ),
+            )
+            .await;
+            self.record_error(&msg);
+            return Err(msg);
+        }
+
+        let resp: TokenResponse = match serde_json::from_str(&raw_body) {
+            Ok(t) => t,
+            Err(e) => {
+                let msg = format!("Token parse error: {}", e);
+                write_html_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    &format!(
+                        "<!doctype html><html><body style='font-family:system-ui;padding:32px;'><h2>Token parse error</h2><p>{}</p></body></html>",
+                        escape_html(&msg)
+                    ),
+                )
+                .await;
+                self.record_error(&msg);
+                return Err(msg);
+            }
+        };
 
         if let Some(ref rt) = resp.refresh_token {
-            store_refresh_token(rt)?;
+            if let Err(e) = store_refresh_token(rt) {
+                let msg = format!("Could not store refresh token in OS keyring: {}", e);
+                write_html_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    &format!(
+                        "<!doctype html><html><body style='font-family:system-ui;padding:32px;'><h2>Keyring error</h2><p>{}</p></body></html>",
+                        escape_html(&msg)
+                    ),
+                )
+                .await;
+                self.record_error(&msg);
+                return Err(msg);
+            }
+            if load_refresh_token().is_none() {
+                let msg = "OS keyring accepted the refresh token but reading it back returned empty. Check Secret Service / KWallet.".to_string();
+                write_html_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    &format!(
+                        "<!doctype html><html><body style='font-family:system-ui;padding:32px;'><h2>Keyring readback failed</h2><p>{}</p></body></html>",
+                        escape_html(&msg)
+                    ),
+                )
+                .await;
+                self.record_error(&msg);
+                return Err(msg);
+            }
+        } else if load_refresh_token().is_none() {
+            let msg = "Google did not return a refresh token. Revoke Ecosystem Gallery at myaccount.google.com/permissions and sign in again.".to_string();
+            write_html_response(
+                &mut stream,
+                "400 Bad Request",
+                &format!(
+                    "<!doctype html><html><body style='font-family:system-ui;padding:32px;'><h2>No refresh token received</h2><p>{}</p></body></html>",
+                    escape_html(&msg)
+                ),
+            )
+            .await;
+            self.record_error(&msg);
+            return Err(msg);
         }
+
         let ttl = resp.expires_in.unwrap_or(3500).saturating_sub(60);
         if let Ok(mut s) = self.state.lock() {
             s.access_token = Some((resp.access_token, Instant::now() + Duration::from_secs(ttl)));
             s.last_error = None;
         }
+        write_html_response(
+            &mut stream,
+            "200 OK",
+            "<!doctype html><html><body style='font-family:system-ui;padding:32px;'><h2>Ecosystem Gallery connected to Google Photos.</h2><p>You can close this tab now.</p></body></html>",
+        )
+        .await;
         Ok("Connected to Google Photos (token stored in OS keyring).".to_string())
     }
 
@@ -510,5 +744,34 @@ mod tests {
         assert!(challenge.len() >= 43);
         assert!(!verifier.contains('='));
         assert!(!challenge.contains('='));
+    }
+
+    #[test]
+    fn parses_google_oauth_error_body_with_client_secret_hint() {
+        let body = r#"{"error":"invalid_request","error_description":"client_secret is missing."}"#;
+        let msg = parse_oauth_error_body(reqwest::StatusCode::BAD_REQUEST, body);
+        assert!(msg.contains("400"));
+        assert!(msg.contains("invalid_request"));
+        assert!(msg.contains("client_secret is missing."));
+        assert!(msg.contains("Client Secret"));
+    }
+
+    #[test]
+    fn parses_oauth_callback_query_and_ignores_favicon() {
+        let (path, code, err, _) =
+            parse_callback_query("GET /oauth2callback?code=abc123&scope=foo HTTP/1.1").unwrap();
+        assert_eq!(path, "/oauth2callback");
+        assert_eq!(code.as_deref(), Some("abc123"));
+        assert!(err.is_none());
+
+        let (path2, code2, err2, desc2) =
+            parse_callback_query("GET /oauth2callback?error=access_denied&error_description=Cancelled HTTP/1.1").unwrap();
+        assert_eq!(path2, "/oauth2callback");
+        assert!(code2.is_none());
+        assert_eq!(err2.as_deref(), Some("access_denied"));
+        assert_eq!(desc2.as_deref(), Some("Cancelled"));
+
+        let (fav_path, _, _, _) = parse_callback_query("GET /favicon.ico HTTP/1.1").unwrap();
+        assert_eq!(fav_path, "/favicon.ico");
     }
 }

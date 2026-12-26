@@ -1,9 +1,16 @@
 export type ViewMode = 'grid' | 'list' | 'folders';
 export type TimeBucket = 'years' | 'months' | 'days' | 'all';
+export type MediaKind = 'image' | 'video';
+export type MediaFilter = 'all' | 'images' | 'videos' | 'favorites';
+export type SortOrder = 'newest' | 'oldest' | 'name_asc' | 'name_desc' | 'size_desc';
+export type VideoPlayerPref = 'mpv' | 'vlc' | 'system';
+export type ClipboardCopyMode = 'smart' | 'image' | 'uri';
+
 export type SidebarSection =
   | 'library'
   | 'favorites'
   | 'recents'
+  | 'videos'
   | 'screenshots'
   | 'animated'
   | 'folder'
@@ -11,6 +18,7 @@ export type SidebarSection =
   | 'duplicates';
 
 export type ThemeMode =
+  | 'system'
   | 'light'
   | 'dark'
   | 'midnight'
@@ -26,23 +34,25 @@ export type ThemeMode =
   | 'espresso';
 
 export type AccentId =
-  | 'blue'
-  | 'indigo'
-  | 'violet'
-  | 'purple'
-  | 'pink'
-  | 'rose'
-  | 'red'
-  | 'orange'
-  | 'coral'
-  | 'amber'
-  | 'gold'
-  | 'green'
-  | 'emerald'
+  | 'auto'
+  | 'cobalt'
+  | 'royal-violet'
+  | 'coral-red'
+  | 'sunset-orange'
+  | 'amber-gold'
+  | 'emerald-green'
   | 'teal'
-  | 'cyan'
-  | 'sky'
-  | 'slate';
+  | 'magenta'
+  | 'slate'
+  | 'sky-blue'
+  | 'lavender'
+  | 'lime-green'
+  | 'rose'
+  | 'tangy-orange'
+  | 'ochre'
+  | 'deep-teal'
+  | 'berry'
+  | (string & {});
 
 export interface ToolbarConfig {
   show_search: boolean;
@@ -58,9 +68,23 @@ export interface GalleryConfig {
   phone_recents_folders: string[];
   upload_watch_folders: string[];
   theme_mode: ThemeMode;
+  match_system_theme: boolean;
   accent_id: AccentId;
+  default_view: ViewMode;
+  sort_order: SortOrder;
+  recursive_scan: boolean;
+  show_hidden_files: boolean;
   thumbnail_size: 'normal' | 'large';
   grid_cell_px: number;
+  video_autoplay: boolean;
+  video_mute_default: boolean;
+  video_loop: boolean;
+  generate_video_thumbnails: boolean;
+  preferred_video_player: VideoPlayerPref;
+  clipboard_copy_mode: ClipboardCopyMode;
+  thumb_cache_limit_mb: number;
+  max_workers: number;
+  show_memory_strip: boolean;
   toolbar: ToolbarConfig;
   google_client_id: string;
   google_client_secret: string;
@@ -73,14 +97,89 @@ export interface MediaItem {
   name: string;
   folder: string;
   ext: string;
+  kind: MediaKind;
   size_bytes: number;
   width: number;
   height: number;
+  duration_secs: number | null;
+  video_codec: string | null;
   modified_at: number;
   is_favorite: boolean;
   is_phone_recent: boolean;
   is_screenshot: boolean;
   is_animated: boolean;
+}
+
+export interface VideoMetadata {
+  path: string;
+  duration_secs: number | null;
+  width: number;
+  height: number;
+  codec: string | null;
+}
+
+export interface CopyResult {
+  mode: 'image' | 'uri';
+  label: string;
+}
+
+export interface ThumbCacheStats {
+  total_bytes: number;
+  file_count: number;
+  cache_dir: string;
+}
+
+export interface EcosystemStatus {
+  gallery_socket_path: string;
+  gallery_socket_active: boolean;
+  pc_hub_socket_path: string;
+  pc_hub_connected: boolean;
+}
+
+export interface MemoryHighlight {
+  id: string;
+  title: string;
+  subtitle: string;
+  count: number;
+  cover_path: string | null;
+  paths: string[];
+}
+
+export interface PixelDropPayload {
+  path: string;
+  name: string;
+  kind: MediaKind;
+}
+
+export type CropPreset = 'free' | '1:1' | '16:9' | '9:16';
+
+export interface EditParams {
+  path: string;
+  crop_preset: CropPreset;
+  crop_x?: number;
+  crop_y?: number;
+  crop_w?: number;
+  crop_h?: number;
+  rotate_deg: number;
+  flip_h: boolean;
+  flip_v: boolean;
+  strip_exif: boolean;
+}
+
+export interface EditEstimate {
+  orig_width: number;
+  orig_height: number;
+  orig_bytes: number;
+  new_width: number;
+  new_height: number;
+  est_bytes: number;
+}
+
+export interface EditSaveResult {
+  saved_path: string;
+  width: number;
+  height: number;
+  size_bytes: number;
 }
 
 export interface FolderSummary {
@@ -102,6 +201,7 @@ export interface ScanResult {
   items: MediaItem[];
   folders: FolderSummary[];
   phone_recents_count: number;
+  videos_count: number;
 }
 
 export interface DuplicateItem {
@@ -143,12 +243,32 @@ function thumbOrigin(): string {
   return isWindows ? 'http://thumb.localhost' : 'thumb://localhost';
 }
 
+function mediaOrigin(): string {
+  const isWindows =
+    typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent);
+  return isWindows ? 'http://media.localhost' : 'media://localhost';
+}
+
 export function thumbUrl(path: string, tier: 'normal' | 'large' = 'large'): string {
   return `${thumbOrigin()}/?path=${encodeURIComponent(path)}&tier=${tier}`;
 }
 
 export function fullImageUrl(path: string): string {
   return `${thumbOrigin()}/?path=${encodeURIComponent(path)}&full=1`;
+}
+
+export function mediaUrl(path: string): string {
+  return `${mediaOrigin()}/?path=${encodeURIComponent(path)}`;
+}
+
+export function formatDuration(secs: number | null | undefined): string {
+  if (secs == null || !Number.isFinite(secs) || secs < 0) return '';
+  const total = Math.floor(secs);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  return `${m}:${String(s).padStart(2, '0')}`;
 }
 
 export function formatBytes(bytes: number): string {

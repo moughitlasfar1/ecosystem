@@ -848,6 +848,96 @@ pub fn find_serial_for_target(target: DeviceTarget) -> Option<String> {
     }
 }
 
+fn ensure_tv_adb_serial_blocking() -> Option<String> {
+    if let Some(serial) = find_serial_for_target(DeviceTarget::Tv) {
+        return Some(serial);
+    }
+    for host in snapshot_known_adb_hosts() {
+        if try_adb_connect_blocking(&host) {
+            let next = query_adb_devices_blocking();
+            let found = next
+                .iter()
+                .find(|d| d.target == "tv" && d.model.to_lowercase().contains("tv"))
+                .or_else(|| next.iter().find(|d| d.target == "tv"))
+                .map(|d| d.serial.clone());
+            if let Some(cache) = CACHED_DEVICES.get() {
+                if let Ok(mut guard) = cache.write() {
+                    *guard = next;
+                }
+            }
+            return found.or(Some(host));
+        }
+    }
+    None
+}
+
+pub fn launch_ecosystem_on_tv_blocking() -> Result<String, String> {
+    let serial = ensure_tv_adb_serial_blocking()
+        .ok_or_else(|| "No reachable Android TV ADB endpoint found.".to_string())?;
+    let output = Command::new("adb")
+        .args([
+            "-s",
+            &serial,
+            "shell",
+            "am",
+            "start",
+            "-n",
+            "com.ecosystem.client/.MainActivity",
+        ])
+        .output()
+        .map_err(|e| format!("Failed to run adb am start: {}", e))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("adb am start failed: {}", stderr.trim()));
+    }
+    Ok(serial)
+}
+
+pub fn launch_ecosystem_pair_on_tv_blocking(
+    pc_ip: &str,
+    ws_port: u16,
+    pin: &str,
+) -> Result<String, String> {
+    if pc_ip.parse::<Ipv4Addr>().is_err() {
+        return Err(format!("Invalid PC IPv4 address for TV pairing: {}", pc_ip));
+    }
+    if ws_port == 0 {
+        return Err("Invalid WebSocket port for TV pairing.".to_string());
+    }
+    if pin.len() != 6 || !pin.chars().all(|c| c.is_ascii_digit()) {
+        return Err("Pairing PIN must be 6 ASCII digits.".to_string());
+    }
+    let serial = ensure_tv_adb_serial_blocking()
+        .ok_or_else(|| "No reachable Android TV ADB endpoint found.".to_string())?;
+    let port_str = ws_port.to_string();
+    let output = Command::new("adb")
+        .args([
+            "-s",
+            &serial,
+            "shell",
+            "am",
+            "start",
+            "-n",
+            "com.ecosystem.client/.MainActivity",
+            "--es",
+            "ecosystem_pair_host",
+            pc_ip,
+            "--ei",
+            "ecosystem_pair_port",
+            &port_str,
+            "--es",
+            "ecosystem_pair_pin",
+            pin,
+        ])
+        .output()
+        .map_err(|e| format!("Failed to run adb pair launch: {}", e))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("adb pair launch failed: {}", stderr.trim()));
+    }
+    Ok(serial)
+}
+
 static DEX_TMP_PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
 static TCP_FAST_INPUT_CHILDREN: OnceLock<Mutex<HashMap<String, Child>>> = OnceLock::new();
 static TCP_DEPLOY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();

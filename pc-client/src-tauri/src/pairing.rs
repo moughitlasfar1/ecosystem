@@ -290,6 +290,7 @@ pub struct PairingManager {
     pin_state: Mutex<PinState>,
     trusted_peers: Mutex<HashMap<String, PairedPeer>>,
     pending_pairs: Mutex<HashMap<String, PendingPairEntry>>,
+    adb_auto_approve_pin: Mutex<Option<(String, Instant)>>,
     require_confirmation: std::sync::atomic::AtomicBool,
     store_path: PathBuf,
 }
@@ -448,6 +449,7 @@ impl PairingManager {
             }),
             trusted_peers: Mutex::new(loaded),
             pending_pairs: Mutex::new(HashMap::new()),
+            adb_auto_approve_pin: Mutex::new(None),
             require_confirmation: std::sync::atomic::AtomicBool::new(true),
             store_path,
         }
@@ -789,6 +791,33 @@ impl PairingManager {
         pin_state.global_failed = 0;
 
         Ok(fingerprint)
+    }
+
+    pub fn arm_one_shot_tv_auto_approve(&self, pin: &str) {
+        if let Ok(mut guard) = self.adb_auto_approve_pin.lock() {
+            *guard = Some((pin.to_string(), Instant::now() + Duration::from_secs(30)));
+        }
+    }
+
+    pub fn consume_one_shot_tv_auto_approve(&self, pin: &str, device_type: &str) -> bool {
+        if !device_type.eq_ignore_ascii_case("tv") {
+            return false;
+        }
+        let Ok(mut guard) = self.adb_auto_approve_pin.lock() else {
+            return false;
+        };
+        let Some((expected_pin, expires_at)) = guard.as_ref() else {
+            return false;
+        };
+        if Instant::now() > *expires_at {
+            *guard = None;
+            return false;
+        }
+        if constant_time_str_eq(pin, expected_pin) {
+            *guard = None;
+            return true;
+        }
+        false
     }
 
     pub fn request_user_approval(
@@ -1164,5 +1193,31 @@ mod tests {
         assert!(everything.quick_actions);
 
         assert!(PeerPermissions::from_preset("unknown").is_none());
+    }
+
+    #[test]
+    fn one_shot_tv_auto_approve_enforces_type_pin_expiry_and_single_use() {
+        let dir = std::env::temp_dir().join(format!("eco-pair-test-{}", uuid::Uuid::new_v4()));
+        let mgr = PairingManager::new_in_dir(dir.clone());
+
+        mgr.arm_one_shot_tv_auto_approve("123456");
+        // Non-TV rejected and does not consume the slot
+        assert!(!mgr.consume_one_shot_tv_auto_approve("123456", "phone"));
+        // Wrong PIN rejected and does not consume the slot
+        assert!(!mgr.consume_one_shot_tv_auto_approve("000000", "tv"));
+        // Correct TV + PIN succeeds once
+        assert!(mgr.consume_one_shot_tv_auto_approve("123456", "tv"));
+        // Second use fails (consumed)
+        assert!(!mgr.consume_one_shot_tv_auto_approve("123456", "tv"));
+
+        // Expired entry rejected and cleared
+        if let Ok(mut guard) = mgr.adb_auto_approve_pin.lock() {
+            *guard = Some((
+                "654321".to_string(),
+                Instant::now() - Duration::from_secs(1),
+            ));
+        }
+        assert!(!mgr.consume_one_shot_tv_auto_approve("654321", "tv"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

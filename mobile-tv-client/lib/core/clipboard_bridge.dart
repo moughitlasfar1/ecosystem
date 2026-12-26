@@ -22,6 +22,8 @@ class PlatformBridge {
       StreamController<Map<String, dynamic>>.broadcast();
   final StreamController<Map<String, dynamic>> _nativeControlActionController =
       StreamController<Map<String, dynamic>>.broadcast();
+  final StreamController<Map<String, dynamic>> _pairHubController =
+      StreamController<Map<String, dynamic>>.broadcast();
 
   Stream<EcosystemMessage> get localPeerMessages => _localPeerMsgController.stream;
   Stream<List<String>> get sharedFilesStream => _sharedFilesController.stream;
@@ -32,6 +34,7 @@ class PlatformBridge {
   Stream<Map<String, dynamic>> get voiceEventStream => _voiceEventController.stream;
   Stream<Map<String, dynamic>> get nativeControlActionStream =>
       _nativeControlActionController.stream;
+  Stream<Map<String, dynamic>> get pairHubStream => _pairHubController.stream;
 
   PlatformBridge() {
     _channel.setMethodCallHandler((call) async {
@@ -91,6 +94,12 @@ class PlatformBridge {
         if (raw != null && !_nativeControlActionController.isClosed) {
           final map = raw.map((k, v) => MapEntry(k.toString(), v));
           _nativeControlActionController.add(map);
+        }
+      } else if (call.method == 'onPairHubIntent') {
+        final raw = call.arguments as Map?;
+        if (raw != null && !_pairHubController.isClosed) {
+          final map = raw.map((k, v) => MapEntry(k.toString(), v));
+          _pairHubController.add(map);
         }
       }
     });
@@ -580,6 +589,15 @@ class PlatformBridge {
     }
   }
 
+  Future<Map<String, dynamic>?> consumePendingPairHub() async {
+    try {
+      final raw = await _channel.invokeMethod<Map>('consumePendingPairHub');
+      return raw == null ? null : Map<String, dynamic>.from(raw);
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<Map<String, dynamic>?> getAutomationSettings() async {
     try {
       final raw = await _channel.invokeMethod<Map>('getAutomationSettings');
@@ -741,5 +759,6 @@ class PlatformBridge {
     await _launchActionController.close();
     await _voiceEventController.close();
     await _nativeControlActionController.close();
+    await _pairHubController.close();
   }
 }

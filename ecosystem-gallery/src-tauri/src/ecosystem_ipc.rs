@@ -20,6 +20,27 @@ pub struct PcThemeState {
     pub preset_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct EcosystemStatus {
+    pub gallery_socket_path: String,
+    pub gallery_socket_active: bool,
+    pub pc_hub_socket_path: String,
+    pub pc_hub_connected: bool,
+}
+
+pub fn check_ecosystem_status() -> EcosystemStatus {
+    let gal_sock = gallery_socket_path();
+    let gal_active = gal_sock.exists() && UnixStream::connect(&gal_sock).is_ok();
+    let pc_sock = pc_ipc_socket_path();
+    let pc_connected = pc_sock.exists() && UnixStream::connect(&pc_sock).is_ok();
+    EcosystemStatus {
+        gallery_socket_path: gal_sock.to_string_lossy().to_string(),
+        gallery_socket_active: gal_active,
+        pc_hub_socket_path: pc_sock.to_string_lossy().to_string(),
+        pc_hub_connected: pc_connected,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GalleryIpcRequest {
     Ping,
@@ -131,13 +152,17 @@ pub fn start_gallery_ipc_server(
 }
 
 fn send_pc_ipc_command(cmd: &str) -> Result<String, String> {
+    send_pc_ipc_command_with_timeout(cmd, Duration::from_secs(3))
+}
+
+fn send_pc_ipc_command_with_timeout(cmd: &str, read_timeout: Duration) -> Result<String, String> {
     let sock: PathBuf = pc_ipc_socket_path();
     if !sock.exists() {
         return Err("Ecosystem PC Hub is not running.".to_string());
     }
     let mut stream = UnixStream::connect(&sock)
         .map_err(|e| format!("Cannot connect to PC Hub IPC ({}): {}", sock.display(), e))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_read_timeout(Some(read_timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     stream
         .write_all(format!("{}\n", cmd).as_bytes())
@@ -151,12 +176,69 @@ fn send_pc_ipc_command(cmd: &str) -> Result<String, String> {
     Ok(reply.trim().to_string())
 }
 
+pub fn parse_pc_ipc_cast_reply(reply: &str) -> Result<String, String> {
+    let trimmed = reply.trim();
+    if trimmed.is_empty() {
+        return Err("Ecosystem PC Hub returned an empty response.".to_string());
+    }
+    if let Some(err) = trimmed.strip_prefix("error:") {
+        let msg = err.trim();
+        return Err(if msg.is_empty() {
+            "Ecosystem PC Hub failed to cast to TV.".to_string()
+        } else {
+            msg.to_string()
+        });
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Ok(trimmed.to_string());
+    }
+    Err(format!("Unexpected PC Hub cast reply: {}", trimmed))
+}
+
+pub fn check_tv_connected_via_pc_hub() -> Result<bool, String> {
+    let raw = send_pc_ipc_command("tv_status")?;
+    if raw == "ok" || raw.is_empty() {
+        return Err(
+            "Running Ecosystem PC Hub is outdated and cannot confirm TV connection. Rebuild/restart ecosystem-pc and open the Ecosystem app on your TV."
+                .to_string(),
+        );
+    }
+    if let Some(err) = raw.strip_prefix("error:") {
+        return Err(err.trim().to_string());
+    }
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|_| format!("Unexpected TV status reply from PC Hub: {}", raw))?;
+    Ok(val
+        .get("tv_connected")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false))
+}
+
 pub fn cast_image_via_pc_hub(path: &str) -> Result<String, String> {
-    send_pc_ipc_command(&format!("cast_image:{}", path))
+    // Quick protocol check so legacy PC Hub binaries fail loudly, while letting
+    // `cast_image:` wake and auto-pair the TV via ADB even when `tv_connected` is false.
+    let _ = check_tv_connected_via_pc_hub()?;
+    let reply = send_pc_ipc_command_with_timeout(
+        &format!("cast_image:{}", path),
+        Duration::from_secs(10),
+    )?;
+    parse_pc_ipc_cast_reply(&reply)
 }
 
 pub fn copy_image_via_pc_hub(path: &str) -> Result<String, String> {
-    send_pc_ipc_command(&format!("copy_image:{}", path))
+    let reply = send_pc_ipc_command(&format!("copy_image:{}", path))?;
+    if let Some(err) = reply.strip_prefix("error:") {
+        return Err(err.trim().to_string());
+    }
+    Ok(reply)
+}
+
+pub fn stop_tv_cast_via_pc_hub() -> Result<String, String> {
+    let reply = send_pc_ipc_command("cast_stop")?;
+    if let Some(err) = reply.strip_prefix("error:") {
+        return Err(err.trim().to_string());
+    }
+    Ok(reply)
 }
 
 pub fn fetch_theme_from_pc_hub() -> Option<PcThemeState> {
@@ -191,5 +273,16 @@ mod tests {
             Some(GalleryIpcRequest::SetTheme("{\"mode\":\"dark\"}".to_string()))
         );
         assert_eq!(parse_gallery_ipc_request("bogus"), None);
+    }
+
+    #[test]
+    fn parses_pc_hub_cast_replies_loudly() {
+        assert_eq!(
+            parse_pc_ipc_cast_reply("http://192.168.1.10:8901/media/tok"),
+            Ok("http://192.168.1.10:8901/media/tok".to_string())
+        );
+        assert!(parse_pc_ipc_cast_reply("error: No Android TV connected").is_err());
+        assert!(parse_pc_ipc_cast_reply("").is_err());
+        assert!(parse_pc_ipc_cast_reply("ok").is_err());
     }
 }

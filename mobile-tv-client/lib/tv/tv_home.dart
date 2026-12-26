@@ -14,6 +14,7 @@ import '../core/theme_manager.dart';
 import '../core/ui_tokens.dart';
 import '../core/ws_client.dart';
 import '../mobile/widgets/setup_checklist_card.dart';
+import 'image_slideshow_screen.dart';
 import 'media_receiver_screen.dart';
 
 /// Minimal 10-foot Android Smart TV UI:
@@ -83,6 +84,10 @@ class _TvHomeScreenState extends State<TvHomeScreen>
   StreamSubscription? _localPeerSub;
   StreamSubscription? _peersSub;
   StreamSubscription? _connSub;
+  StreamSubscription? _pairHubSub;
+  ImageSlideshowController? _imageSlideshowController;
+  bool _imageSlideshowOpen = false;
+  int _imageSlideRev = 0;
 
   @override
   void initState() {
@@ -98,7 +103,37 @@ class _TvHomeScreenState extends State<TvHomeScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       unawaited(_refreshTvPermissions());
+      if (!_connected) {
+        if (_hub != null) {
+          _wsClient.forceReconnect();
+        } else {
+          unawaited(() async {
+            final saved = await widget.platformBridge.getSavedPeer(role: 'pc');
+            if (saved != null && mounted && !_connected) {
+              await _linkToHub(saved);
+            }
+          }());
+        }
+      }
     }
+  }
+
+  Future<void> _handlePairHubIntent(Map<String, dynamic> payload) async {
+    final host = (payload['host'] as String?)?.trim() ?? '';
+    final port = (payload['port'] as num?)?.toInt() ?? 8900;
+    final pin = (payload['pin'] as String?)?.trim();
+    if (host.isEmpty || port < 1 || port > 65535 || !mounted) return;
+    await _linkToHub(
+      DiscoveredPeer(
+        deviceId: '$host:$port',
+        name: 'PC ($host)',
+        deviceType: 'pc',
+        host: host,
+        port: port,
+        fingerprint: 'adb-pair',
+      ),
+      pin: (pin != null && pin.length == 6) ? pin : null,
+    );
   }
 
   Future<void> _refreshTvPermissions() async {
@@ -162,14 +197,20 @@ class _TvHomeScreenState extends State<TvHomeScreen>
         if (!ok) _authenticated = false;
       });
     });
+    _pairHubSub = widget.platformBridge.pairHubStream.listen(_handlePairHubIntent);
 
-    final saved = await widget.platformBridge.getSavedPeer(role: 'pc');
-    if (saved != null && mounted) {
-      await _linkToHub(saved);
-    } else if (!_autoEnabledUnpairedPairing) {
-      _autoEnabledUnpairedPairing = true;
-      await widget.platformBridge.enableLocalPairing();
-      await _refreshLocalServerInfo();
+    final pendingPair = await widget.platformBridge.consumePendingPairHub();
+    if (pendingPair != null && mounted) {
+      await _handlePairHubIntent(pendingPair);
+    } else {
+      final saved = await widget.platformBridge.getSavedPeer(role: 'pc');
+      if (saved != null && mounted) {
+        await _linkToHub(saved);
+      } else if (!_autoEnabledUnpairedPairing) {
+        _autoEnabledUnpairedPairing = true;
+        await widget.platformBridge.enableLocalPairing();
+        await _refreshLocalServerInfo();
+      }
     }
 
     _peersSub = _discovery.peersStream.listen((peers) async {
@@ -378,6 +419,14 @@ class _TvHomeScreenState extends State<TvHomeScreen>
       }
     } else if (msg.type == 'auth_result') {
       final ok = msg.fields['authenticated'] == true;
+      if (ok && _hub != null) {
+        await widget.platformBridge.configureBackgroundLink(
+          peer: _hub!,
+          deviceId: _deviceId,
+          privateSeedB64: _privateSeed,
+          role: 'pc',
+        );
+      }
       if (mounted) {
         setState(() => _authenticated = ok);
         await _refreshLocalServerInfo();
@@ -392,10 +441,24 @@ class _TvHomeScreenState extends State<TvHomeScreen>
         if (rawSync is Map) {
           await _applyTvTrustCirclePayload(Map<String, dynamic>.from(rawSync));
         }
+        if (_hub != null) {
+          await widget.platformBridge.configureBackgroundLink(
+            peer: _hub!,
+            deviceId: _deviceId,
+            privateSeedB64: _privateSeed,
+            role: 'pc',
+          );
+        }
         if (mounted) {
           setState(() => _authenticated = true);
           await _refreshLocalServerInfo();
         }
+      } else if (!accepted && mounted) {
+        final reason = (msg.fields['reason'] as String?) ??
+            'Pairing rejected by PC Hub';
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(reason)),
+        );
       }
     } else if (msg.type == 'trust_circle_sync') {
       await _applyTvTrustCirclePayload(Map<String, dynamic>.from(msg.fields));
@@ -414,23 +477,64 @@ class _TvHomeScreenState extends State<TvHomeScreen>
       }
     } else if (msg.type == 'cast_intent') {
       final url = msg.fields['url'] as String?;
-      final title = (msg.fields['title'] as String?) ?? 'LAN Media Stream';
+      final mediaType = (msg.fields['media_type'] as String?) ?? 'video';
+      final title = (msg.fields['title'] as String?) ??
+          (mediaType == 'image' ? 'Image Cast' : 'LAN Media Stream');
       final action = msg.fields['action'] as String?;
       final encToken = msg.fields['encrypted_token'] as String?;
+      if (action == 'stop') {
+        _imageSlideshowController?.requestStop();
+        return;
+      }
       if (url != null && action == 'play' && mounted) {
         setState(() => _lastCastTitle = title);
-        Navigator.of(context).push(
-          MaterialPageRoute(
-            builder: (_) => MediaReceiverScreen(
-              streamUrl: url,
-              title: title,
-              encryptedToken: encToken,
-              pcWsUri: _hub?.wsUri,
-              deviceId: _deviceId,
-              pairing: _pairing,
+        if (mediaType == 'image') {
+          final nextSlide = ImageSlideData(
+            streamUrl: url,
+            title: title,
+            encryptedToken: encToken,
+            revision: ++_imageSlideRev,
+          );
+          if (_imageSlideshowOpen && _imageSlideshowController != null) {
+            _imageSlideshowController!.updateSlide(nextSlide);
+          } else {
+            final ctrl = ImageSlideshowController(nextSlide);
+            _imageSlideshowController = ctrl;
+            _imageSlideshowOpen = true;
+            Navigator.of(context)
+                .push(
+                  MaterialPageRoute(
+                    builder: (_) => ImageSlideshowScreen(
+                      controller: ctrl,
+                      pcWsUri: _hub?.wsUri,
+                      deviceId: _deviceId,
+                      pairing: _pairing,
+                    ),
+                  ),
+                )
+                .whenComplete(() {
+                  if (identical(_imageSlideshowController, ctrl)) {
+                    _imageSlideshowOpen = false;
+                    _imageSlideshowController = null;
+                  }
+                  ctrl.dispose();
+                });
+          }
+        } else {
+          _imageSlideshowController?.requestStop();
+          Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) => MediaReceiverScreen(
+                streamUrl: url,
+                title: title,
+                encryptedToken: encToken,
+                pcWsUri: _hub?.wsUri,
+                deviceId: _deviceId,
+                pairing: _pairing,
+              ),
             ),
-          ),
-        );
+          );
+        }
       }
     } else if (msg.type == 'find_device') {
       final action = (msg.fields['action'] as String?) ?? '';
@@ -616,11 +720,13 @@ class _TvHomeScreenState extends State<TvHomeScreen>
     _localPeerSub?.cancel();
     _peersSub?.cancel();
     _connSub?.cancel();
+    _pairHubSub?.cancel();
     for (final node in _controlNodes) {
       node.dispose();
     }
     _discovery.dispose();
     _wsClient.dispose();
+    _imageSlideshowController?.requestStop();
     super.dispose();
   }
 
@@ -632,7 +738,7 @@ class _TvHomeScreenState extends State<TvHomeScreen>
     final isLinked = _linkGrace.displayConnected;
     final isPaired = rawLinked || _hub != null;
     final allTvStepsComplete =
-        isPaired && _tvNotifAccessEnabled && _tvAccessibilityEnabled;
+        _authenticated && _tvNotifAccessEnabled && _tvAccessibilityEnabled;
     final showSetupOverlay = shouldShowTvChecklist(
       isPaired: isPaired,
       notifAccessEnabled: _tvNotifAccessEnabled,
@@ -878,6 +984,7 @@ class _TvHomeScreenState extends State<TvHomeScreen>
             Positioned.fill(
               child: TvSetupChecklistOverlay(
                 isPaired: isPaired,
+                isPcPaired: _authenticated,
                 notifAccessEnabled: _tvNotifAccessEnabled,
                 accessibilityEnabled: _tvAccessibilityEnabled,
                 pinDisplay: _formatPin(_localPin),

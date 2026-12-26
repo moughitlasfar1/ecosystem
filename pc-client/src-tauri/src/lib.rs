@@ -258,11 +258,124 @@ fn approve_pending_pair(
     ctx.pairing.resolve_pending_pair(&device_id, approved, perms)
 }
 
+pub(crate) fn has_tv_connected_internal(app: &tauri::AppHandle) -> bool {
+    let ctx = app.state::<AppContext>();
+    has_connected_ws_peer(&ctx, "tv")
+}
+
+fn resolve_lan_ipv4() -> Result<String, String> {
+    let ip = local_ip_address::local_ip()
+        .map_err(|e| format!("Could not determine PC LAN IP address: {}", e))?;
+    match ip {
+        std::net::IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => {
+            Ok(v4.to_string())
+        }
+        other => Err(format!(
+            "PC LAN IP is not a reachable IPv4 address: {}",
+            other
+        )),
+    }
+}
+
+pub(crate) async fn ensure_tv_connected_internal(
+    app: &tauri::AppHandle,
+    auto_pair_if_unpaired: bool,
+) -> Result<(), String> {
+    let ctx = app.state::<AppContext>();
+    if has_connected_ws_peer(&ctx, "tv") {
+        return Ok(());
+    }
+    let has_paired_tv = ctx
+        .pairing
+        .list_peers()
+        .iter()
+        .any(|p| p.device_type.eq_ignore_ascii_case("tv"));
+
+    let launch_res = if has_paired_tv || !auto_pair_if_unpaired {
+        tokio::task::spawn_blocking(tv_adb_bridge::launch_ecosystem_on_tv_blocking)
+            .await
+            .map_err(|e| format!("TV wake task failed: {}", e))?
+    } else {
+        let ip = resolve_lan_ipv4()?;
+        let pin = ctx.pairing.enable_pairing_mode(DEFAULT_PAIRING_WINDOW_SECS);
+        ctx.pairing.arm_one_shot_tv_auto_approve(&pin);
+        tokio::task::spawn_blocking(move || {
+            tv_adb_bridge::launch_ecosystem_pair_on_tv_blocking(&ip, WS_PORT, &pin)
+        })
+        .await
+        .map_err(|e| format!("TV ADB pair task failed: {}", e))?
+    };
+
+    let serial = launch_res.map_err(|e| {
+        format!(
+            "Android TV is not connected to Ecosystem PC Hub and ADB auto-wake failed ({}). Open the Ecosystem app on your TV.",
+            e
+        )
+    })?;
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(6000);
+    while tokio::time::Instant::now() < deadline {
+        if has_connected_ws_peer(&ctx, "tv") {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+
+    Err(format!(
+        "Launched Ecosystem on Android TV ({}), but it did not connect to PC Hub within 6s. Click 'Pair Smart TV' in Ecosystem PC Hub.",
+        serial
+    ))
+}
+
+#[tauri::command]
+async fn pair_smart_tv_adb(app: tauri::AppHandle) -> Result<String, String> {
+    let ctx = app.state::<AppContext>();
+    let ip = resolve_lan_ipv4()?;
+    let pin = ctx.pairing.enable_pairing_mode(DEFAULT_PAIRING_WINDOW_SECS);
+    ctx.pairing.arm_one_shot_tv_auto_approve(&pin);
+    let serial = tokio::task::spawn_blocking(move || {
+        tv_adb_bridge::launch_ecosystem_pair_on_tv_blocking(&ip, WS_PORT, &pin)
+    })
+    .await
+    .map_err(|e| format!("TV ADB pair task failed: {}", e))??;
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(6500);
+    while tokio::time::Instant::now() < deadline {
+        if has_connected_ws_peer(&ctx, "tv") {
+            return Ok("Smart TV paired and connected!".to_string());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+
+    Err(format!(
+        "Sent pairing intent to TV ({}), but it did not connect within 6.5s. Make sure Ecosystem TV is updated and open.",
+        serial
+    ))
+}
+
+pub(crate) async fn cast_image_internal_async(
+    app: &tauri::AppHandle,
+    file_path: String,
+) -> Result<String, String> {
+    let path = PathBuf::from(&file_path);
+    if !path.is_file() {
+        return Err(format!("File does not exist: {}", file_path));
+    }
+    ensure_tv_connected_internal(app, true).await?;
+    cast_image_internal(app, file_path)
+}
+
 pub(crate) fn cast_image_internal(app: &tauri::AppHandle, file_path: String) -> Result<String, String> {
     let ctx = app.state::<AppContext>();
     let path = PathBuf::from(&file_path);
     if !path.is_file() {
         return Err(format!("File does not exist: {}", file_path));
+    }
+    if !has_connected_ws_peer(&ctx, "tv") {
+        return Err(
+            "No Android TV connected to Ecosystem PC Hub. Open the Ecosystem app on your TV and ensure it is connected."
+                .to_string(),
+        );
     }
     let token = ctx.media_registry.register_cast(path.clone(), None, None);
     let ip = local_ip_address::local_ip()
@@ -286,8 +399,29 @@ pub(crate) fn cast_image_internal(app: &tauri::AppHandle, file_path: String) -> 
         },
     );
     let json = serde_json::to_string(&envelope).map_err(|e| e.to_string())?;
-    let _ = ctx.outbound_tx.send(json);
+    ctx.outbound_tx
+        .send(json)
+        .map_err(|_| "No active WebSocket listener to deliver cast to TV.".to_string())?;
     Ok(stream_url)
+}
+
+pub(crate) fn cast_stop_internal(app: &tauri::AppHandle) -> Result<(), String> {
+    let ctx = app.state::<AppContext>();
+    let envelope = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::CastIntent {
+            url: "ecosystem://stop".to_string(),
+            media_type: "image".to_string(),
+            action: "stop".to_string(),
+            title: None,
+            position_ms: None,
+            encrypted_token: None,
+            ws_port: Some(WS_PORT),
+        },
+    );
+    let json = serde_json::to_string(&envelope).map_err(|e| e.to_string())?;
+    let _ = ctx.outbound_tx.send(json);
+    Ok(())
 }
 
 pub(crate) fn copy_image_internal(app: &tauri::AppHandle, file_path: String) -> Result<(), String> {
@@ -2796,6 +2930,7 @@ pub fn run() {
             disable_pairing_mode,
             rotate_pairing_pin,
             approve_pending_pair,
+            pair_smart_tv_adb,
             resolve_transfer_prompt,
             cancel_transfer,
             clear_finished_transfers,
