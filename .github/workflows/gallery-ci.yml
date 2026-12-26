@@ -1,0 +1,68 @@
+name: Ecosystem Gallery CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ecosystem-gallery/**"
+      - ".github/workflows/gallery-ci.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "ecosystem-gallery/**"
+      - ".github/workflows/gallery-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gallery-ci:
+    name: Ecosystem Gallery Checks (Typecheck, Build & Rust Tests)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            libssl-dev \
+            libgtk-3-dev \
+            libdbus-1-dev \
+            build-essential \
+            pkg-config
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ecosystem-gallery/package-lock.json
+
+      - name: Install frontend deps, typecheck, verify zero blur & build
+        working-directory: ecosystem-gallery
+        run: |
+          npm ci
+          if grep -rn "backdrop-filter" src/; then
+            echo "ERROR: backdrop-filter is forbidden in ecosystem-gallery/src/"
+            exit 1
+          fi
+          npx tsc --noEmit
+          npm run build
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ecosystem-gallery/src-tauri
+
+      - name: Run Ecosystem Gallery Rust unit tests
+        run: cargo test --manifest-path ecosystem-gallery/src-tauri/Cargo.toml

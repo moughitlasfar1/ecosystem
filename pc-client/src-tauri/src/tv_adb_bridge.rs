@@ -871,6 +871,32 @@ fn ensure_tv_adb_serial_blocking() -> Option<String> {
     None
 }
 
+pub fn is_ecosystem_foreground_on_tv_blocking() -> Option<bool> {
+    let serial = ensure_tv_adb_serial_blocking()?;
+    let output = Command::new("adb")
+        .args(["-s", &serial, "shell", "dumpsys", "window"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut saw_focus = false;
+    for line in stdout.lines() {
+        if line.contains("mCurrentFocus=") || line.contains("mFocusedApp=") {
+            saw_focus = true;
+            if line.contains("com.ecosystem.client") {
+                return Some(true);
+            }
+        }
+    }
+    if saw_focus {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 pub fn launch_ecosystem_on_tv_blocking() -> Result<String, String> {
     let serial = ensure_tv_adb_serial_blocking()
         .ok_or_else(|| "No reachable Android TV ADB endpoint found.".to_string())?;

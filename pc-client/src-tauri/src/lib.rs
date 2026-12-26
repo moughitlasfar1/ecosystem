@@ -283,6 +283,20 @@ pub(crate) async fn ensure_tv_connected_internal(
 ) -> Result<(), String> {
     let ctx = app.state::<AppContext>();
     if has_connected_ws_peer(&ctx, "tv") {
+        // Bring Ecosystem to the foreground if the TV's background WebSocket is alive
+        // while the user is on the Android TV launcher or another app (e.g. YouTube).
+        if matches!(
+            tokio::task::spawn_blocking(tv_adb_bridge::is_ecosystem_foreground_on_tv_blocking)
+                .await,
+            Ok(Some(false))
+        ) {
+            if tokio::task::spawn_blocking(tv_adb_bridge::launch_ecosystem_on_tv_blocking)
+                .await
+                .is_ok()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            }
+        }
         return Ok(());
     }
     let has_paired_tv = ctx

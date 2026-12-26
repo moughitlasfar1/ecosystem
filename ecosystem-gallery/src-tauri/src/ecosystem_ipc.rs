@@ -6,11 +6,40 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::Emitter;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as TokioBufReader};
 use tokio::net::UnixListener;
 
 use crate::config::{gallery_socket_path, pc_ipc_socket_path};
 use crate::google_photos::GooglePhotosManager;
+
+pub const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
+pub const IPC_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Reads a single newline-delimited IPC message capped at `max_bytes` with a timeout,
+/// preventing malformed or stalled local clients from exhausting memory or holding tasks open.
+pub async fn read_bounded_ipc_line<R>(
+    reader: R,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<String, &'static str>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut limited = TokioBufReader::new(reader.take((max_bytes + 1) as u64));
+    let mut line = String::new();
+    match tokio::time::timeout(timeout, limited.read_line(&mut line)).await {
+        Err(_) => Err("timeout"),
+        Ok(Err(_)) => Err("read_error"),
+        Ok(Ok(0)) => Err("eof"),
+        Ok(Ok(_)) => {
+            if line.len() > max_bytes {
+                Err("line_too_large")
+            } else {
+                Ok(line)
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PcThemeState {
@@ -110,11 +139,25 @@ pub fn start_gallery_ipc_server(
             let uploader_clone = Arc::clone(&uploader);
             tauri::async_runtime::spawn(async move {
                 let (reader_half, mut writer_half) = stream.into_split();
-                let mut reader = TokioBufReader::new(reader_half);
-                let mut line = String::new();
-                if reader.read_line(&mut line).await.is_err() {
-                    return;
-                }
+                let line = match read_bounded_ipc_line(
+                    reader_half,
+                    MAX_IPC_LINE_BYTES,
+                    IPC_IO_TIMEOUT,
+                )
+                .await
+                {
+                    Ok(l) => l,
+                    Err("line_too_large") => {
+                        let _ = tokio::time::timeout(
+                            IPC_IO_TIMEOUT,
+                            writer_half.write_all(b"{\"ok\":false,\"error\":\"line_too_large\"}\n"),
+                        )
+                        .await;
+                        let _ = tokio::time::timeout(IPC_IO_TIMEOUT, writer_half.flush()).await;
+                        return;
+                    }
+                    Err(_) => return,
+                };
                 let reply = match parse_gallery_ipc_request(&line) {
                     Some(GalleryIpcRequest::Ping) => r#"{"ok":true,"app":"ecosystem-gallery"}"#.to_string(),
                     Some(GalleryIpcRequest::GetUploadStatus) => {
@@ -143,9 +186,9 @@ pub fn start_gallery_ipc_server(
                     }
                     None => r#"{"ok":false,"error":"unknown_command"}"#.to_string(),
                 };
-                let _ = writer_half.write_all(reply.as_bytes()).await;
-                let _ = writer_half.write_all(b"\n").await;
-                let _ = writer_half.flush().await;
+                let _ = tokio::time::timeout(IPC_IO_TIMEOUT, writer_half.write_all(reply.as_bytes())).await;
+                let _ = tokio::time::timeout(IPC_IO_TIMEOUT, writer_half.write_all(b"\n")).await;
+                let _ = tokio::time::timeout(IPC_IO_TIMEOUT, writer_half.flush()).await;
             });
         }
     });
@@ -284,5 +327,34 @@ mod tests {
         assert!(parse_pc_ipc_cast_reply("error: No Android TV connected").is_err());
         assert!(parse_pc_ipc_cast_reply("").is_err());
         assert!(parse_pc_ipc_cast_reply("ok").is_err());
+    }
+
+    #[tokio::test]
+    async fn bounded_ipc_reader_accepts_normal_rejects_oversized_and_times_out() {
+        let ok = read_bounded_ipc_line(
+            &b"ping\n"[..],
+            MAX_IPC_LINE_BYTES,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(ok, Ok("ping\n".to_string()));
+
+        let big = vec![b'a'; MAX_IPC_LINE_BYTES + 128];
+        let err = read_bounded_ipc_line(
+            big.as_slice(),
+            MAX_IPC_LINE_BYTES,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(err, Err("line_too_large"));
+
+        let (mut _writer, reader) = tokio::io::duplex(64);
+        let timed_out = read_bounded_ipc_line(
+            reader,
+            MAX_IPC_LINE_BYTES,
+            Duration::from_millis(80),
+        )
+        .await;
+        assert_eq!(timed_out, Err("timeout"));
     }
 }

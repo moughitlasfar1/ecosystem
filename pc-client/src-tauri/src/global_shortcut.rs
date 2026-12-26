@@ -225,9 +225,41 @@ pub fn try_forward_to_running_instance(_action: LaunchAction) -> bool {
 }
 
 #[cfg(unix)]
+const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
+#[cfg(unix)]
+const IPC_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(unix)]
+async fn read_bounded_ipc_line<R>(
+    reader: R,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<String, &'static str>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    let mut limited = BufReader::new(reader.take((max_bytes + 1) as u64));
+    let mut line = String::new();
+    match tokio::time::timeout(timeout, limited.read_line(&mut line)).await {
+        Err(_) => Err("timeout"),
+        Ok(Err(_)) => Err("read_error"),
+        Ok(Ok(0)) => Err("eof"),
+        Ok(Ok(_)) => {
+            if line.len() > max_bytes {
+                Err("line_too_large")
+            } else {
+                Ok(line)
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
 pub fn start_ipc_listener(app: tauri::AppHandle) {
     use std::os::unix::fs::PermissionsExt;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::AsyncWriteExt;
     use tokio::net::UnixListener;
 
     tauri::async_runtime::spawn(async move {
@@ -261,61 +293,76 @@ pub fn start_ipc_listener(app: tauri::AppHandle) {
             let app_clone = app.clone();
             tauri::async_runtime::spawn(async move {
                 let (reader_half, mut writer_half) = stream.into_split();
-                let mut reader = BufReader::new(reader_half);
-                let mut line = String::new();
-                if reader.read_line(&mut line).await.is_ok() {
-                    let reply = match parse_ipc_command(&line) {
-                        Some(IpcCommand::TogglePopover) => {
-                            crate::toggle_main_popover_internal(&app_clone);
-                            "ok\n".to_string()
+                let line = match read_bounded_ipc_line(
+                    reader_half,
+                    MAX_IPC_LINE_BYTES,
+                    IPC_IO_TIMEOUT,
+                )
+                .await
+                {
+                    Ok(l) => l,
+                    Err("line_too_large") => {
+                        let _ = tokio::time::timeout(
+                            IPC_IO_TIMEOUT,
+                            writer_half.write_all(b"error:ipc_line_too_large\n"),
+                        )
+                        .await;
+                        let _ = tokio::time::timeout(IPC_IO_TIMEOUT, writer_half.flush()).await;
+                        return;
+                    }
+                    Err(_) => return,
+                };
+                let reply = match parse_ipc_command(&line) {
+                    Some(IpcCommand::TogglePopover) => {
+                        crate::toggle_main_popover_internal(&app_clone);
+                        "ok\n".to_string()
+                    }
+                    Some(IpcCommand::ToggleTvMouse) => {
+                        crate::toggle_tv_mouse_overlay_internal(&app_clone);
+                        "ok\n".to_string()
+                    }
+                    Some(IpcCommand::ToggleWidget) => {
+                        crate::toggle_desktop_widget_internal(&app_clone);
+                        "ok\n".to_string()
+                    }
+                    Some(IpcCommand::ShowMain) => {
+                        crate::show_main_window_internal(&app_clone);
+                        "ok\n".to_string()
+                    }
+                    Some(IpcCommand::CastImage(path)) => {
+                        match crate::cast_image_internal_async(&app_clone, path).await {
+                            Ok(url) => format!("{}\n", url),
+                            Err(err) => format!("error:{}\n", err),
                         }
-                        Some(IpcCommand::ToggleTvMouse) => {
-                            crate::toggle_tv_mouse_overlay_internal(&app_clone);
-                            "ok\n".to_string()
+                    }
+                    Some(IpcCommand::CastStop) => {
+                        match crate::cast_stop_internal(&app_clone) {
+                            Ok(()) => "ok\n".to_string(),
+                            Err(err) => format!("error:{}\n", err),
                         }
-                        Some(IpcCommand::ToggleWidget) => {
-                            crate::toggle_desktop_widget_internal(&app_clone);
-                            "ok\n".to_string()
+                    }
+                    Some(IpcCommand::CopyImage(path)) => {
+                        match crate::copy_image_internal(&app_clone, path) {
+                            Ok(()) => "ok\n".to_string(),
+                            Err(err) => format!("error:{}\n", err),
                         }
-                        Some(IpcCommand::ShowMain) => {
-                            crate::show_main_window_internal(&app_clone);
-                            "ok\n".to_string()
+                    }
+                    Some(IpcCommand::GetTheme) => {
+                        format!("{}\n", crate::get_theme_json_internal(&app_clone))
+                    }
+                    Some(IpcCommand::TvStatus) => {
+                        format!("{{\"tv_connected\":{}}}\n", crate::has_tv_connected_internal(&app_clone))
+                    }
+                    Some(IpcCommand::TvWake) => {
+                        match crate::ensure_tv_connected_internal(&app_clone, true).await {
+                            Ok(()) => "{\"tv_connected\":true}\n".to_string(),
+                            Err(err) => format!("error:{}\n", err),
                         }
-                        Some(IpcCommand::CastImage(path)) => {
-                            match crate::cast_image_internal_async(&app_clone, path).await {
-                                Ok(url) => format!("{}\n", url),
-                                Err(err) => format!("error:{}\n", err),
-                            }
-                        }
-                        Some(IpcCommand::CastStop) => {
-                            match crate::cast_stop_internal(&app_clone) {
-                                Ok(()) => "ok\n".to_string(),
-                                Err(err) => format!("error:{}\n", err),
-                            }
-                        }
-                        Some(IpcCommand::CopyImage(path)) => {
-                            match crate::copy_image_internal(&app_clone, path) {
-                                Ok(()) => "ok\n".to_string(),
-                                Err(err) => format!("error:{}\n", err),
-                            }
-                        }
-                        Some(IpcCommand::GetTheme) => {
-                            format!("{}\n", crate::get_theme_json_internal(&app_clone))
-                        }
-                        Some(IpcCommand::TvStatus) => {
-                            format!("{{\"tv_connected\":{}}}\n", crate::has_tv_connected_internal(&app_clone))
-                        }
-                        Some(IpcCommand::TvWake) => {
-                            match crate::ensure_tv_connected_internal(&app_clone, true).await {
-                                Ok(()) => "{\"tv_connected\":true}\n".to_string(),
-                                Err(err) => format!("error:{}\n", err),
-                            }
-                        }
-                        Some(IpcCommand::Ping) | None => "ok\n".to_string(),
-                    };
-                    let _ = writer_half.write_all(reply.as_bytes()).await;
-                    let _ = writer_half.flush().await;
-                }
+                    }
+                    Some(IpcCommand::Ping) | None => "ok\n".to_string(),
+                };
+                let _ = tokio::time::timeout(IPC_IO_TIMEOUT, writer_half.write_all(reply.as_bytes())).await;
+                let _ = tokio::time::timeout(IPC_IO_TIMEOUT, writer_half.flush()).await;
             });
         }
     });
@@ -791,5 +838,35 @@ mod tests {
         assert!(!parse_busctl_int_array_nonempty("ai 0"));
         assert!(parse_busctl_int_array_nonempty("ai 1 100663373"));
         assert!(!parse_busctl_int_array_nonempty(""));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bounded_ipc_reader_accepts_normal_rejects_oversized_and_times_out() {
+        let ok = read_bounded_ipc_line(
+            &b"tv_status\n"[..],
+            MAX_IPC_LINE_BYTES,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(ok, Ok("tv_status\n".to_string()));
+
+        let big = vec![b'x'; MAX_IPC_LINE_BYTES + 256];
+        let err = read_bounded_ipc_line(
+            big.as_slice(),
+            MAX_IPC_LINE_BYTES,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(err, Err("line_too_large"));
+
+        let (mut _writer, reader) = tokio::io::duplex(64);
+        let timed_out = read_bounded_ipc_line(
+            reader,
+            MAX_IPC_LINE_BYTES,
+            Duration::from_millis(80),
+        )
+        .await;
+        assert_eq!(timed_out, Err("timeout"));
     }
 }
