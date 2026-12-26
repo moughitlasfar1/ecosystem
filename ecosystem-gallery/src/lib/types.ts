@@ -80,6 +80,7 @@ export interface GalleryConfig {
   video_mute_default: boolean;
   video_loop: boolean;
   generate_video_thumbnails: boolean;
+  auto_open_heavy_videos_in_mpv: boolean;
   preferred_video_player: VideoPlayerPref;
   clipboard_copy_mode: ClipboardCopyMode;
   thumb_cache_limit_mb: number;
@@ -243,10 +244,10 @@ function thumbOrigin(): string {
   return isWindows ? 'http://thumb.localhost' : 'thumb://localhost';
 }
 
-function mediaOrigin(): string {
-  const isWindows =
-    typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent);
-  return isWindows ? 'http://media.localhost' : 'media://localhost';
+let mediaServerBase: string | null = null;
+
+export function setMediaServerBase(url: string): void {
+  mediaServerBase = url;
 }
 
 export function thumbUrl(path: string, tier: 'normal' | 'large' = 'large'): string {
@@ -258,7 +259,25 @@ export function fullImageUrl(path: string): string {
 }
 
 export function mediaUrl(path: string): string {
-  return `${mediaOrigin()}/?path=${encodeURIComponent(path)}`;
+  if (!mediaServerBase) return '';
+  return `${mediaServerBase}&path=${encodeURIComponent(path)}`;
+}
+
+export function isHeavyVideo(item: MediaItem): boolean {
+  if (item.kind !== 'video') return false;
+  const codec = (item.video_codec ?? '').toLowerCase();
+  if (
+    codec === 'av1' ||
+    codec === 'hevc' ||
+    codec === 'h265' ||
+    codec === 'hev1' ||
+    codec === 'hvc1'
+  ) {
+    return true;
+  }
+  const maxDim = Math.max(item.width || 0, item.height || 0);
+  const minDim = Math.min(item.width || 0, item.height || 0);
+  return maxDim > 1920 || minDim > 1080;
 }
 
 export function formatDuration(secs: number | null | undefined): string {

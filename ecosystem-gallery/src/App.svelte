@@ -6,6 +6,7 @@
   import { matchesFolderSearch, matchesMediaSearch } from './lib/search';
   import {
     folderBaseName,
+    setMediaServerBase,
     type AccentId,
     type ClipboardCopyMode,
     type CopyResult,
@@ -646,8 +647,12 @@
 
     (async () => {
       try {
-        const loaded = await invoke<GalleryConfig>('get_config');
+        const [loaded, streamBase] = await Promise.all([
+          invoke<GalleryConfig>('get_config'),
+          invoke<string>('get_media_server_url'),
+        ]);
         if (disposed) return;
+        if (streamBase) setMediaServerBase(streamBase);
         config = loaded;
         view = loaded.default_view ?? 'grid';
         applyTheme(loaded.theme_mode, loaded.accent_id, loaded.match_system_theme ?? false, autoAccentHex);

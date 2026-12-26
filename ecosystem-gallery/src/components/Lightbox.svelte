@@ -6,6 +6,7 @@
     formatDuration,
     formatLightboxDate,
     fullImageUrl,
+    isHeavyVideo,
     mediaUrl,
     thumbUrl,
     type CropPreset,
@@ -80,9 +81,25 @@
   let duration = $state(0);
   let videoError = $state<string | null>(null);
   let videoRetryKey = $state(0);
+  let forceInlineHeavy = $state(false);
+  let probeWaitDone = $state(false);
+  let autoLaunchedPath: string | null = null;
 
   let item = $derived(items[index]);
   let isVideo = $derived(item?.kind === 'video');
+  let heavyVideo = $derived(!!item && isHeavyVideo(item));
+  let awaitingHeavyProbe = $derived(
+    isVideo &&
+      config.auto_open_heavy_videos_in_mpv &&
+      !forceInlineHeavy &&
+      !heavyVideo &&
+      !probeWaitDone &&
+      !item?.video_codec &&
+      (item?.width ?? 0) === 0,
+  );
+  let useExternalHeavyView = $derived(
+    isVideo && config.auto_open_heavy_videos_in_mpv && !forceInlineHeavy && heavyVideo,
+  );
   let isRasterEditable = $derived(!!item && item.kind === 'image' && item.ext !== 'svg');
   let stamp = $derived(item ? formatLightboxDate(item.modified_at) : { date: '', time: '' });
   let playerLabel = $derived(
@@ -109,6 +126,9 @@
     showEdit = false;
     resetEditState();
     videoError = null;
+    forceInlineHeavy = false;
+    probeWaitDone = false;
+    autoLaunchedPath = null;
     currentTime = 0;
     duration = item?.duration_secs ?? 0;
     videoMuted = config.video_mute_default;
@@ -120,6 +140,23 @@
         onProbeVideo(item.path);
       }
     }
+  });
+
+  // Allow up to 800ms for ffprobe metadata so heavy videos open directly in mpv without stalling WebKitGTK
+  $effect(() => {
+    if (!awaitingHeavyProbe) return;
+    const t = setTimeout(() => {
+      probeWaitDone = true;
+    }, 800);
+    return () => clearTimeout(t);
+  });
+
+  // Automatically hand off heavy videos (AV1 / HEVC / >1080p) to the external player once per view
+  $effect(() => {
+    if (!useExternalHeavyView || !item) return;
+    if (autoLaunchedPath === item.path) return;
+    autoLaunchedPath = item.path;
+    onOpenExternal(item.path);
   });
 
   $effect(() => {
@@ -295,6 +332,11 @@
       return;
     }
     if (item.kind === 'video') {
+      if (useExternalHeavyView && (e.code === 'Space' || e.key === 'Enter') && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        onOpenExternal(item.path);
+        return;
+      }
       if (e.code === 'Space' && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         togglePlay();
@@ -443,6 +485,48 @@
                   Retry
                 </button>
               </div>
+            </div>
+          {:else if useExternalHeavyView}
+            <div class="video-viewport">
+              <img
+                class="heavy-poster"
+                src={thumbUrl(item.path, 'large')}
+                alt={item.name}
+                draggable="false"
+                onclick={() => onOpenExternal(item.path)}
+              />
+            </div>
+
+            <div class="heavy-bar">
+              <div class="heavy-meta">
+                <span class="heavy-badge">
+                  {[
+                    item.video_codec ? item.video_codec.toUpperCase() : 'VIDEO',
+                    item.width > 0 && item.height > 0 ? `${item.width}×${item.height}` : '',
+                    formatDuration(item.duration_secs ?? duration),
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </span>
+                <span class="heavy-hint">Opened smoothly in {playerLabel} (0 drops)</span>
+              </div>
+              <div class="heavy-actions">
+                <button class="pill-btn primary" onclick={() => onOpenExternal(item.path)}>
+                  Play in {playerLabel} (O)
+                </button>
+                <button class="pill-btn heavy-inline-btn" onclick={() => (forceInlineHeavy = true)}>
+                  Play inline anyway
+                </button>
+              </div>
+            </div>
+          {:else if awaitingHeavyProbe}
+            <div class="video-viewport">
+              <img
+                class="heavy-poster"
+                src={thumbUrl(item.path, 'large')}
+                alt={item.name}
+                draggable="false"
+              />
             </div>
           {:else}
             <div class="video-viewport">
@@ -894,6 +978,7 @@
     width: auto;
     height: auto;
     object-fit: contain;
+    transform: none;
     position: relative;
     z-index: 1;
     background: #000000;
@@ -991,6 +1076,72 @@
     display: flex;
     gap: 8px;
     margin-top: 6px;
+  }
+
+  .heavy-poster {
+    display: block;
+    max-width: 100%;
+    max-height: 100%;
+    width: auto;
+    height: auto;
+    object-fit: contain;
+    cursor: pointer;
+    border-radius: 6px;
+  }
+
+  .heavy-bar {
+    width: min(820px, 100%);
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 9px 14px;
+    border-radius: 999px;
+    border: 1px solid #2a2a33;
+    background: #141418;
+    color: #f5f5f8;
+  }
+
+  .heavy-meta {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .heavy-badge {
+    font-size: 11px;
+    font-weight: 800;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: #23232c;
+    color: #f5f5f8;
+    letter-spacing: 0.02em;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .heavy-hint {
+    font-size: 12px;
+    color: #a0a6b3;
+    white-space: nowrap;
+  }
+
+  .heavy-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .heavy-inline-btn {
+    background: #23232c;
+    border-color: #32323e;
+    color: #e5e7eb;
+  }
+
+  .heavy-inline-btn:hover {
+    background: #2e2e3a;
   }
 
   .info-card {

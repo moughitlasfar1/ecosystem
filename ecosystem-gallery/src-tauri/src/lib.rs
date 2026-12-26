@@ -39,6 +39,7 @@ pub struct GalleryAppState {
     pub uploader: Arc<GooglePhotosManager>,
     pub thumb_cache_dir: PathBuf,
     pub gen_video_thumbs: Arc<AtomicBool>,
+    pub media_stream_base_url: String,
     pub last_scan: Mutex<Option<ScanResult>>,
     pub _watcher: Mutex<Option<watcher::FolderWatcherHandle>>,
 }
@@ -46,6 +47,11 @@ pub struct GalleryAppState {
 #[tauri::command]
 fn get_config(state: State<'_, GalleryAppState>) -> GalleryConfig {
     state.config.lock().map(|c| c.clone()).unwrap_or_default()
+}
+
+#[tauri::command]
+fn get_media_server_url(state: State<'_, GalleryAppState>) -> String {
+    state.media_stream_base_url.clone()
 }
 
 #[tauri::command]
@@ -557,6 +563,10 @@ pub fn run() {
     let thumb_cache_for_proto = thumb_cache_dir.clone();
     let gen_video_for_proto = Arc::clone(&gen_video_thumbs);
 
+    let media_server = media_protocol::MediaHttpServer::start()
+        .expect("failed to start loopback media HTTP server");
+    let media_stream_base_url = media_server.base_stream_url();
+
     let state = GalleryAppState {
         config: Mutex::new(cfg),
         db,
@@ -564,6 +574,7 @@ pub fn run() {
         uploader,
         thumb_cache_dir,
         gen_video_thumbs,
+        media_stream_base_url,
         last_scan: Mutex::new(None),
         _watcher: Mutex::new(None),
     };
@@ -576,19 +587,6 @@ pub fn run() {
             let uri = req.uri().to_string();
             tauri::async_runtime::spawn_blocking(move || {
                 let resp = handle_thumb_protocol(&cache_dir, &uri, allow_video);
-                responder.respond(resp);
-            });
-        })
-        .register_asynchronous_uri_scheme_protocol("media", move |_ctx, req, responder| {
-            let method = req.method().as_str().to_string();
-            let uri = req.uri().to_string();
-            let range = req
-                .headers()
-                .get("range")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string());
-            tauri::async_runtime::spawn_blocking(move || {
-                let resp = media_protocol::handle_media_protocol(&method, &uri, range.as_deref());
                 responder.respond(resp);
             });
         })
@@ -612,6 +610,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_config,
+            get_media_server_url,
             save_gallery_config,
             scan_library,
             list_mounted_drives,

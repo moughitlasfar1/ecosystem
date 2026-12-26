@@ -1,23 +1,24 @@
+use rand::RngCore;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use tauri::http::Response;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 use url::Url;
 
 use crate::scanner;
 use crate::thumbnails::mime_for_path;
 
-/// 2 MiB default chunk for open-ended HTTP Range requests so WebKitGTK/GStreamer
-/// can seek instantly without buffering entire large videos into RAM.
-pub const MAX_RANGE_CHUNK: u64 = 2 * 1024 * 1024;
-const HARD_RANGE_CAP: u64 = 4 * 1024 * 1024;
-const FULL_RESPONSE_LIMIT: u64 = 8 * 1024 * 1024;
+const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+const MAX_HEADER_BYTES: usize = 16 * 1024;
 
-/// Parses an HTTP `Range` header of the form `bytes=start-end`, `bytes=start-`, or `bytes=-suffix`.
+/// Parses an HTTP `Range` header (`bytes=start-end`, `bytes=start-`, or `bytes=-suffix`)
+/// with **no** artificial truncation cap so WebKitGTK/GStreamer streams full large videos cleanly.
 /// Returns `None` if the header does not use `bytes=`, `Some(Err(()))` if unsatisfiable.
 pub fn parse_range_header(header: &str, file_len: u64) -> Option<Result<(u64, u64), ()>> {
     let spec = header.trim().strip_prefix("bytes=")?;
-    // Handle only the first range if multiple are requested.
     let first = spec.split(',').next()?.trim();
     if file_len == 0 {
         return Some(Err(()));
@@ -27,15 +28,12 @@ pub fn parse_range_header(header: &str, file_len: u64) -> Option<Result<(u64, u6
     let end_s = end_s.trim();
 
     if start_s.is_empty() {
-        // Suffix range: bytes=-N
         let suffix: u64 = match end_s.parse() {
             Ok(v) if v > 0 => v,
             _ => return Some(Err(())),
         };
-        let len = suffix.min(file_len).min(HARD_RANGE_CAP);
-        let start = file_len - len;
-        let end = file_len - 1;
-        return Some(Ok((start, end)));
+        let len = suffix.min(file_len);
+        return Some(Ok((file_len - len, file_len - 1)));
     }
 
     let start: u64 = match start_s.parse() {
@@ -47,7 +45,7 @@ pub fn parse_range_header(header: &str, file_len: u64) -> Option<Result<(u64, u6
     }
 
     let end = if end_s.is_empty() {
-        (start.saturating_add(MAX_RANGE_CHUNK - 1)).min(file_len - 1)
+        file_len - 1
     } else {
         let parsed_end: u64 = match end_s.parse() {
             Ok(v) => v,
@@ -56,148 +54,257 @@ pub fn parse_range_header(header: &str, file_len: u64) -> Option<Result<(u64, u6
         if parsed_end < start {
             return Some(Err(()));
         }
-        parsed_end
-            .min(file_len - 1)
-            .min(start.saturating_add(HARD_RANGE_CAP - 1))
+        parsed_end.min(file_len - 1)
     };
 
     Some(Ok((start, end)))
 }
 
-fn read_slice(file: &mut File, start: u64, end: u64) -> std::io::Result<Vec<u8>> {
-    let len = (end - start + 1) as usize;
-    file.seek(SeekFrom::Start(start))?;
-    let mut buf = vec![0u8; len];
-    let mut total = 0usize;
-    while total < len {
-        let n = file.read(&mut buf[total..])?;
-        if n == 0 {
-            break;
-        }
-        total += n;
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
     }
-    buf.truncate(total);
-    Ok(buf)
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
-/// Handles `media://localhost/?path=...` requests with HTTP `Range` (`206 Partial Content`)
-/// support for smooth, low-RAM video playback and scrubbing in WebKitGTK.
-pub fn handle_media_protocol(
-    method: &str,
-    uri_str: &str,
-    range_header: Option<&str>,
-) -> Response<Vec<u8>> {
-    let parsed = match Url::parse(uri_str) {
-        Ok(u) => u,
-        Err(_) => return Response::builder().status(400).body(Vec::new()).unwrap(),
+fn send_empty_status(stream: &mut TcpStream, status: &str, extra_headers: &str) {
+    let resp = format!(
+        "HTTP/1.1 {}\r\n{}Content-Length: 0\r\nConnection: close\r\n\r\n",
+        status, extra_headers
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn read_http_head(stream: &mut TcpStream) -> Option<String> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+    loop {
+        match stream.read(&mut tmp) {
+            Ok(0) => return None,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+                if buf.len() > MAX_HEADER_BYTES {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn handle_client(mut stream: TcpStream, expected_token: &str) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+
+    let Some(head) = read_http_head(&mut stream) else {
+        return;
     };
-    let target_path = parsed
-        .query_pairs()
-        .find(|(k, _)| k == "path")
-        .map(|(_, v)| v.to_string());
-    let Some(raw_path) = target_path else {
-        return Response::builder().status(400).body(Vec::new()).unwrap();
+    let mut lines = head.split("\r\n");
+    let Some(req_line) = lines.next() else {
+        send_empty_status(&mut stream, "400 Bad Request", "");
+        return;
+    };
+    let mut parts = req_line.split_whitespace();
+    let (Some(method), Some(target), Some(_http_ver)) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        send_empty_status(&mut stream, "400 Bad Request", "");
+        return;
     };
 
-    let p = PathBuf::from(&raw_path);
-    if !p.is_file() || !scanner::is_supported_media(&p) {
-        return Response::builder().status(404).body(Vec::new()).unwrap();
+    if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
+        send_empty_status(&mut stream, "405 Method Not Allowed", "Allow: GET, HEAD\r\n");
+        return;
     }
 
-    let meta = match std::fs::metadata(&p) {
-        Ok(m) => m,
-        Err(_) => return Response::builder().status(404).body(Vec::new()).unwrap(),
+    let mut range_header: Option<String> = None;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("range") {
+                range_header = Some(v.trim().to_string());
+            }
+        }
+    }
+
+    let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{}", target)) else {
+        send_empty_status(&mut stream, "400 Bad Request", "");
+        return;
+    };
+    if parsed.path() != "/stream" {
+        send_empty_status(&mut stream, "404 Not Found", "");
+        return;
+    }
+
+    let mut token: Option<String> = None;
+    let mut raw_path: Option<String> = None;
+    for (k, v) in parsed.query_pairs() {
+        match k.as_ref() {
+            "token" => token = Some(v.into_owned()),
+            "path" => raw_path = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+
+    let Some(req_token) = token else {
+        send_empty_status(&mut stream, "403 Forbidden", "");
+        return;
+    };
+    if !constant_time_eq(req_token.as_bytes(), expected_token.as_bytes()) {
+        send_empty_status(&mut stream, "403 Forbidden", "");
+        return;
+    }
+
+    let Some(path_str) = raw_path else {
+        send_empty_status(&mut stream, "400 Bad Request", "");
+        return;
+    };
+    let p = PathBuf::from(&path_str);
+    if !p.is_file() || !scanner::is_supported_media(&p) {
+        send_empty_status(&mut stream, "404 Not Found", "");
+        return;
+    }
+
+    let Ok(meta) = std::fs::metadata(&p) else {
+        send_empty_status(&mut stream, "404 Not Found", "");
+        return;
     };
     let file_len = meta.len();
     let content_type = mime_for_path(&p);
 
     if method.eq_ignore_ascii_case("HEAD") {
-        return Response::builder()
-            .status(200)
-            .header("Content-Type", content_type)
-            .header("Accept-Ranges", "bytes")
-            .header("Content-Length", file_len.to_string())
-            .header("Cache-Control", "no-cache")
-            .body(Vec::new())
-            .unwrap();
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+            content_type, file_len
+        );
+        let _ = stream.write_all(headers.as_bytes());
+        let _ = stream.flush();
+        return;
     }
+
+    let (status_line, start, end, content_range_hdr) = if let Some(ref raw_range) = range_header {
+        match parse_range_header(raw_range, file_len) {
+            Some(Ok((s, e))) => (
+                "206 Partial Content",
+                s,
+                e,
+                format!("Content-Range: bytes {}-{}/{}\r\n", s, e, file_len),
+            ),
+            Some(Err(())) => {
+                send_empty_status(
+                    &mut stream,
+                    "416 Range Not Satisfiable",
+                    &format!(
+                        "Accept-Ranges: bytes\r\nContent-Range: bytes */{}\r\n",
+                        file_len
+                    ),
+                );
+                return;
+            }
+            None => ("200 OK", 0, file_len.saturating_sub(1), String::new()),
+        }
+    } else {
+        ("200 OK", 0, file_len.saturating_sub(1), String::new())
+    };
 
     let mut file = match File::open(&p) {
         Ok(f) => f,
-        Err(_) => return Response::builder().status(500).body(Vec::new()).unwrap(),
+        Err(_) => {
+            send_empty_status(&mut stream, "500 Internal Server Error", "");
+            return;
+        }
     };
 
-    if let Some(raw_range) = range_header {
-        match parse_range_header(raw_range, file_len) {
-            Some(Ok((start, end))) => match read_slice(&mut file, start, end) {
-                Ok(buf) => {
-                    let actual_end = if buf.is_empty() {
-                        start
-                    } else {
-                        start + buf.len() as u64 - 1
-                    };
-                    Response::builder()
-                        .status(206)
-                        .header("Content-Type", content_type)
-                        .header("Accept-Ranges", "bytes")
-                        .header(
-                            "Content-Range",
-                            format!("bytes {}-{}/{}", start, actual_end, file_len),
-                        )
-                        .header("Content-Length", buf.len().to_string())
-                        .header("Cache-Control", "no-cache")
-                        .body(buf)
-                        .unwrap()
-                }
-                Err(_) => Response::builder().status(500).body(Vec::new()).unwrap(),
-            },
-            Some(Err(())) => Response::builder()
-                .status(416)
-                .header("Accept-Ranges", "bytes")
-                .header("Content-Range", format!("bytes */{}", file_len))
-                .body(Vec::new())
-                .unwrap(),
-            None => serve_unranged(&mut file, file_len, content_type),
-        }
+    let total_len = if file_len == 0 {
+        0
     } else {
-        serve_unranged(&mut file, file_len, content_type)
+        end.saturating_sub(start) + 1
+    };
+
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        send_empty_status(&mut stream, "500 Internal Server Error", "");
+        return;
     }
+
+    let headers = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\n{}Content-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+        status_line, content_type, content_range_hdr, total_len
+    );
+    if stream.write_all(headers.as_bytes()).is_err() {
+        return;
+    }
+
+    let mut remaining = total_len;
+    let mut chunk = vec![0u8; STREAM_CHUNK_SIZE];
+    while remaining > 0 {
+        let to_read = remaining.min(STREAM_CHUNK_SIZE as u64) as usize;
+        match file.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if stream.write_all(&chunk[..n]).is_err() {
+                    // Client disconnected or aborted during seek — exit cleanly.
+                    return;
+                }
+                remaining -= n as u64;
+            }
+            Err(_) => return,
+        }
+    }
+    let _ = stream.flush();
 }
 
-fn serve_unranged(file: &mut File, file_len: u64, content_type: &'static str) -> Response<Vec<u8>> {
-    if file_len <= FULL_RESPONSE_LIMIT {
-        let mut buf = Vec::with_capacity(file_len as usize);
-        match file.read_to_end(&mut buf) {
-            Ok(_) => Response::builder()
-                .status(200)
-                .header("Content-Type", content_type)
-                .header("Accept-Ranges", "bytes")
-                .header("Content-Length", buf.len().to_string())
-                .header("Cache-Control", "no-cache")
-                .body(buf)
-                .unwrap(),
-            Err(_) => Response::builder().status(500).body(Vec::new()).unwrap(),
-        }
-    } else {
-        let end = (MAX_RANGE_CHUNK - 1).min(file_len - 1);
-        match read_slice(file, 0, end) {
-            Ok(buf) => {
-                let actual_end = if buf.is_empty() { 0 } else { buf.len() as u64 - 1 };
-                Response::builder()
-                    .status(206)
-                    .header("Content-Type", content_type)
-                    .header("Accept-Ranges", "bytes")
-                    .header(
-                        "Content-Range",
-                        format!("bytes 0-{}/{}", actual_end, file_len),
-                    )
-                    .header("Content-Length", buf.len().to_string())
-                    .header("Cache-Control", "no-cache")
-                    .body(buf)
-                    .unwrap()
-            }
-            Err(_) => Response::builder().status(500).body(Vec::new()).unwrap(),
-        }
+/// Lightweight token-protected loopback HTTP/1.1 server for streaming local videos & audio
+/// to WebKitGTK/GStreamer with true chunked `Range` / `206` / `200` support and near-zero RAM.
+pub struct MediaHttpServer {
+    port: u16,
+    token: String,
+}
+
+impl MediaHttpServer {
+    pub fn start() -> std::io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+
+        let mut token_bytes = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut token_bytes);
+        let token = hex::encode(token_bytes);
+        let token_arc = Arc::new(token.clone());
+
+        thread::Builder::new()
+            .name("gallery-media-http".to_string())
+            .spawn(move || {
+                for incoming in listener.incoming() {
+                    let Ok(stream) = incoming else {
+                        continue;
+                    };
+                    let _ = stream.set_nodelay(true);
+                    let tok = Arc::clone(&token_arc);
+                    let _ = thread::Builder::new()
+                        .name("gallery-media-conn".to_string())
+                        .spawn(move || handle_client(stream, &tok));
+                }
+            })?;
+
+        Ok(Self { port, token })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn base_stream_url(&self) -> String {
+        format!("http://127.0.0.1:{}/stream?token={}", self.port, self.token)
     }
 }
 
@@ -205,87 +312,173 @@ fn serve_unranged(file: &mut File, file_len: u64, content_type: &'static str) ->
 mod tests {
     use super::*;
 
-    fn encoded_uri(path: &std::path::Path) -> String {
-        let enc = url::form_urlencoded::byte_serialize(path.to_string_lossy().as_bytes())
-            .collect::<String>();
-        format!("media://localhost/?path={}", enc)
+    fn send_raw(port: u16, request: &str) -> (String, Vec<u8>) {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(request.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).unwrap();
+        let split = resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP header separator");
+        let head = String::from_utf8_lossy(&resp[..split]).to_string();
+        let body = resp[split + 4..].to_vec();
+        (head, body)
     }
 
     #[test]
-    fn handles_full_head_partial_suffix_invalid_and_non_media() {
-        let dir = std::env::temp_dir().join(format!("eco-gal-media-{}", std::process::id()));
+    fn parses_ranges_without_truncation_cap() {
+        let big = 300 * 1024 * 1024u64;
+        assert_eq!(parse_range_header("bytes=0-", big), Some(Ok((0, big - 1))));
+        assert_eq!(
+            parse_range_header("bytes=100-500", big),
+            Some(Ok((100, 500)))
+        );
+        assert_eq!(
+            parse_range_header("bytes=-1024", big),
+            Some(Ok((big - 1024, big - 1)))
+        );
+        assert_eq!(parse_range_header("bytes=314572800-", big), Some(Err(())));
+        assert_eq!(parse_range_header("bytes=50-10", big), Some(Err(())));
+        assert_eq!(parse_range_header("bytes=-0", big), Some(Err(())));
+        assert_eq!(parse_range_header("items=0-1", big), None);
+    }
+
+    #[test]
+    fn loopback_server_enforces_auth_media_types_and_full_range_streaming() {
+        let dir = std::env::temp_dir().join(format!(
+            "eco-gal-http-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let vid = dir.join("sample.mp4");
-        let payload: Vec<u8> = (0..100u8).collect();
+        let vid = dir.join("clip.mp4");
+        let payload: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
         std::fs::write(&vid, &payload).unwrap();
 
-        let txt = dir.join("notes.txt");
-        std::fs::write(&txt, b"secret").unwrap();
+        let txt = dir.join("secret.txt");
+        std::fs::write(&txt, b"nope").unwrap();
 
-        let uri = encoded_uri(&vid);
+        let srv = MediaHttpServer::start().unwrap();
+        let port = srv.port();
+        let enc_vid = url::form_urlencoded::byte_serialize(vid.to_string_lossy().as_bytes())
+            .collect::<String>();
+        let enc_txt = url::form_urlencoded::byte_serialize(txt.to_string_lossy().as_bytes())
+            .collect::<String>();
 
-        // Full 200 OK for small file
-        let r_full = handle_media_protocol("GET", &uri, None);
-        assert_eq!(r_full.status(), 200);
-        assert_eq!(
-            r_full.headers().get("Content-Type").and_then(|v| v.to_str().ok()),
-            Some("video/mp4")
+        // Missing/wrong token -> 403
+        let (h, _) = send_raw(
+            port,
+            &format!("GET /stream?path={} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", enc_vid),
         );
-        assert_eq!(
-            r_full.headers().get("Accept-Ranges").and_then(|v| v.to_str().ok()),
-            Some("bytes")
-        );
-        assert_eq!(r_full.body(), &payload);
+        assert!(h.starts_with("HTTP/1.1 403"), "got: {h}");
 
-        // HEAD returns metadata with empty body
-        let r_head = handle_media_protocol("HEAD", &uri, None);
-        assert_eq!(r_head.status(), 200);
-        assert_eq!(
-            r_head.headers().get("Content-Length").and_then(|v| v.to_str().ok()),
-            Some("100")
+        let (h, _) = send_raw(
+            port,
+            &format!(
+                "GET /stream?token=deadbeef&path={} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                enc_vid
+            ),
         );
-        assert!(r_head.body().is_empty());
+        assert!(h.starts_with("HTTP/1.1 403"), "got: {h}");
 
-        // Explicit range 10-19
-        let r_part = handle_media_protocol("GET", &uri, Some("bytes=10-19"));
-        assert_eq!(r_part.status(), 206);
-        assert_eq!(
-            r_part.headers().get("Content-Range").and_then(|v| v.to_str().ok()),
-            Some("bytes 10-19/100")
+        // Non-media file -> 404
+        let (h, _) = send_raw(
+            port,
+            &format!(
+                "GET /stream?token={}&path={} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                srv.token, enc_txt
+            ),
         );
-        assert_eq!(r_part.body(), &payload[10..20]);
+        assert!(h.starts_with("HTTP/1.1 404"), "got: {h}");
 
-        // Open-ended range 90-
-        let r_open = handle_media_protocol("GET", &uri, Some("bytes=90-"));
-        assert_eq!(r_open.status(), 206);
-        assert_eq!(
-            r_open.headers().get("Content-Range").and_then(|v| v.to_str().ok()),
-            Some("bytes 90-99/100")
+        // POST -> 405
+        let (h, _) = send_raw(
+            port,
+            &format!(
+                "POST /stream?token={}&path={} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                srv.token, enc_vid
+            ),
         );
-        assert_eq!(r_open.body(), &payload[90..100]);
+        assert!(h.starts_with("HTTP/1.1 405"), "got: {h}");
 
-        // Suffix range -10
-        let r_suf = handle_media_protocol("GET", &uri, Some("bytes=-10"));
-        assert_eq!(r_suf.status(), 206);
-        assert_eq!(
-            r_suf.headers().get("Content-Range").and_then(|v| v.to_str().ok()),
-            Some("bytes 90-99/100")
+        // HEAD -> 200 with Content-Length and empty body
+        let (h, b) = send_raw(
+            port,
+            &format!(
+                "HEAD /stream?token={}&path={} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                srv.token, enc_vid
+            ),
         );
-        assert_eq!(r_suf.body(), &payload[90..100]);
+        assert!(h.starts_with("HTTP/1.1 200"), "got: {h}");
+        assert!(h.contains(&format!("Content-Length: {}", payload.len())));
+        assert!(h.contains("Accept-Ranges: bytes"));
+        assert!(b.is_empty());
 
-        // Out-of-bounds range -> 416
-        let r_bad = handle_media_protocol("GET", &uri, Some("bytes=200-300"));
-        assert_eq!(r_bad.status(), 416);
-        assert_eq!(
-            r_bad.headers().get("Content-Range").and_then(|v| v.to_str().ok()),
-            Some("bytes */100")
+        // Unranged GET -> full 200 OK stream (no truncation!)
+        let (h, b) = send_raw(
+            port,
+            &format!(
+                "GET /stream?token={}&path={} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                srv.token, enc_vid
+            ),
         );
+        assert!(h.starts_with("HTTP/1.1 200"), "got: {h}");
+        assert_eq!(b, payload);
 
-        // Non-media file rejected with 404
-        let r_txt = handle_media_protocol("GET", &encoded_uri(&txt), None);
-        assert_eq!(r_txt.status(), 404);
+        // Explicit Range -> 206 Partial Content
+        let (h, b) = send_raw(
+            port,
+            &format!(
+                "GET /stream?token={}&path={} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=100-500\r\n\r\n",
+                srv.token, enc_vid
+            ),
+        );
+        assert!(h.starts_with("HTTP/1.1 206"), "got: {h}");
+        assert!(h.contains(&format!("Content-Range: bytes 100-500/{}", payload.len())));
+        assert_eq!(b, &payload[100..=500]);
+
+        // Open-ended Range -> 206 to EOF
+        let (h, b) = send_raw(
+            port,
+            &format!(
+                "GET /stream?token={}&path={} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=150000-\r\n\r\n",
+                srv.token, enc_vid
+            ),
+        );
+        assert!(h.starts_with("HTTP/1.1 206"), "got: {h}");
+        assert!(h.contains(&format!(
+            "Content-Range: bytes 150000-{}/{}",
+            payload.len() - 1,
+            payload.len()
+        )));
+        assert_eq!(b, &payload[150000..]);
+
+        // Suffix Range -> 206 last 64 bytes
+        let (h, b) = send_raw(
+            port,
+            &format!(
+                "GET /stream?token={}&path={} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=-64\r\n\r\n",
+                srv.token, enc_vid
+            ),
+        );
+        assert!(h.starts_with("HTTP/1.1 206"), "got: {h}");
+        assert_eq!(b, &payload[payload.len() - 64..]);
+
+        // Unsatisfiable Range -> 416
+        let (h, _) = send_raw(
+            port,
+            &format!(
+                "GET /stream?token={}&path={} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=999999-\r\n\r\n",
+                srv.token, enc_vid
+            ),
+        );
+        assert!(h.starts_with("HTTP/1.1 416"), "got: {h}");
+        assert!(h.contains(&format!("Content-Range: bytes */{}", payload.len())));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

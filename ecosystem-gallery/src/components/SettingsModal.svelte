@@ -462,6 +462,16 @@
                 <span class="toggle-track"></span>
               </label>
             </div>
+            <div class="switch-row">
+              <div>
+                <strong>Auto-open heavy videos (AV1 / HEVC / &gt;1080p) in mpv</strong>
+                <div class="hint">Launches your external player smoothly with zero frame drops instead of stalling WebKitGTK on <code>nouveau</code></div>
+              </div>
+              <label class="toggle-switch">
+                <input type="checkbox" bind:checked={draft.auto_open_heavy_videos_in_mpv} />
+                <span class="toggle-track"></span>
+              </label>
+            </div>
           </div>
 
           <div class="sec-label" style="margin-top: 18px;">PREFERRED EXTERNAL PLAYER</div>
@@ -659,7 +669,7 @@
             <p>
               Native Linux gallery built with Rust, Tauri v2, and Svelte 5. Designed specifically for low idle CPU on
               KDE Plasma Wayland + <code>nouveau</code>: zero blur compositor overhead, Freedesktop thumbnails with
-              corrupt-cache healing, HTTP <code>Range</code> video streaming via <code>media://</code>, non-blocking
+              corrupt-cache healing, token-protected loopback HTTP <code>Range</code> video streaming, non-blocking
               <code>wl-copy</code> clipboard integration, safe Trash duplicate cleanup, Ecosystem Unix IPC, and Google
               Photos auto-upload.
             </p>

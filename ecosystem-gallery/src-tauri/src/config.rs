@@ -44,6 +44,7 @@ pub struct GalleryConfig {
     pub video_mute_default: bool,
     pub video_loop: bool,
     pub generate_video_thumbnails: bool,
+    pub auto_open_heavy_videos_in_mpv: bool,
     pub preferred_video_player: String, // "mpv" | "vlc" | "system"
     pub clipboard_copy_mode: String,    // "smart" | "image" | "uri"
     pub thumb_cache_limit_mb: u64,
@@ -91,6 +92,7 @@ impl Default for GalleryConfig {
             video_mute_default: false,
             video_loop: false,
             generate_video_thumbnails: true,
+            auto_open_heavy_videos_in_mpv: true,
             preferred_video_player: "mpv".to_string(),
             clipboard_copy_mode: "smart".to_string(),
             thumb_cache_limit_mb: 512,
@@ -212,6 +214,7 @@ mod tests {
         assert!(!migrated.show_hidden_files);
         assert!(migrated.video_autoplay);
         assert!(migrated.generate_video_thumbnails);
+        assert!(migrated.auto_open_heavy_videos_in_mpv);
         assert_eq!(migrated.preferred_video_player, "mpv");
         assert_eq!(migrated.clipboard_copy_mode, "smart");
         assert_eq!(migrated.thumb_cache_limit_mb, 512);

@@ -5,7 +5,7 @@ A lightweight, native Linux photo & video gallery built with **Rust + Tauri v2 +
 ## Features
 
 - **Appearance & Theme Library:** Match System, **Light**, and **12 dark styles** (`Dark`, `Midnight`, `Graphite`, `OLED Black`, `Mocha`, `Forest`, `Aubergine`, `Arctic Night`, `Ocean`, `Crimson`, `Slate`, `Espresso`) paired with **Auto** + **17 curated accent colors**.
-- **Full Video Support:** Indexes `mp4`, `mkv`, `webm`, `mov`, `avi`, and `m4v` with lazy `ffprobe` metadata cached in SQLite, Freedesktop cached thumbnails via `ffmpegthumbnailer` (with black-frame skipping and corrupt-cache regeneration), custom `media://` URI protocol with HTTP `Range` (`206 Partial Content`) scrubbing, and one-key `mpv` external fallback (`O`). Includes Linux Wayland `nouveau` compositing fix (`WEBKIT_DISABLE_DMABUF_RENDERER=1`).
+- **Full Video Support:** Indexes `mp4`, `mkv`, `webm`, `mov`, `avi`, and `m4v` with lazy `ffprobe` metadata cached in SQLite, Freedesktop cached thumbnails via `ffmpegthumbnailer` (with black-frame skipping and corrupt-cache regeneration), a token-protected loopback HTTP streaming server with full chunked `Range` (`206 Partial Content` / `200 OK`) scrubbing, and **auto-open in `mpv`** for heavy videos (`AV1` / `HEVC` / `>1080p`, toggleable in Settings → Viewer & Video). Includes Linux Wayland `nouveau` safeguards (`WEBKIT_DISABLE_DMABUF_RENDERER=1`, `WEBKIT_GST_DMABUF_SINK_DISABLED=1`, and HW-decoder rank guard).
 - **Ultra-Fast Wayland Clipboard:** Non-blocking async `wl-copy` integration (`Ctrl+C` smart image/file copy, `Ctrl+Shift+C` `text/uri-list` for Dolphin/file managers).
 - **Smart Search (`/`):** Instant case-insensitive search across filename, folder, extension, and formatted date with tokens: `type:video`, `type:image`, `fav`, `today`, `week`, `pixel`, `screenshot`.
 - **Command Palette (`Ctrl+K`):** Keyboard-first launcher for views, folders, themes, accents, and actions.
@@ -42,7 +42,7 @@ A lightweight, native Linux photo & video gallery built with **Rust + Tauri v2 +
 
 ```bash
 sudo pacman -S --needed \
-  gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav \
+  gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav gst-plugin-dav1d \
   ffmpeg ffmpegthumbnailer wl-clipboard mpv kdialog
 ```
 
