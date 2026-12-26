@@ -22,6 +22,7 @@ class TouchpadScreen extends StatefulWidget {
       onSendMessage;
   final bool showKeyboardBar;
   final VoidCallback? onCloseKeyboard;
+  final double bottomPadding;
 
   const TouchpadScreen({
     super.key,
@@ -35,6 +36,7 @@ class TouchpadScreen extends StatefulWidget {
     this.onSendMessage,
     this.showKeyboardBar = false,
     this.onCloseKeyboard,
+    this.bottomPadding = 0.0,
   });
 
   @override
@@ -742,6 +744,7 @@ class _TouchpadScreenState extends State<TouchpadScreen> {
             ),
           ],
         ),
+        if (widget.bottomPadding > 0) SizedBox(height: widget.bottomPadding),
       ],
     );
   }

@@ -21,6 +21,7 @@ class FilesScreen extends StatefulWidget {
   final List<String> pcCaps;
   final List<String> tvCaps;
   final EcosystemL10n l10n;
+  final double bottomPadding;
 
   const FilesScreen({
     super.key,
@@ -33,6 +34,7 @@ class FilesScreen extends StatefulWidget {
     required this.pcCaps,
     required this.tvCaps,
     this.l10n = const EcosystemL10n(AppLocale.en),
+    this.bottomPadding = 0.0,
   });
 
   @override
@@ -243,7 +245,13 @@ class _FilesScreenState extends State<FilesScreen> {
         const SizedBox(height: 16),
         Expanded(
           child: Container(
-            padding: const EdgeInsets.fromLTRB(18, 16, 18, 14),
+            clipBehavior: Clip.antiAlias,
+            padding: EdgeInsets.fromLTRB(
+              18,
+              16,
+              18,
+              widget.bottomPadding > 0 ? 0 : 14,
+            ),
             decoration: BoxDecoration(
               color: cs.cardSurface,
               borderRadius: BorderRadius.circular(36),
@@ -264,17 +272,21 @@ class _FilesScreenState extends State<FilesScreen> {
                 const SizedBox(height: 10),
                 Expanded(
                   child: _jobs.isEmpty
-                      ? Center(
-                          child: Text(
-                            widget.l10n.t('tip.files_empty'),
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              color: cs.onSurfaceVariant,
-                              fontWeight: FontWeight.w600,
+                      ? Padding(
+                          padding: EdgeInsets.only(bottom: widget.bottomPadding),
+                          child: Center(
+                            child: Text(
+                              widget.l10n.t('tip.files_empty'),
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                color: cs.onSurfaceVariant,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
                           ),
                         )
                       : ListView.separated(
+                          padding: EdgeInsets.only(bottom: widget.bottomPadding),
                           itemCount: _jobs.length,
                           separatorBuilder: (_, __) => const SizedBox(height: 10),
                           itemBuilder: (_, idx) => _buildJobTile(cs, _jobs[idx]),

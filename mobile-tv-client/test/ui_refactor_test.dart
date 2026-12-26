@@ -8,6 +8,7 @@ import 'package:ecosystem_mobile_tv_client/core/l10n.dart';
 import 'package:ecosystem_mobile_tv_client/core/protocol.dart';
 import 'package:ecosystem_mobile_tv_client/core/theme_manager.dart';
 import 'package:ecosystem_mobile_tv_client/core/ui_tokens.dart';
+import 'package:ecosystem_mobile_tv_client/mobile/mobile_home.dart';
 import 'package:ecosystem_mobile_tv_client/mobile/widgets/ecosystem_mesh_sheet.dart';
 import 'package:ecosystem_mobile_tv_client/mobile/widgets/one_handed_home_sheet.dart';
 import 'package:ecosystem_mobile_tv_client/tv/tv_home.dart';
@@ -333,5 +334,88 @@ void main() {
     await tester.tap(find.byKey(const Key('mesh_cat_devices')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('mesh_rescan_mdns_btn')), findsNothing);
+  });
+
+  testWidgets(
+      'MobileHomeScreen sub-views render genuine floating frosted pill dock with scrim and bottom clearance at 412x915',
+      (tester) async {
+    tester.view.physicalSize = const Size(412, 915);
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.viewPadding = const FakeViewPadding(bottom: 24);
+    tester.view.padding = const FakeViewPadding(bottom: 24);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetViewPadding);
+    addTearDown(tester.view.resetPadding);
+
+    final bridge = _FakeTvPlatformBridge();
+    addTearDown(bridge.disposeFake);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: MobileHomeScreen(
+          platformBridge: bridge,
+          onSwitchToTv: () {},
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    // Enter TV Remote sub-view from OneHandedHomeSheet
+    final remoteBtn = find.text('Remote');
+    await tester.ensureVisible(remoteBtn);
+    await tester.tap(remoteBtn);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // Floating dock & gradient scrim exist
+    final dockFinder = find.byKey(const Key('floating_nav_dock'));
+    final scrimFinder = find.byKey(const Key('floating_dock_scrim'));
+    expect(dockFinder, findsOneWidget);
+    expect(scrimFinder, findsOneWidget);
+
+    // Real frosted glass structure: ClipRRect + BackdropFilter inside dock
+    expect(
+      find.descendant(of: dockFinder, matching: find.byType(ClipRRect)),
+      findsWidgets,
+    );
+    expect(
+      find.descendant(of: dockFinder, matching: find.byType(BackdropFilter)),
+      findsOneWidget,
+    );
+
+    // Centered floating pill with visible side canvas and 16 + bottomInset (24) = 40px float
+    final dockRect = tester.getRect(dockFinder);
+    expect(dockRect.left, greaterThan(40));
+    expect(dockRect.right, lessThan(372));
+    expect((915.0 - dockRect.bottom - 40.0).abs(), lessThan(2.0));
+
+    // Scrollable RemoteScreen viewport runs underneath the floating dock
+    final scrollFinder = find.descendant(
+      of: find.byType(IndexedStack),
+      matching: find.byType(SingleChildScrollView),
+    );
+    expect(scrollFinder, findsAtLeastNWidgets(1));
+    final remoteRect = tester.getRect(scrollFinder.first);
+    expect(remoteRect.bottom, greaterThan(dockRect.top));
+
+    expect(tester.takeException(), isNull);
+
+    // Switch to PC Touchpad and Files tabs via top controls & dock -> zero overflow
+    await tester.tap(find.text('PC'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(tester.takeException(), isNull);
+
+    await tester.tap(find.byTooltip('Shared Files'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(tester.takeException(), isNull);
+
+    // Cleanly unmount so background state is disposed
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
   });
 }

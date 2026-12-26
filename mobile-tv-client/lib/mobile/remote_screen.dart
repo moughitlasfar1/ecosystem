@@ -61,6 +61,7 @@ class RemoteScreen extends StatefulWidget {
   final VoidCallback? onOpenKeyboard;
   final VoidCallback? onHandoff;
   final String? handoffTooltip;
+  final double bottomPadding;
 
   const RemoteScreen({
     super.key,
@@ -84,6 +85,7 @@ class RemoteScreen extends StatefulWidget {
     this.onOpenKeyboard,
     this.onHandoff,
     this.handoffTooltip,
+    this.bottomPadding = 20.0,
   });
 
   @override
@@ -928,7 +930,7 @@ class _RemoteScreenState extends State<RemoteScreen> {
 
     return SingleChildScrollView(
       physics: _mousePadTouching ? const NeverScrollableScrollPhysics() : null,
-      padding: const EdgeInsets.only(bottom: 20),
+      padding: EdgeInsets.only(bottom: widget.bottomPadding),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [

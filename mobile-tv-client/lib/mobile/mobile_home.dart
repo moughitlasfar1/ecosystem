@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -2314,6 +2315,13 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
         : (_activeTarget == 'tv' ? (tvOnline || pcOnline) : pcOnline);
 
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final bottomInset = MediaQuery.of(context).padding.bottom;
+    final keyboardOpen = MediaQuery.of(context).viewInsets.bottom > 80;
+    const double floatingDockHeight = 64.0;
+    final double dockBottomOffset = 16.0 + bottomInset;
+    final double dockClearance =
+        keyboardOpen ? 16.0 : dockBottomOffset + floatingDockHeight + 24.0;
+
     return Scaffold(
       body: Stack(
         children: [
@@ -2333,7 +2341,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
               ),
             ),
             child: SafeArea(
-              bottom: !_homeSheetMode,
+              bottom: false,
               child: _homeSheetMode
                   ? Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2541,7 +2549,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                       ],
                     )
                   : Padding(
-                padding: const EdgeInsets.fromLTRB(20, 12, 20, 16),
+                padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
@@ -2623,13 +2631,23 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                             ),
                           ],
                         ),
-                        TextButton.icon(
-                          onPressed: () {
-                            HapticFeedback.selectionClick();
-                            _selectTab(2);
-                          },
-                          icon: const Icon(Icons.folder_outlined, size: 18),
-                          label: Text(widget.l10n.t('dock.files')),
+                        const SizedBox(width: 8),
+                        Flexible(
+                          child: TextButton.icon(
+                            style: TextButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(horizontal: 10),
+                            ),
+                            onPressed: () {
+                              HapticFeedback.selectionClick();
+                              _selectTab(2);
+                            },
+                            icon: const Icon(Icons.folder_outlined, size: 18),
+                            label: Text(
+                              widget.l10n.t('dock.files'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
                         ),
                       ],
                     ),
@@ -2710,6 +2728,11 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                             showKeyboardBar: _keyboardBarOpen,
                             onCloseKeyboard: () =>
                                 setState(() => _keyboardBarOpen = false),
+                            bottomPadding: (_tabIndex == 0 &&
+                                    _touchpadNowPlayingAtBottom &&
+                                    _activeTouchpadMedia != null)
+                                ? 0.0
+                                : dockClearance,
                           ),
                           RemoteScreen(
                             deviceId: _deviceId,
@@ -2739,6 +2762,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                                 ? () => unawaited(_handoffMediaFrom('tv', _tvMedia!))
                                 : null,
                             handoffTooltip: 'Continue on Phone',
+                            bottomPadding: dockClearance,
                           ),
                           FilesScreen(
                             platformBridge: widget.platformBridge,
@@ -2750,6 +2774,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                             pcCaps: _pcCaps,
                             tvCaps: _tvCaps,
                             l10n: widget.l10n,
+                            bottomPadding: dockClearance,
                           ),
                         ],
                       ),
@@ -2759,116 +2784,174 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
                         _touchpadNowPlayingAtBottom &&
                         _activeTouchpadMedia != null) ...[
                       const SizedBox(height: 10),
-                      _nowPlayingBar(
-                        cs,
-                        _activeTouchpadMedia!.$2,
-                        _activeTouchpadMedia!.$1,
+                      Padding(
+                        padding: EdgeInsets.only(bottom: dockClearance),
+                        child: _nowPlayingBar(
+                          cs,
+                          _activeTouchpadMedia!.$2,
+                          _activeTouchpadMedia!.$1,
+                        ),
                       ),
                     ],
-
-                    const SizedBox(height: 16),
-
-                    // Floating Expressive Pill Dock
-                    Center(
-                      child: Container(
-                        padding: const EdgeInsets.all(8),
-                        decoration: BoxDecoration(
-                          color: cs.dockSurface,
-                          borderRadius: BorderRadius.circular(40),
-                          boxShadow: [
-                            BoxShadow(
-                              color: cs.shadow.withValues(alpha: 0.12),
-                              blurRadius: 18,
-                              offset: const Offset(0, 6),
-                            ),
-                          ],
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            _dockButton(
-                              cs: cs,
-                              tooltip: widget.l10n.t('dock.keyboard'),
-                              icon: Icons.keyboard_alt_outlined,
-                              active: _tabIndex == 0 ||
-                                  (_tabIndex == 1 && _keyboardBarOpen),
-                              onTap: () {
-                                HapticFeedback.selectionClick();
-                                if (_tabIndex == 0 || _tabIndex == 1) {
-                                  setState(() =>
-                                      _keyboardBarOpen = !_keyboardBarOpen);
-                                } else {
-                                  _selectTab(0);
-                                  setState(() => _keyboardBarOpen = true);
-                                }
-                              },
-                            ),
-                            const SizedBox(width: 6),
-                            _dockButton(
-                              cs: cs,
-                              tooltip: widget.l10n.t('dock.clipboard'),
-                              icon: Icons.content_paste_go_rounded,
-                              active: false,
-                              onTap: _sendPhoneClipboard,
-                            ),
-                            const SizedBox(width: 6),
-                            _dockButton(
-                              cs: cs,
-                              tooltip: widget.l10n.t('dock.remote'),
-                              icon: Icons.tv_rounded,
-                              active: _tabIndex == 1,
-                              onTap: () {
-                                HapticFeedback.selectionClick();
-                                _selectTab(1);
-                              },
-                            ),
-                            const SizedBox(width: 6),
-                            _dockButton(
-                              cs: cs,
-                              tooltip: widget.l10n.t('dock.files'),
-                              icon: Icons.folder_outlined,
-                              active: _tabIndex == 2,
-                              onTap: () {
-                                HapticFeedback.selectionClick();
-                                _selectTab(2);
-                              },
-                            ),
-                            const SizedBox(width: 6),
-                            _dockButton(
-                              cs: cs,
-                              tooltip: 'Desk Companion',
-                              icon: Icons.dashboard_customize_rounded,
-                              active: false,
-                              onTap: () {
-                                HapticFeedback.selectionClick();
-                                Navigator.of(context).push(
-                                  MaterialPageRoute(
-                                    builder: (_) => DeskCompanionScreen(
-                                      deviceId: _deviceId,
-                                      pcWs: _pcWs,
-                                      pcConnected: _pcAuthenticated || _nativePcConnected,
-                                      pcMedia: _pcMedia,
-                                      onControlPcMedia: _sendMediaControl,
-                                      onSendMessage: (msg, {required String target}) =>
-                                          _sendRemoteMessage(msg, target: target),
-                                      appsStream: _deskAppsCtrl.stream,
-                                      captureResultStream: _deskCaptureCtrl.stream,
-                                      initialApps: _deskApps,
-                                      initialRecording: _deskRecording,
-                                    ),
-                                  ),
-                                );
-                              },
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
                   ],
                 ),
               ),
             ),
           ),
+          if (!_homeSheetMode && !keyboardOpen) ...[
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              height: dockBottomOffset + floatingDockHeight + 36,
+              child: IgnorePointer(
+                child: DecoratedBox(
+                  key: const Key('floating_dock_scrim'),
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [
+                        cs.surface.withValues(alpha: 0.0),
+                        cs.surface.withValues(alpha: isDark ? 0.72 : 0.78),
+                        cs.surface.withValues(alpha: isDark ? 0.94 : 0.96),
+                      ],
+                      stops: const [0.0, 0.58, 1.0],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              left: 20,
+              right: 20,
+              bottom: dockBottomOffset,
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 320),
+                  child: Container(
+                    key: const Key('floating_nav_dock'),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(32),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.35),
+                          blurRadius: 28,
+                          offset: const Offset(0, 10),
+                        ),
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: isDark ? 0.20 : 0.10),
+                          blurRadius: 10,
+                          offset: const Offset(0, 3),
+                        ),
+                      ],
+                    ),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(32),
+                      child: BackdropFilter(
+                        filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 6,
+                          ),
+                          decoration: BoxDecoration(
+                            color: cs.dockSurface.withValues(alpha: 0.78),
+                            borderRadius: BorderRadius.circular(32),
+                            border: Border.all(
+                              width: 1,
+                              color: Colors.white.withValues(
+                                alpha: isDark ? 0.12 : 0.45,
+                              ),
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              _dockButton(
+                                cs: cs,
+                                tooltip: widget.l10n.t('dock.keyboard'),
+                                icon: Icons.keyboard_alt_outlined,
+                                active: _tabIndex == 0 ||
+                                    (_tabIndex == 1 && _keyboardBarOpen),
+                                onTap: () {
+                                  HapticFeedback.selectionClick();
+                                  if (_tabIndex == 0 || _tabIndex == 1) {
+                                    setState(() =>
+                                        _keyboardBarOpen = !_keyboardBarOpen);
+                                  } else {
+                                    _selectTab(0);
+                                    setState(() => _keyboardBarOpen = true);
+                                  }
+                                },
+                              ),
+                              const SizedBox(width: 4),
+                              _dockButton(
+                                cs: cs,
+                                tooltip: widget.l10n.t('dock.clipboard'),
+                                icon: Icons.content_paste_go_rounded,
+                                active: false,
+                                onTap: _sendPhoneClipboard,
+                              ),
+                              const SizedBox(width: 4),
+                              _dockButton(
+                                cs: cs,
+                                tooltip: widget.l10n.t('dock.remote'),
+                                icon: Icons.tv_rounded,
+                                active: _tabIndex == 1,
+                                onTap: () {
+                                  HapticFeedback.selectionClick();
+                                  _selectTab(1);
+                                },
+                              ),
+                              const SizedBox(width: 4),
+                              _dockButton(
+                                cs: cs,
+                                tooltip: widget.l10n.t('dock.files'),
+                                icon: Icons.folder_outlined,
+                                active: _tabIndex == 2,
+                                onTap: () {
+                                  HapticFeedback.selectionClick();
+                                  _selectTab(2);
+                                },
+                              ),
+                              const SizedBox(width: 4),
+                              _dockButton(
+                                cs: cs,
+                                tooltip: 'Desk Companion',
+                                icon: Icons.dashboard_customize_rounded,
+                                active: false,
+                                onTap: () {
+                                  HapticFeedback.selectionClick();
+                                  Navigator.of(context).push(
+                                    MaterialPageRoute(
+                                      builder: (_) => DeskCompanionScreen(
+                                        deviceId: _deviceId,
+                                        pcWs: _pcWs,
+                                        pcConnected: _pcAuthenticated || _nativePcConnected,
+                                        pcMedia: _pcMedia,
+                                        onControlPcMedia: _sendMediaControl,
+                                        onSendMessage: (msg, {required String target}) =>
+                                            _sendRemoteMessage(msg, target: target),
+                                        appsStream: _deskAppsCtrl.stream,
+                                        captureResultStream: _deskCaptureCtrl.stream,
+                                        initialApps: _deskApps,
+                                        initialRecording: _deskRecording,
+                                      ),
+                                    ),
+                                  );
+                                },
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
           if (_findRinging)
             Positioned(
               top: MediaQuery.of(context).padding.top + 12,
@@ -3191,7 +3274,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
         : cs.surfaceContainerLow;
     return AnimatedContainer(
       duration: const Duration(milliseconds: 150),
-      curve: Curves.easeOutCubic,
+      curve: Curves.easeOut,
       decoration: BoxDecoration(
         color: selected ? cs.primary : unselectedBg,
         borderRadius: borderRadius,
@@ -3205,7 +3288,7 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           child: SizedBox(
             height: 52,
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 28),
+              padding: const EdgeInsets.symmetric(horizontal: 22),
               child: Center(
                 child: Text(
                   label,
@@ -3234,22 +3317,22 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
       message: tooltip,
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 150),
-        curve: Curves.easeOutCubic,
-        width: 60,
-        height: 56,
+        curve: Curves.easeOut,
+        width: 52,
+        height: 50,
         decoration: BoxDecoration(
           color: active ? cs.primary : Colors.transparent,
-          borderRadius: BorderRadius.circular(28),
+          borderRadius: BorderRadius.circular(25),
         ),
         child: Material(
           color: Colors.transparent,
-          borderRadius: BorderRadius.circular(28),
+          borderRadius: BorderRadius.circular(25),
           child: InkWell(
-            borderRadius: BorderRadius.circular(28),
+            borderRadius: BorderRadius.circular(25),
             onTap: onTap,
             child: Icon(
               icon,
-              size: 26,
+              size: 24,
               color: active ? cs.onPrimary : cs.onSurfaceVariant,
             ),
           ),
