@@ -234,6 +234,7 @@ pub struct ServiceState {
     pub low_battery_notified: Mutex<HashSet<String>>,
     pub last_capture_path: Mutex<Option<String>>,
     pub storage_snapshot: Mutex<Option<PhoneStorageSnapshot>>,
+    pub files_mount: Arc<crate::files_mount::FilesMountManager>,
     pub current_media: Arc<Mutex<Option<MediaStateInfo>>>,
     pub tv_media: Arc<Mutex<Option<TvMediaStateInfo>>>,
     pub phone_media: Arc<Mutex<Option<TvMediaStateInfo>>>,
@@ -246,6 +247,8 @@ pub struct ServiceState {
     pub universal_control: Arc<UniversalControlManager>,
     pub session_grants: Arc<SessionGrantStore>,
     pub connected_peers: Mutex<HashMap<String, usize>>,
+    pub peer_last_heartbeat: Mutex<HashMap<String, std::time::Instant>>,
+    pub peer_last_seen_ms: Mutex<HashMap<String, u64>>,
     pub theme_state: Mutex<Option<ThemeSyncState>>,
     pub desk_companion: Arc<DeskCompanionManager>,
     pub paste_ctx: ClipboardPasteContext,
@@ -348,6 +351,7 @@ impl ServiceState {
             low_battery_notified: Mutex::new(HashSet::new()),
             last_capture_path: Mutex::new(None),
             storage_snapshot: Mutex::new(None),
+            files_mount: Arc::new(crate::files_mount::FilesMountManager::new()),
             current_media: Arc::new(Mutex::new(None)),
             tv_media: Arc::new(Mutex::new(None)),
             phone_media: Arc::new(Mutex::new(None)),
@@ -360,6 +364,8 @@ impl ServiceState {
             universal_control: Arc::new(UniversalControlManager::new()),
             session_grants: Arc::new(SessionGrantStore::default()),
             connected_peers: Mutex::new(HashMap::new()),
+            peer_last_heartbeat: Mutex::new(HashMap::new()),
+            peer_last_seen_ms: Mutex::new(HashMap::new()),
             theme_state: Mutex::new(None),
             desk_companion: Arc::new(DeskCompanionManager::default()),
             paste_ctx,
@@ -420,6 +426,7 @@ impl ServiceState {
             low_battery_notified: Mutex::new(HashSet::new()),
             last_capture_path: Mutex::new(None),
             storage_snapshot: Mutex::new(None),
+            files_mount: Arc::new(crate::files_mount::FilesMountManager::new()),
             current_media: Arc::new(Mutex::new(None)),
             tv_media: Arc::new(Mutex::new(None)),
             phone_media: Arc::new(Mutex::new(None)),
@@ -432,6 +439,8 @@ impl ServiceState {
             universal_control: Arc::new(UniversalControlManager::new()),
             session_grants: Arc::new(SessionGrantStore::default()),
             connected_peers: Mutex::new(HashMap::new()),
+            peer_last_heartbeat: Mutex::new(HashMap::new()),
+            peer_last_seen_ms: Mutex::new(HashMap::new()),
             theme_state: Mutex::new(None),
             desk_companion: Arc::new(DeskCompanionManager::default()),
             paste_ctx,
@@ -494,6 +503,7 @@ impl ServiceState {
             low_battery_notified: Mutex::new(HashSet::new()),
             last_capture_path: Mutex::new(None),
             storage_snapshot: Mutex::new(None),
+            files_mount: Arc::new(crate::files_mount::FilesMountManager::new()),
             current_media: Arc::new(Mutex::new(None)),
             tv_media: Arc::new(Mutex::new(None)),
             phone_media: Arc::new(Mutex::new(None)),
@@ -506,6 +516,8 @@ impl ServiceState {
             universal_control: Arc::new(UniversalControlManager::new()),
             session_grants: Arc::new(SessionGrantStore::default()),
             connected_peers: Mutex::new(HashMap::new()),
+            peer_last_heartbeat: Mutex::new(HashMap::new()),
+            peer_last_seen_ms: Mutex::new(HashMap::new()),
             theme_state: Mutex::new(None),
             desk_companion: Arc::new(DeskCompanionManager::default()),
             paste_ctx,
@@ -514,10 +526,78 @@ impl ServiceState {
         (state, input_rx, adb_rx)
     }
 
+    pub fn record_peer_heartbeat(&self, device_id: &str) {
+        if let Ok(mut map) = self.peer_last_heartbeat.lock() {
+            map.insert(device_id.to_string(), std::time::Instant::now());
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if let Ok(mut map) = self.peer_last_seen_ms.lock() {
+            map.insert(device_id.to_string(), now_ms);
+        }
+    }
+
+    /// Returns `(lan_alive, latest_seen_ms, phone_name)` across paired phone peers.
+    pub fn phone_lan_heartbeat_snapshot(
+        &self,
+        freshness_secs: u64,
+    ) -> (bool, Option<u64>, Option<String>) {
+        let phones: Vec<_> = self
+            .pairing
+            .list_peers()
+            .into_iter()
+            .filter(|p| p.device_type.eq_ignore_ascii_case("phone"))
+            .collect();
+        let connected = self
+            .connected_peers
+            .lock()
+            .map(|m| m.keys().cloned().collect::<HashSet<String>>())
+            .unwrap_or_default();
+        let hb_map = self.peer_last_heartbeat.lock().ok();
+        let seen_map = self.peer_last_seen_ms.lock().ok();
+        let max_age = Duration::from_secs(freshness_secs);
+
+        let mut lan_alive = false;
+        let mut latest_seen_ms: Option<u64> = None;
+        let mut phone_name: Option<String> = None;
+        let mut alive_name: Option<String> = None;
+
+        for p in phones {
+            if phone_name.is_none() {
+                phone_name = Some(p.device_name.clone());
+            }
+            if let Some(seen) = seen_map.as_ref().and_then(|m| m.get(&p.device_id).copied()) {
+                if latest_seen_ms.map(|prev| seen > prev).unwrap_or(true) {
+                    latest_seen_ms = Some(seen);
+                    if alive_name.is_none() {
+                        phone_name = Some(p.device_name.clone());
+                    }
+                }
+            }
+            let is_connected = connected.contains(&p.device_id);
+            let is_fresh = hb_map
+                .as_ref()
+                .and_then(|m| m.get(&p.device_id))
+                .map(|t| t.elapsed() <= max_age)
+                .unwrap_or(false);
+            if is_connected && is_fresh {
+                lan_alive = true;
+                alive_name = Some(p.device_name);
+            }
+        }
+        if let Some(name) = alive_name {
+            phone_name = Some(name);
+        }
+        (lan_alive, latest_seen_ms, phone_name)
+    }
+
     pub fn on_peer_connected(&self, device_id: &str) {
         if let Ok(mut map) = self.connected_peers.lock() {
             *map.entry(device_id.to_string()).or_insert(0) += 1;
         }
+        self.record_peer_heartbeat(device_id);
     }
 
     pub fn on_peer_disconnected(&self, device_id: &str) -> bool {
@@ -925,6 +1005,11 @@ async fn handle_connection(
     }
 
     let auth_deadline = tokio::time::Instant::now() + state.pre_auth_timeout;
+    let mut ws_ping_interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(5),
+        Duration::from_secs(5),
+    );
+    ws_ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let loop_result: Result<(), Box<dyn std::error::Error + Send + Sync>> = async {
         loop {
@@ -935,15 +1020,32 @@ async fn handle_connection(
                     let _ = ws_write.send(Message::Close(None)).await;
                     break;
                 }
+                _ = ws_ping_interval.tick(), if !unauthed => {
+                    if ws_write.send(Message::Ping(b"eco-hb".to_vec())).await.is_err() {
+                        break;
+                    }
+                }
                 inbound = ws_read.next() => {
                     let Some(msg_result) = inbound else {
                         break;
                     };
                     let msg = msg_result?;
+                    if let Some(authed_id) = auth.authenticated_device_id.as_deref() {
+                        if matches!(
+                            msg,
+                            Message::Ping(_)
+                                | Message::Pong(_)
+                                | Message::Text(_)
+                                | Message::Binary(_)
+                        ) {
+                            state.record_peer_heartbeat(authed_id);
+                        }
+                    }
                     match msg {
                         Message::Ping(payload) => {
                             let _ = ws_write.send(Message::Pong(payload)).await;
                         }
+                        Message::Pong(_) => {}
                         Message::Close(_) => break,
                         Message::Binary(bin) => {
                             // Encrypted binary frame: [u32 counter (BE)][AEAD ciphertext]
@@ -1911,7 +2013,14 @@ async fn handle_connection(
     }
     if let Some(authed_id) = auth.authenticated_device_id.as_deref() {
         if auth.counted_connected && state.on_peer_disconnected(authed_id) {
+            if state
+                .session_grants
+                .is_granted_to(SessionCapability::Camera, authed_id)
+            {
+                state.camera.end_incoming_stream();
+            }
             state.session_grants.revoke_for_device(authed_id);
+            state.files_mount.on_peer_disconnected(authed_id);
         }
         // Hardened casting: revoke cast tokens tied to this peer when its control socket closes
         state.media_registry.revoke_for_device(authed_id);
@@ -2388,6 +2497,19 @@ async fn process_envelope_async(
                 EcosystemEvent::StorageListRequest { .. }
                 | EcosystemEvent::StorageListResponse { .. } => {
                     if !perms.storage
+                        && !state
+                            .session_grants
+                            .is_granted_to(SessionCapability::Storage, &source_device_id)
+                    {
+                        Some("permission_denied:storage")
+                    } else {
+                        None
+                    }
+                }
+                EcosystemEvent::StorageMountControl { .. }
+                | EcosystemEvent::StorageMountStatus { .. } => {
+                    if !perms.storage
+                        && !perms.files
                         && !state
                             .session_grants
                             .is_granted_to(SessionCapability::Storage, &source_device_id)
@@ -2965,6 +3087,32 @@ async fn process_envelope_async(
                     }
                 }
 
+                EcosystemEvent::StorageMountStatus {
+                    active,
+                    protocol,
+                    host,
+                    port,
+                    username,
+                    token,
+                    roots,
+                    all_files_granted,
+                    error,
+                } => {
+                    state.files_mount.update_from_phone(
+                        &source_device_id,
+                        Some(&auth.peer_ip),
+                        active,
+                        protocol,
+                        host,
+                        port,
+                        username,
+                        token,
+                        roots,
+                        all_files_granted,
+                        error,
+                    );
+                }
+
                 EcosystemEvent::TvVoiceSearch {
                     action,
                     session_id,
@@ -3197,6 +3345,7 @@ async fn process_envelope_async(
                 EcosystemEvent::RemotePointer { .. }
                 | EcosystemEvent::DeviceQuickAction { .. }
                 | EcosystemEvent::StorageListRequest { .. }
+                | EcosystemEvent::StorageMountControl { .. }
                 | EcosystemEvent::NotificationAction { .. }
                 | EcosystemEvent::AudioStreamControl { .. }
                 | EcosystemEvent::MicStreamControl { .. }

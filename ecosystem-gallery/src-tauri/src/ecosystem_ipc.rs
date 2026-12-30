@@ -5,7 +5,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as TokioBufReader};
 use tokio::net::UnixListener;
 
@@ -77,6 +77,7 @@ pub enum GalleryIpcRequest {
     PauseUpload,
     ResumeUpload,
     RefreshRecents,
+    OpenPixelTab,
     SetTheme(String),
 }
 
@@ -96,6 +97,9 @@ pub fn parse_gallery_ipc_request(line: &str) -> Option<GalleryIpcRequest> {
     }
     if trimmed == "refresh_recents" {
         return Some(GalleryIpcRequest::RefreshRecents);
+    }
+    if trimmed == "open_pixel_tab" {
+        return Some(GalleryIpcRequest::OpenPixelTab);
     }
     if let Some(json) = trimmed.strip_prefix("set_theme:") {
         return Some(GalleryIpcRequest::SetTheme(json.trim().to_string()));
@@ -178,6 +182,15 @@ pub fn start_gallery_ipc_server(
                     }
                     Some(GalleryIpcRequest::RefreshRecents) => {
                         let _ = app_clone.emit("gallery:recents-updated", true);
+                        r#"{"ok":true}"#.to_string()
+                    }
+                    Some(GalleryIpcRequest::OpenPixelTab) => {
+                        if let Some(win) = app_clone.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                        let _ = app_clone.emit("gallery:open-pixel-tab", true);
                         r#"{"ok":true}"#.to_string()
                     }
                     Some(GalleryIpcRequest::SetTheme(json)) => {
@@ -290,6 +303,18 @@ pub fn fetch_theme_from_pc_hub() -> Option<PcThemeState> {
         return None;
     }
     serde_json::from_str::<PcThemeState>(&raw).ok()
+}
+
+pub fn fetch_pixel_media_endpoint() -> Option<crate::pixel_media::PixelEndpoint> {
+    let raw = send_pc_ipc_command_with_timeout(
+        "get_pixel_media_endpoint",
+        Duration::from_secs(5),
+    )
+    .ok()?;
+    if raw.is_empty() || raw == "null" || raw == "ok" {
+        return None;
+    }
+    serde_json::from_str::<crate::pixel_media::PixelEndpoint>(&raw).ok()
 }
 
 #[cfg(test)]

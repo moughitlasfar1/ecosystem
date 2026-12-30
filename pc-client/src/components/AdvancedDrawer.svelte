@@ -4,10 +4,17 @@
   import { formatKeyMiddle, middleTruncate } from '../lib/format';
   import { THEME_PRESETS, type ThemeConfig, type ThemeMode, type ThemePreset } from '../lib/theme';
   import type {
+    BtPairedDevice,
+    CameraStatus,
     DoctorReport,
+    DynamicLockConfig,
+    DynamicLockMode,
+    DynamicLockStatus,
     HubStatus,
+    MicStatus,
     PairedPeer,
     PendingPairInfo,
+    PhoneMountStatus,
     SharedFileEntry,
   } from '../lib/types';
 
@@ -50,6 +57,299 @@
   let runningDoctor = $state(false);
   let qrDataUrl = $state('');
   let lastQrUri = '';
+
+  let dynLockConfig = $state<DynamicLockConfig>({
+    enabled: false,
+    target_mac: null,
+    rssi_threshold_dbm: -80,
+    grace_period_secs: 30,
+    detection_mode: 'hybrid',
+  });
+  let dynLockStatus = $state<DynamicLockStatus | null>(null);
+  let btDevices = $state<BtPairedDevice[]>([]);
+  let loadingBt = $state(false);
+  let savingDynLock = $state(false);
+
+  function formatLastSeen(ms?: number | null): string {
+    if (!ms) return 'Never';
+    const diff = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+    if (diff < 5) return 'Just now';
+    if (diff < 60) return `${diff}s ago`;
+    if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+    return `${Math.floor(diff / 3600)}h ago`;
+  }
+
+  async function testDynamicLockNow() {
+    try {
+      const msg = await invoke<string>('test_dynamic_lock');
+      onToast(msg);
+    } catch (e) {
+      onToast(String(e));
+    }
+  }
+
+  async function refreshBtDevices() {
+    loadingBt = true;
+    try {
+      btDevices = await invoke<BtPairedDevice[]>('list_paired_bt_devices');
+    } catch (e) {
+      onToast(String(e));
+    } finally {
+      loadingBt = false;
+    }
+  }
+
+  async function refreshDynamicLock() {
+    try {
+      const [cfg, st] = await Promise.all([
+        invoke<DynamicLockConfig>('get_dynamic_lock_config'),
+        invoke<DynamicLockStatus>('get_dynamic_lock_status'),
+      ]);
+      dynLockConfig = cfg;
+      dynLockStatus = st;
+    } catch {
+      // Non-fatal in preview/non-Tauri contexts
+    }
+  }
+
+  async function saveDynamicLock(next: DynamicLockConfig) {
+    savingDynLock = true;
+    try {
+      dynLockConfig = await invoke<DynamicLockConfig>('set_dynamic_lock_config', {
+        config: next,
+      });
+      dynLockStatus = await invoke<DynamicLockStatus>('get_dynamic_lock_status');
+    } catch (e) {
+      onToast(String(e));
+    } finally {
+      savingDynLock = false;
+    }
+  }
+
+  let webcamStatus = $state<CameraStatus | null>(null);
+  let micStatus = $state<MicStatus | null>(null);
+  let micBusy = $state(false);
+  let webcamRes = $state<'720p' | '1080p'>('720p');
+  let webcamFacing = $state<'back' | 'front'>('back');
+  let webcamBusy = $state(false);
+  let webcamPreviewUrl = $state<string | null>(null);
+  let showInlinePreview = $state(false);
+
+  async function refreshWebcamStatus() {
+    try {
+      const [cam, mic] = await Promise.all([
+        invoke<CameraStatus>('get_webcam_status'),
+        invoke<MicStatus>('get_mic_status'),
+      ]);
+      webcamStatus = cam;
+      micStatus = mic;
+    } catch {
+      // Non-fatal in preview/non-Tauri contexts
+    }
+  }
+
+  async function togglePixelMic() {
+    micBusy = true;
+    try {
+      if (micStatus?.active || micStatus?.state === 'waiting_for_phone') {
+        micStatus = await invoke<MicStatus>('stop_continuity_mic');
+        onToast('Pixel_Mic stopped');
+      } else {
+        micStatus = await invoke<MicStatus>('start_continuity_mic');
+        onToast('Starting Pixel_Mic (PipeWire)…');
+      }
+      onRefresh();
+    } catch (e) {
+      onToast(String(e));
+    } finally {
+      micBusy = false;
+    }
+  }
+
+  async function toggleMicMute() {
+    try {
+      micStatus = await invoke<MicStatus>('set_mic_muted', {
+        muted: !(micStatus?.muted ?? false),
+      });
+    } catch (e) {
+      onToast(String(e));
+    }
+  }
+
+  async function toggleWebcam() {
+    webcamBusy = true;
+    try {
+      if (webcamStatus?.active || webcamStatus?.stream_state === 'waiting_for_phone') {
+        webcamStatus = await invoke<CameraStatus>('stop_continuity_camera');
+        webcamPreviewUrl = null;
+        showInlinePreview = false;
+        onToast('Phone webcam stopped');
+      } else {
+        const w = webcamRes === '1080p' ? 1920 : 1280;
+        const h = webcamRes === '1080p' ? 1080 : 720;
+        webcamStatus = await invoke<CameraStatus>('start_continuity_camera', {
+          facing: webcamFacing,
+          width: w,
+          height: h,
+          fps: 30,
+        });
+        showInlinePreview = true;
+        onToast(
+          webcamStatus.v4l2_ready && webcamStatus.v4l2_exclusive_caps
+            ? `Streaming to ${webcamStatus.v4l2_device}`
+            : 'Waiting for phone — check v4l2loopback command below for Firefox',
+        );
+      }
+      onRefresh();
+    } catch (e) {
+      onToast(String(e));
+    } finally {
+      webcamBusy = false;
+    }
+  }
+
+  async function openWebcamTestPreview() {
+    showInlinePreview = true;
+    try {
+      if (webcamStatus?.preview_running) {
+        webcamStatus = await invoke<CameraStatus>('close_webcam_test_preview');
+        onToast('Closed ffplay preview (ready for Google Meet)');
+      } else if (webcamStatus?.v4l2_ready && webcamStatus?.ffplay_available) {
+        const msg = await invoke<string>('open_webcam_test_preview');
+        onToast(msg);
+        void refreshWebcamStatus();
+      } else {
+        onToast('Showing inline preview (load v4l2loopback for ffplay/Firefox)');
+      }
+    } catch (e) {
+      onToast(String(e));
+    }
+  }
+
+  async function copyWebcamText(cmd: string | null | undefined, label: string) {
+    if (!cmd) return;
+    try {
+      await navigator.clipboard.writeText(cmd);
+      onToast(`${label} copied`);
+    } catch {
+      onToast('Copy command manually from box');
+    }
+  }
+
+  async function flipWebcamLens() {
+    try {
+      webcamStatus = await invoke<CameraStatus>('switch_camera_lens');
+      webcamFacing = webcamStatus.facing === 'front' ? 'front' : 'back';
+    } catch (e) {
+      onToast(String(e));
+    }
+  }
+
+  $effect(() => {
+    if (!open || tab !== 'tools') return;
+    if (!showInlinePreview && !webcamStatus?.active) return;
+    let cancelled = false;
+    const pollPreview = () => {
+      void invoke<string | null>('get_camera_preview')
+        .then((url) => {
+          if (!cancelled) webcamPreviewUrl = url;
+        })
+        .catch(() => {});
+    };
+    pollPreview();
+    const timer = setInterval(pollPreview, 250);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  });
+
+  $effect(() => {
+    if (!open || tab !== 'tools') return;
+    void refreshDynamicLock();
+    void refreshBtDevices();
+    void refreshWebcamStatus();
+    const timer = setInterval(() => {
+      void invoke<DynamicLockStatus>('get_dynamic_lock_status')
+        .then((st) => {
+          dynLockStatus = st;
+        })
+        .catch(() => {});
+      void refreshWebcamStatus();
+    }, 2000);
+    return () => clearInterval(timer);
+  });
+
+  $effect(() => {
+    if (!open || tab !== 'tools' || !micStatus?.active) return;
+    const timer = setInterval(() => {
+      void invoke<MicStatus>('get_mic_status')
+        .then((m) => {
+          micStatus = m;
+        })
+        .catch(() => {});
+    }, 500);
+    return () => clearInterval(timer);
+  });
+
+  let phoneMount = $state<PhoneMountStatus | null>(null);
+  let mountingPhone = $state(false);
+
+  async function refreshPhoneMount() {
+    try {
+      phoneMount = await invoke<PhoneMountStatus>('get_phone_mount_status');
+    } catch {
+      // Non-fatal in preview/non-Tauri contexts
+    }
+  }
+
+  async function openPixelPhotosInGallery() {
+    mountingPhone = true;
+    try {
+      const msg = await invoke<string>('open_pixel_photos_in_gallery');
+      onToast(msg);
+      void refreshPhoneMount();
+    } catch (e) {
+      onToast(String(e));
+    } finally {
+      mountingPhone = false;
+    }
+  }
+
+  async function mountPhoneInDolphin(subpath = 'Documents') {
+    mountingPhone = true;
+    try {
+      phoneMount = await invoke<PhoneMountStatus>('mount_phone_files_in_dolphin', {
+        subpath,
+      });
+      onToast(`Opened Pixel ${subpath} in Dolphin`);
+    } catch (e) {
+      onToast(String(e));
+    } finally {
+      mountingPhone = false;
+    }
+  }
+
+  async function unmountPhoneFiles() {
+    mountingPhone = true;
+    try {
+      phoneMount = await invoke<PhoneMountStatus>('unmount_phone_files');
+      onToast('Phone file share stopped');
+    } catch (e) {
+      onToast(String(e));
+    } finally {
+      mountingPhone = false;
+    }
+  }
+
+  $effect(() => {
+    if (!open || tab !== 'files') return;
+    void refreshPhoneMount();
+    const timer = setInterval(() => {
+      void refreshPhoneMount();
+    }, 2000);
+    return () => clearInterval(timer);
+  });
 
   $effect(() => {
     const uri = status?.pairing_uri ?? '';
@@ -466,6 +766,377 @@
       </div>
 
       <div class="section-card">
+        <div class="row-between">
+          <div class="peer-name-row">
+            <span
+              class="peer-dot"
+              class:on={Boolean(dynLockStatus?.enabled && (dynLockStatus?.connected || dynLockStatus?.lan_alive || dynLockStatus?.bt_seen))}
+              class:warn={Boolean(dynLockStatus?.state === 'countdown')}
+            ></span>
+            <span class="card-heading">Dynamic Lock</span>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={dynLockConfig.enabled}
+            aria-label="Toggle Dynamic Lock"
+            class="switch"
+            class:on={dynLockConfig.enabled}
+            disabled={savingDynLock || (dynLockConfig.detection_mode === 'bluetooth' && dynLockStatus?.bt_available === false)}
+            onclick={() => saveDynamicLock({ ...dynLockConfig, enabled: !dynLockConfig.enabled })}
+          >
+            <span class="thumb"></span>
+          </button>
+        </div>
+
+        <div class="seg-row" role="radiogroup" aria-label="Detection mode">
+          {#each [
+            { id: 'hybrid', label: 'Hybrid' },
+            { id: 'lan_heartbeat', label: 'LAN' },
+            { id: 'bluetooth', label: 'Bluetooth' },
+          ] as m (m.id)}
+            <button
+              type="button"
+              class="seg-btn"
+              class:active={dynLockConfig.detection_mode === m.id}
+              disabled={savingDynLock}
+              onclick={() => void saveDynamicLock({ ...dynLockConfig, detection_mode: m.id as DynamicLockMode })}
+            >
+              {m.label}
+            </button>
+          {/each}
+        </div>
+
+        {#if dynLockConfig.detection_mode !== 'lan_heartbeat'}
+          <div class="dyn-select-row">
+            <select
+              class="dyn-select"
+              aria-label="Paired Bluetooth phone"
+              value={dynLockConfig.target_mac ?? ''}
+              disabled={savingDynLock || btDevices.length === 0}
+              onchange={(e) => {
+                const val = (e.currentTarget as HTMLSelectElement).value;
+                void saveDynamicLock({
+                  ...dynLockConfig,
+                  target_mac: val ? val : null,
+                });
+              }}
+            >
+              <option value="">{btDevices.length === 0 ? 'No paired BT devices' : 'Select paired phone…'}</option>
+              {#each btDevices as dev (dev.mac)}
+                <option value={dev.mac}>
+                  {dev.name} ({dev.mac}){dev.connected ? ' •' : ''}
+                </option>
+              {/each}
+            </select>
+            <button
+              type="button"
+              class="btn-soft dyn-refresh"
+              onclick={refreshBtDevices}
+              disabled={loadingBt}
+              aria-label="Refresh Bluetooth devices"
+            >
+              {loadingBt ? '…' : 'Refresh'}
+            </button>
+          </div>
+        {/if}
+
+        <label class="dyn-slider">
+          <div class="row-between">
+            <span class="label">Grace period</span>
+            <span class="mono">{dynLockConfig.grace_period_secs}s</span>
+          </div>
+          <input
+            type="range"
+            min="5"
+            max="120"
+            step="5"
+            value={dynLockConfig.grace_period_secs}
+            oninput={(e) => {
+              dynLockConfig = {
+                ...dynLockConfig,
+                grace_period_secs: Number((e.currentTarget as HTMLInputElement).value),
+              };
+            }}
+            onchange={() => void saveDynamicLock(dynLockConfig)}
+          />
+        </label>
+
+        {#if dynLockConfig.detection_mode !== 'lan_heartbeat'}
+          <label class="dyn-slider">
+            <div class="row-between">
+              <span class="label">Signal threshold</span>
+              <span class="mono">{dynLockConfig.rssi_threshold_dbm} dBm</span>
+            </div>
+            <input
+              type="range"
+              min="-95"
+              max="-55"
+              step="5"
+              value={dynLockConfig.rssi_threshold_dbm}
+              oninput={(e) => {
+                dynLockConfig = {
+                  ...dynLockConfig,
+                  rssi_threshold_dbm: Number((e.currentTarget as HTMLInputElement).value),
+                };
+              }}
+              onchange={() => void saveDynamicLock(dynLockConfig)}
+            />
+          </label>
+        {/if}
+
+        <div class="dyn-diag-grid">
+          <span class="dyn-pill" class:ok={Boolean(dynLockStatus?.bt_paired)}>
+            Paired: {dynLockStatus?.bt_paired ? 'Yes' : 'No'}
+          </span>
+          <span class="dyn-pill" class:ok={Boolean(dynLockStatus?.bt_seen)}>
+            Seen: {dynLockStatus?.bt_seen ? 'Yes' : 'No'}
+          </span>
+          <span class="dyn-pill" class:ok={dynLockStatus?.rssi_dbm !== null && dynLockStatus?.rssi_dbm !== undefined}>
+            RSSI: {dynLockStatus?.rssi_dbm !== null && dynLockStatus?.rssi_dbm !== undefined ? `${dynLockStatus.rssi_dbm} dBm` : '—'}
+          </span>
+          <span class="dyn-pill" class:ok={Boolean(dynLockStatus?.lan_alive)}>
+            LAN: {dynLockStatus?.lan_alive ? 'Alive' : 'Offline'}
+          </span>
+          <span class="dyn-pill">
+            Last: {formatLastSeen(dynLockStatus?.last_seen_ms)}
+          </span>
+        </div>
+
+        <div class="row-between">
+          <span class="mono-small dyn-detail">
+            {dynLockStatus?.detail ?? 'Off'}
+            {#if dynLockStatus?.diagnostic_note}
+              · {dynLockStatus.diagnostic_note}
+            {/if}
+          </span>
+          <button
+            type="button"
+            class="btn-soft dyn-refresh"
+            onclick={testDynamicLockNow}
+          >
+            Test Lock
+          </button>
+        </div>
+      </div>
+
+      <div class="section-card">
+        <div class="row-between">
+          <div class="peer-name-row">
+            <span
+              class="peer-dot"
+              class:on={Boolean(webcamStatus?.stream_state === 'receiving' || (webcamStatus?.v4l2_ready && webcamStatus?.v4l2_exclusive_caps))}
+              class:warn={Boolean(webcamStatus?.stream_state === 'waiting_for_phone' || webcamStatus?.stream_state === 'error')}
+            ></span>
+            <span class="card-heading">Pixel Webcam</span>
+          </div>
+          <span class="state-tag">
+            {#if webcamStatus?.stream_state === 'error'}
+              Error
+            {:else if webcamStatus?.stream_state === 'receiving'}
+              {(webcamStatus.fps_actual ?? 0) > 0
+                ? `${webcamStatus.fps_actual!.toFixed(1)} fps`
+                : 'Live'}
+            {:else if webcamStatus?.stream_state === 'waiting_for_phone'}
+              Waiting
+            {:else if webcamStatus?.v4l2_ready && webcamStatus?.v4l2_exclusive_caps}
+              Ready
+            {:else}
+              Setup
+            {/if}
+          </span>
+        </div>
+
+        <div class="mono-small dyn-detail">
+          {#if webcamStatus?.stream_state === 'error' && webcamStatus?.last_error}
+            Error: {webcamStatus.last_error}
+          {:else if webcamStatus?.stream_state === 'receiving'}
+            Receiving {(webcamStatus.fps_actual ?? 0).toFixed(1)} fps · {webcamStatus.frames_received} frames
+            {#if webcamStatus.v4l2_device}
+              · {webcamStatus.v4l2_card_label ?? 'Pixel Webcam'} ({webcamStatus.v4l2_device})
+            {/if}
+          {:else if webcamStatus?.stream_state === 'waiting_for_phone'}
+            Waiting for phone camera stream…
+          {:else if webcamStatus?.lan_port_reachable === false}
+            LAN port 8900 unreachable — check hub/firewall
+          {:else if webcamStatus?.v4l2_ready && webcamStatus?.v4l2_device}
+            {webcamStatus.v4l2_card_label ?? 'Pixel Webcam'} ({webcamStatus.v4l2_device}) · {webcamStatus.width ?? 1280}×{webcamStatus.height ?? 720}
+            {webcamStatus.v4l2_exclusive_caps ? ' · Firefox ready' : ' · needs exclusive_caps=1'}
+            {webcamStatus.pipewire_camera_visible ? ' · PipeWire visible' : ''}
+          {:else}
+            v4l2loopback not loaded
+          {/if}
+        </div>
+
+        {#if webcamStatus?.preview_running}
+          <div class="mono-small dyn-detail setup-cmd">
+            Close ffplay preview before joining Google Meet so Firefox can open {webcamStatus.v4l2_device ?? 'Pixel Webcam'}.
+          </div>
+        {/if}
+
+        {#if showInlinePreview && webcamPreviewUrl}
+          <img src={webcamPreviewUrl} alt="Phone webcam preview" class="webcam-preview" />
+        {/if}
+
+        <div class="seg-row two-col">
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={webcamRes === '720p'}
+            onclick={() => (webcamRes = '720p')}
+          >
+            720p30
+          </button>
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={webcamRes === '1080p'}
+            onclick={() => (webcamRes = '1080p')}
+          >
+            1080p30
+          </button>
+        </div>
+
+        <div class="seg-row two-col">
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={webcamFacing === 'back'}
+            onclick={() => (webcamFacing = 'back')}
+          >
+            Back lens
+          </button>
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={webcamFacing === 'front'}
+            onclick={() => (webcamFacing = 'front')}
+          >
+            Front lens
+          </button>
+        </div>
+
+        <div class="btn-row">
+          <button
+            type="button"
+            class="btn-primary"
+            onclick={toggleWebcam}
+            disabled={webcamBusy}
+          >
+            {webcamStatus?.active || webcamStatus?.stream_state === 'waiting_for_phone'
+              ? 'Stop Webcam'
+              : 'Start Webcam'}
+          </button>
+          <button
+            type="button"
+            class="btn-soft"
+            onclick={openWebcamTestPreview}
+            disabled={webcamBusy}
+          >
+            {webcamStatus?.preview_running ? 'Close Preview' : 'Test Preview'}
+          </button>
+        </div>
+
+        {#if webcamStatus?.active}
+          <button
+            type="button"
+            class="btn-soft"
+            style="width:100%;"
+            onclick={flipWebcamLens}
+            disabled={webcamBusy}
+          >
+            Flip Lens ({webcamFacing === 'front' ? 'Front' : 'Back'})
+          </button>
+        {/if}
+
+        {#if webcamStatus?.setup_hint && (!webcamStatus.v4l2_ready || !webcamStatus.v4l2_exclusive_caps)}
+          <div class="setup-box">
+            <div class="mono-small dyn-detail setup-cmd">{webcamStatus.setup_hint}</div>
+            <div class="row-between">
+              <span class="mono-small dyn-detail">After loading, restart Firefox for Google Meet.</span>
+              <button type="button" class="btn-soft setup-copy" onclick={() => copyWebcamText(webcamStatus?.setup_hint, 'Setup command')}>
+                Copy
+              </button>
+            </div>
+          </div>
+        {/if}
+
+        {#if webcamStatus?.persist_hint}
+          <div class="setup-box">
+            <div class="row-between">
+              <span class="mono-small dyn-detail">Persist across reboots (/etc/modules-load.d + modprobe.d):</span>
+              <button type="button" class="btn-soft setup-copy" onclick={() => copyWebcamText(webcamStatus?.persist_hint, 'Persist command')}>
+                Copy
+              </button>
+            </div>
+          </div>
+        {/if}
+
+        <div class="mic-divider"></div>
+
+        <div class="row-between">
+          <div class="peer-name-row">
+            <span
+              class="peer-dot"
+              class:on={Boolean(micStatus?.state === 'streaming')}
+              class:warn={Boolean(micStatus?.state === 'waiting_for_phone' || micStatus?.state === 'muted' || micStatus?.state === 'error')}
+            ></span>
+            <span class="card-heading">Pixel_Mic</span>
+          </div>
+          <span class="state-tag">
+            {#if micStatus?.state === 'error'}
+              Error
+            {:else if micStatus?.state === 'muted'}
+              Muted
+            {:else if micStatus?.state === 'streaming'}
+              Streaming
+            {:else if micStatus?.state === 'waiting_for_phone'}
+              Waiting
+            {:else}
+              Off
+            {/if}
+          </span>
+        </div>
+
+        <div class="mic-meter-track" aria-label="Pixel_Mic level">
+          <div
+            class="mic-meter-fill"
+            style={`transform: scaleX(${((micStatus?.level_pct ?? 0) / 100).toFixed(2)});`}
+          ></div>
+        </div>
+
+        {#if micStatus?.last_error}
+          <div class="mono-small dyn-detail">Error: {micStatus.last_error}</div>
+        {:else}
+          <div class="mono-small dyn-detail">
+            PipeWire source: {micStatus?.source_label ?? 'Pixel_Mic'}
+            {micStatus?.source_visible ? ' · Active in Google Meet' : ' · Select in Meet → Microphone'}
+          </div>
+        {/if}
+
+        <div class="btn-row">
+          <button
+            type="button"
+            class="btn-primary"
+            onclick={togglePixelMic}
+            disabled={micBusy}
+          >
+            {micStatus?.active || micStatus?.state === 'waiting_for_phone'
+              ? 'Stop Mic'
+              : 'Start Mic'}
+          </button>
+          <button
+            type="button"
+            class="btn-soft"
+            onclick={toggleMicMute}
+            disabled={micBusy || !micStatus?.active}
+          >
+            {micStatus?.muted ? 'Unmute' : 'Mute'}
+          </button>
+        </div>
+      </div>
+
+      <div class="section-card">
         <div class="card-heading">Smart TV D-Pad</div>
         <div class="dpad">
           <button type="button" class="btn-soft" onclick={() => sendTvKey('Back')}>Back</button>
@@ -499,16 +1170,6 @@
             class="btn-soft"
             onclick={() =>
               runTool(
-                status?.camera?.active ? 'stop_continuity_camera' : 'start_continuity_camera',
-              )}
-          >
-            Camera: {status?.camera?.active ? 'On' : 'Off'}
-          </button>
-          <button
-            type="button"
-            class="btn-soft"
-            onclick={() =>
-              runTool(
                 status?.mic?.active ? 'stop_continuity_mic' : 'start_continuity_mic',
               )}
           >
@@ -517,6 +1178,62 @@
         </div>
       </div>
     {:else}
+      <div class="section-card">
+        <div class="row-between">
+          <div class="peer-name-row">
+            <span
+              class="peer-dot"
+              class:on={Boolean(phoneMount?.mounted || phoneMount?.phone_sharing)}
+            ></span>
+            <span class="card-heading">Pixel Photos &amp; Files</span>
+          </div>
+          <span class="state-tag">
+            {phoneMount?.phone_sharing
+              ? 'Ready'
+              : phoneMount?.mounted
+                ? 'Mounted'
+                : 'Gallery'}
+          </span>
+        </div>
+        <div class="mono-small dyn-detail">
+          {phoneMount?.phone_sharing
+            ? 'Browse Pixel photos natively in Ecosystem Gallery'
+            : (phoneMount?.detail ?? 'Open Pixel Photos in Gallery or Documents in Dolphin')}
+        </div>
+        {#if phoneMount?.all_files_granted === false}
+          <div class="mono-small dyn-detail">
+            Enable All Files Access on Pixel to see every folder.
+          </div>
+        {/if}
+        <button
+          type="button"
+          class="btn-primary"
+          style="width:100%;"
+          onclick={openPixelPhotosInGallery}
+          disabled={mountingPhone}
+        >
+          {mountingPhone ? 'Opening…' : 'Open Pixel Photos'}
+        </button>
+        <div class="btn-row">
+          <button
+            type="button"
+            class="btn-soft"
+            onclick={() => mountPhoneInDolphin('Documents')}
+            disabled={mountingPhone}
+          >
+            Documents (Dolphin)
+          </button>
+          <button
+            type="button"
+            class="btn-soft"
+            onclick={unmountPhoneFiles}
+            disabled={mountingPhone || !(phoneMount?.mounted || phoneMount?.phone_sharing)}
+          >
+            Unmount
+          </button>
+        </div>
+      </div>
+
       {#if (status?.pending_transfers?.length ?? 0) > 0}
         {#each status!.pending_transfers! as p (p.transfer_id)}
           <div class="section-card highlight">
@@ -894,6 +1611,132 @@
 
   .peer-dot.on {
     background: var(--status-connected);
+  }
+
+  .peer-dot.warn {
+    background: var(--m3-coral);
+  }
+
+  .dyn-select-row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+
+  .dyn-select {
+    flex: 1;
+    min-width: 0;
+    height: 30px;
+    padding: 0 8px;
+    border-radius: 9px;
+    border: 1px solid var(--m3-card-border);
+    background: var(--md-sys-color-surface-container);
+    color: var(--m3-ink);
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  .dyn-refresh {
+    flex-shrink: 0;
+    padding: 0 9px;
+  }
+
+  .dyn-slider {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .dyn-slider input[type='range'] {
+    width: 100%;
+    height: 16px;
+    margin: 0;
+    accent-color: var(--m3-primary);
+    cursor: pointer;
+  }
+
+  .dyn-detail {
+    white-space: normal;
+    line-height: 1.25;
+  }
+
+  .dyn-diag-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .dyn-pill {
+    font-size: 9.5px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    padding: 2px 6px;
+    border-radius: 6px;
+    background: var(--md-sys-color-surface-container);
+    color: var(--m3-ink-muted);
+    white-space: nowrap;
+  }
+
+  .dyn-pill.ok {
+    background: var(--m3-teal-container);
+    color: var(--m3-on-teal-container);
+  }
+
+  .seg-row.two-col {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .setup-box {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .setup-cmd {
+    user-select: text;
+    word-break: break-word;
+    padding: 5px 7px;
+    border-radius: 7px;
+    background: var(--md-sys-color-surface-container);
+  }
+
+  .setup-copy {
+    height: 24px;
+    padding: 0 8px;
+    font-size: 10px;
+    flex-shrink: 0;
+  }
+
+  .webcam-preview {
+    width: 100%;
+    max-height: 150px;
+    object-fit: cover;
+    border-radius: 10px;
+    background: #0d1014;
+    border: 1px solid var(--m3-card-border);
+  }
+
+  .mic-divider {
+    height: 1px;
+    background: var(--m3-card-border);
+    margin: 2px 0;
+  }
+
+  .mic-meter-track {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--md-sys-color-surface-container);
+    overflow: hidden;
+  }
+
+  .mic-meter-fill {
+    width: 100%;
+    height: 100%;
+    border-radius: 999px;
+    background: var(--m3-primary);
+    transform-origin: left center;
+    transition: transform 90ms var(--ease-out);
   }
 
   .text-danger {

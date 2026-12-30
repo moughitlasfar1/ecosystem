@@ -543,6 +543,52 @@ class EcosystemMessage {
         },
       );
 
+  factory EcosystemMessage.storageMountControl({
+    required String deviceId,
+    required String action,
+    String? protocol,
+  }) =>
+      EcosystemMessage(
+        type: 'storage_mount_control',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'action': action,
+          if (protocol != null) 'protocol': protocol,
+        },
+      );
+
+  factory EcosystemMessage.storageMountStatus({
+    required String deviceId,
+    required bool active,
+    required String protocol,
+    String? host,
+    int? port,
+    String? username,
+    String? token,
+    List<String>? roots,
+    bool? allFilesGranted,
+    String? error,
+  }) =>
+      EcosystemMessage(
+        type: 'storage_mount_status',
+        deviceId: deviceId,
+        timestamp: nowMs(),
+        id: newId(),
+        fields: {
+          'active': active,
+          'protocol': protocol,
+          if (host != null) 'host': host,
+          if (port != null) 'port': port,
+          if (username != null) 'username': username,
+          if (token != null) 'token': token,
+          if (roots != null) 'roots': roots,
+          if (allFilesGranted != null) 'all_files_granted': allFilesGranted,
+          if (error != null) 'error': error,
+        },
+      );
+
   factory EcosystemMessage.trustCircleSync({
     required String deviceId,
     required String circleId,

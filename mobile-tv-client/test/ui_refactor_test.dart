@@ -9,6 +9,7 @@ import 'package:ecosystem_mobile_tv_client/core/protocol.dart';
 import 'package:ecosystem_mobile_tv_client/core/theme_manager.dart';
 import 'package:ecosystem_mobile_tv_client/core/ui_tokens.dart';
 import 'package:ecosystem_mobile_tv_client/mobile/mobile_home.dart';
+import 'package:ecosystem_mobile_tv_client/mobile/webcam_preview_screen.dart';
 import 'package:ecosystem_mobile_tv_client/mobile/widgets/ecosystem_mesh_sheet.dart';
 import 'package:ecosystem_mobile_tv_client/mobile/widgets/one_handed_home_sheet.dart';
 import 'package:ecosystem_mobile_tv_client/tv/tv_home.dart';
@@ -300,7 +301,7 @@ void main() {
     expect(find.text('Infiniton 4K Android TV'), findsOneWidget);
     expect(find.byKey(const Key('mesh_discovered_section')), findsNothing);
     expect(find.byKey(const Key('mesh_color_swatches')), findsNothing);
-    expect(find.text('Continuity Camera'), findsNothing);
+    expect(find.text('PC Webcam'), findsNothing);
 
     // 2. Include an unpaired peer -> only the new peer shows under DISCOVERED ON WI-FI
     await tester.pumpWidget(buildSheet(const [pcPeer, tvPeer, newUnpairedPeer]));
@@ -319,7 +320,7 @@ void main() {
     await tester.ensureVisible(find.byKey(const Key('mesh_cat_continuity')));
     await tester.tap(find.byKey(const Key('mesh_cat_continuity')));
     await tester.pumpAndSettle();
-    expect(find.text('Continuity Camera'), findsOneWidget);
+    expect(find.text('PC Webcam'), findsOneWidget);
     expect(find.text('Sidecar Display'), findsOneWidget);
 
     await tester.ensureVisible(find.byKey(const Key('mesh_cat_scenes')));
@@ -417,5 +418,36 @@ void main() {
     // Cleanly unmount so background state is disposed
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
+  });
+
+  testWidgets('WebcamPreviewScreen renders idle controls cleanly at 412x915',
+      (tester) async {
+    tester.view.physicalSize = const Size(412, 915);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final bridge = _FakeTvPlatformBridge();
+    addTearDown(bridge.disposeFake);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: WebcamPreviewScreen(platformBridge: bridge),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.text('PC Webcam'), findsOneWidget);
+    expect(find.text('Start Webcam'), findsOneWidget);
+    expect(find.text('Share Mic (Pixel_Mic)'), findsOneWidget);
+    expect(find.text('720p30'), findsOneWidget);
+    expect(find.text('1080p30'), findsOneWidget);
+    expect(find.text('Back'), findsOneWidget);
+
+    await tester.tap(find.text('Back'));
+    await tester.pump();
+    expect(find.text('Front'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 }

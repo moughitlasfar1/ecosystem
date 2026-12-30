@@ -6,6 +6,7 @@ pub mod duplicates;
 pub mod ecosystem_ipc;
 pub mod google_photos;
 pub mod media_protocol;
+pub mod pixel_media;
 pub mod scanner;
 pub mod thumbnails;
 pub mod trash_ops;
@@ -40,8 +41,30 @@ pub struct GalleryAppState {
     pub thumb_cache_dir: PathBuf,
     pub gen_video_thumbs: Arc<AtomicBool>,
     pub media_stream_base_url: String,
+    pub pixel: Arc<pixel_media::PixelMediaManager>,
+    pub initial_section: String,
     pub last_scan: Mutex<Option<ScanResult>>,
     pub _watcher: Mutex<Option<watcher::FolderWatcherHandle>>,
+}
+
+#[tauri::command]
+fn get_initial_section(state: State<'_, GalleryAppState>) -> String {
+    state.initial_section.clone()
+}
+
+#[tauri::command]
+async fn sync_pixel_media(state: State<'_, GalleryAppState>) -> Result<pixel_media::PixelSyncResult, String> {
+    Ok(state.pixel.sync_library().await)
+}
+
+#[tauri::command]
+async fn save_pixel_media_to_pc(
+    state: State<'_, GalleryAppState>,
+    path: String,
+) -> Result<String, String> {
+    let (id, name) = pixel_media::parse_pixel_path(&path)
+        .ok_or_else(|| "Not a Pixel media URI".to_string())?;
+    state.pixel.save_to_pc(&id, &name).await
 }
 
 #[tauri::command]
@@ -375,11 +398,16 @@ async fn probe_video_metadata(
 }
 
 #[tauri::command]
-fn open_in_external_player(
+async fn open_in_external_player(
     state: State<'_, GalleryAppState>,
     path: String,
     player: Option<String>,
 ) -> Result<String, String> {
+    let resolved = if let Some((id, name)) = pixel_media::parse_pixel_path(&path) {
+        state.pixel.materialize_local_file(&id, &name).await?
+    } else {
+        PathBuf::from(path)
+    };
     let preferred = player.unwrap_or_else(|| {
         state
             .config
@@ -387,7 +415,7 @@ fn open_in_external_player(
             .map(|c| c.preferred_video_player.clone())
             .unwrap_or_else(|_| "mpv".to_string())
     });
-    launch_external_player(&PathBuf::from(path), &preferred)
+    launch_external_player(&resolved, &preferred)
 }
 
 #[tauri::command]
@@ -409,8 +437,18 @@ fn get_ecosystem_status() -> ecosystem_ipc::EcosystemStatus {
 }
 
 #[tauri::command]
-async fn cast_to_tv(path: String) -> Result<String, String> {
-    tokio::task::spawn_blocking(move || ecosystem_ipc::cast_image_via_pc_hub(&path))
+async fn cast_to_tv(state: State<'_, GalleryAppState>, path: String) -> Result<String, String> {
+    let resolved = if let Some((id, name)) = pixel_media::parse_pixel_path(&path) {
+        state
+            .pixel
+            .materialize_local_file(&id, &name)
+            .await?
+            .to_string_lossy()
+            .to_string()
+    } else {
+        path
+    };
+    tokio::task::spawn_blocking(move || ecosystem_ipc::cast_image_via_pc_hub(&resolved))
         .await
         .map_err(|e| format!("Cast task failed: {}", e))?
 }
@@ -556,14 +594,21 @@ pub fn run() {
     ));
     let thumb_cache_dir = freedesktop_thumb_base_dir();
     let gen_video_thumbs = Arc::new(AtomicBool::new(cfg.generate_video_thumbnails));
+    let pixel = Arc::new(pixel_media::PixelMediaManager::new(&thumb_cache_dir));
+    let initial_section = if std::env::args().any(|a| a == "--pixel") {
+        "pixel".to_string()
+    } else {
+        "library".to_string()
+    };
 
     let recents_for_watch = cfg.phone_recents_folders.clone();
     let uploads_for_watch = cfg.upload_watch_folders.clone();
     let uploader_for_setup = Arc::clone(&uploader);
     let thumb_cache_for_proto = thumb_cache_dir.clone();
     let gen_video_for_proto = Arc::clone(&gen_video_thumbs);
+    let pixel_for_proto = Arc::clone(&pixel);
 
-    let media_server = media_protocol::MediaHttpServer::start()
+    let media_server = media_protocol::MediaHttpServer::start(Arc::clone(&pixel))
         .expect("failed to start loopback media HTTP server");
     let media_stream_base_url = media_server.base_stream_url();
 
@@ -575,6 +620,8 @@ pub fn run() {
         thumb_cache_dir,
         gen_video_thumbs,
         media_stream_base_url,
+        pixel,
+        initial_section,
         last_scan: Mutex::new(None),
         _watcher: Mutex::new(None),
     };
@@ -584,11 +631,46 @@ pub fn run() {
         .register_asynchronous_uri_scheme_protocol("thumb", move |_ctx, req, responder| {
             let cache_dir = thumb_cache_for_proto.clone();
             let allow_video = gen_video_for_proto.load(Ordering::Relaxed);
+            let px = Arc::clone(&pixel_for_proto);
             let uri = req.uri().to_string();
-            tauri::async_runtime::spawn_blocking(move || {
-                let resp = handle_thumb_protocol(&cache_dir, &uri, allow_video);
-                responder.respond(resp);
+            let parsed_pixel = Url::parse(&uri).ok().and_then(|u| {
+                let mut target = None;
+                let mut is_full = false;
+                for (k, v) in u.query_pairs() {
+                    if k == "path" {
+                        target = Some(v.to_string());
+                    } else if k == "full" {
+                        is_full = v == "1" || v == "true";
+                    }
+                }
+                let p = target?;
+                let (id, name) = pixel_media::parse_pixel_path(&p)?;
+                Some((id, name, is_full))
             });
+            if let Some((id, name, is_full)) = parsed_pixel {
+                tauri::async_runtime::spawn(async move {
+                    let result = if is_full {
+                        px.get_full_image_bytes(&id, &name).await
+                    } else {
+                        px.get_thumbnail(&id).await
+                    };
+                    let resp = match result {
+                        Ok((bytes, mime)) => Response::builder()
+                            .status(200)
+                            .header("Content-Type", mime)
+                            .header("Cache-Control", "max-age=3600")
+                            .body(bytes)
+                            .unwrap(),
+                        Err(_) => Response::builder().status(404).body(Vec::new()).unwrap(),
+                    };
+                    responder.respond(resp);
+                });
+            } else {
+                tauri::async_runtime::spawn_blocking(move || {
+                    let resp = handle_thumb_protocol(&cache_dir, &uri, allow_video);
+                    responder.respond(resp);
+                });
+            }
         })
         .manage(state)
         .setup(move |app| {
@@ -610,6 +692,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_config,
+            get_initial_section,
+            sync_pixel_media,
+            save_pixel_media_to_pc,
             get_media_server_url,
             save_gallery_config,
             scan_library,

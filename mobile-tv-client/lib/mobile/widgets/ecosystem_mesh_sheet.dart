@@ -33,9 +33,15 @@ class EcosystemMeshSheet extends StatefulWidget {
   final bool accessibilityEnabled;
   final bool notifAccessEnabled;
   final bool cameraStreaming;
+  final String cameraFacing;
+  final String cameraResolution;
+  final ValueChanged<String>? onChangeCameraResolution;
   final bool micStreaming;
   final bool audioReceiving;
   final bool phoneStateGranted;
+  final bool phoneFileSharing;
+  final int phoneFileSharePort;
+  final bool allFilesAccessGranted;
 
   final VoidCallback onPairManual;
   final Future<void> Function() onRescanMdns;
@@ -50,9 +56,12 @@ class EcosystemMeshSheet extends StatefulWidget {
   final Future<({bool optIn, bool accEnabled})> Function(bool enabled)
       onToggleUniversalControl;
   final Future<void> Function() onToggleCamera;
+  final VoidCallback? onOpenWebcamScreen;
   final VoidCallback onFlipCameraLens;
   final Future<void> Function() onToggleMic;
   final Future<void> Function() onToggleAudioReceive;
+  final Future<void> Function()? onTogglePhoneFileShare;
+  final VoidCallback? onRequestAllFilesAccess;
   final VoidCallback onOpenSidecar;
   final Future<void> Function() onSnapPhotoToPc;
   final Future<void> Function() onScanDocToPc;
@@ -85,9 +94,15 @@ class EcosystemMeshSheet extends StatefulWidget {
     this.accessibilityEnabled = false,
     this.notifAccessEnabled = false,
     this.cameraStreaming = false,
+    this.cameraFacing = 'back',
+    this.cameraResolution = '720p',
+    this.onChangeCameraResolution,
     this.micStreaming = false,
     this.audioReceiving = false,
     this.phoneStateGranted = false,
+    this.phoneFileSharing = false,
+    this.phoneFileSharePort = 0,
+    this.allFilesAccessGranted = true,
     required this.onPairManual,
     required this.onRescanMdns,
     required this.onConnectAndPairPeer,
@@ -97,9 +112,12 @@ class EcosystemMeshSheet extends StatefulWidget {
     this.onChangeLocale,
     required this.onToggleUniversalControl,
     required this.onToggleCamera,
+    this.onOpenWebcamScreen,
     required this.onFlipCameraLens,
     required this.onToggleMic,
     required this.onToggleAudioReceive,
+    this.onTogglePhoneFileShare,
+    this.onRequestAllFilesAccess,
     required this.onOpenSidecar,
     required this.onSnapPhotoToPc,
     required this.onScanDocToPc,
@@ -239,6 +257,7 @@ class _EcosystemMeshSheetState extends State<EcosystemMeshSheet> {
       if (widget.cameraStreaming) 'Camera live',
       if (widget.micStreaming) 'Mic live',
       if (widget.audioReceiving) 'Audio live',
+      if (widget.phoneFileSharing) 'Files shared',
     ];
     if (active.isNotEmpty) return active.join(' · ');
     return 'Camera, Mic, Audio, Display';
@@ -964,13 +983,17 @@ class _EcosystemMeshSheetState extends State<EcosystemMeshSheet> {
         icon: widget.cameraStreaming
             ? Icons.videocam_rounded
             : Icons.videocam_outlined,
-        label: widget.cameraStreaming ? 'Stop Webcam' : 'Continuity Camera',
+        label: widget.cameraStreaming ? 'Webcam Live' : 'PC Webcam',
         active: widget.cameraStreaming,
         bg: widget.cameraStreaming ? cs.secondaryContainer : inner,
         fg: widget.cameraStreaming ? cs.onSecondaryContainer : cs.onSurface,
         onTap: () {
           Navigator.pop(context);
-          unawaited(widget.onToggleCamera());
+          if (widget.onOpenWebcamScreen != null) {
+            widget.onOpenWebcamScreen!();
+          } else {
+            unawaited(widget.onToggleCamera());
+          }
         },
       ),
       if (widget.cameraStreaming)
@@ -1045,6 +1068,24 @@ class _EcosystemMeshSheetState extends State<EcosystemMeshSheet> {
             unawaited(widget.onScanDocToPc());
           },
         ),
+      if (widget.onTogglePhoneFileShare != null)
+        _ContinuityToolTile(
+          icon: widget.phoneFileSharing
+              ? Icons.folder_shared_rounded
+              : Icons.folder_open_rounded,
+          label: widget.phoneFileSharing
+              ? (widget.phoneFileSharePort > 0
+                  ? 'Stop Share (:${widget.phoneFileSharePort})'
+                  : 'Stop File Share')
+              : 'Mount in Dolphin',
+          active: widget.phoneFileSharing,
+          bg: widget.phoneFileSharing ? cs.primaryContainer : inner,
+          fg: widget.phoneFileSharing ? cs.onPrimaryContainer : cs.onSurface,
+          onTap: () {
+            Navigator.pop(context);
+            unawaited(widget.onTogglePhoneFileShare!());
+          },
+        ),
     ];
 
     final rows = <Widget>[];
@@ -1070,6 +1111,89 @@ class _EcosystemMeshSheetState extends State<EcosystemMeshSheet> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         ...rows,
+        if (widget.onChangeCameraResolution != null) ...[
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Text(
+                'Webcam',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: cs.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(width: 8),
+              ChoiceChip(
+                label: const Text('720p30'),
+                side: BorderSide.none,
+                visualDensity: VisualDensity.compact,
+                selected: widget.cameraResolution != '1080p',
+                onSelected: (_) {
+                  HapticFeedback.selectionClick();
+                  widget.onChangeCameraResolution!('720p');
+                },
+              ),
+              const SizedBox(width: 6),
+              ChoiceChip(
+                label: const Text('1080p30'),
+                side: BorderSide.none,
+                visualDensity: VisualDensity.compact,
+                selected: widget.cameraResolution == '1080p',
+                onSelected: (_) {
+                  HapticFeedback.selectionClick();
+                  widget.onChangeCameraResolution!('1080p');
+                },
+              ),
+              const Spacer(),
+              Text(
+                widget.cameraFacing == 'front' ? 'Front' : 'Back',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: cs.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        ],
+        if (!widget.allFilesAccessGranted &&
+            widget.onRequestAllFilesAccess != null) ...[
+          const SizedBox(height: 10),
+          Material(
+            color: cs.secondaryContainer,
+            borderRadius: BorderRadius.circular(16),
+            child: ListTile(
+              dense: true,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(16),
+              ),
+              leading: Icon(Icons.folder_off_outlined,
+                  color: cs.onSecondaryContainer),
+              title: Text(
+                'Grant All Files Access',
+                style: TextStyle(
+                  fontWeight: FontWeight.w800,
+                  fontSize: 13,
+                  color: cs.onSecondaryContainer,
+                ),
+              ),
+              subtitle: Text(
+                'Needed to browse every folder in KDE Dolphin wirelessly.',
+                style: TextStyle(
+                  fontSize: 11,
+                  color: cs.onSecondaryContainer.withValues(alpha: 0.85),
+                ),
+              ),
+              trailing: Icon(Icons.open_in_new_rounded,
+                  size: 18, color: cs.onSecondaryContainer),
+              onTap: () {
+                Navigator.pop(context);
+                widget.onRequestAllFilesAccess!();
+              },
+            ),
+          ),
+        ],
         const SizedBox(height: 10),
         SwitchListTile.adaptive(
           contentPadding: const EdgeInsets.symmetric(horizontal: 4),

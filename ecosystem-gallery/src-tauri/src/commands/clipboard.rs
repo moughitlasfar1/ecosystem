@@ -99,14 +99,25 @@ pub(crate) fn write_wayland_or_x11_clipboard(mime: &str, payload: &[u8]) -> Resu
 
 #[tauri::command]
 pub async fn copy_media_to_clipboard(
+    state: tauri::State<'_, crate::GalleryAppState>,
     path: String,
     mode: String,
     is_video: bool,
 ) -> Result<CopyResult, String> {
+    let resolved_path = if let Some((id, name)) = crate::pixel_media::parse_pixel_path(&path) {
+        state
+            .pixel
+            .materialize_local_file(&id, &name)
+            .await?
+            .to_string_lossy()
+            .to_string()
+    } else {
+        path
+    };
     tokio::task::spawn_blocking(move || {
-        let p = Path::new(&path);
+        let p = Path::new(&resolved_path);
         if !p.is_file() {
-            return Err(format!("File not found: {}", path));
+            return Err(format!("File not found: {}", resolved_path));
         }
         let ext = p
             .extension()

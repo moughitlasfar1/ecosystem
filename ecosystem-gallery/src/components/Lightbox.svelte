@@ -7,6 +7,7 @@
     formatLightboxDate,
     fullImageUrl,
     isHeavyVideo,
+    isPixelPath,
     mediaUrl,
     thumbUrl,
     type CropPreset,
@@ -30,6 +31,7 @@
     onTrash,
     onOpenExternal,
     onProbeVideo,
+    onSaveToPc,
     onNotify,
     onImageEdited,
   }: {
@@ -45,6 +47,7 @@
     onTrash: (path: string) => void;
     onOpenExternal: (path: string) => void;
     onProbeVideo: (path: string) => void;
+    onSaveToPc?: (path: string) => void;
     onNotify?: (msg: string) => void;
     onImageEdited?: (savedPath: string) => void;
   } = $props();
@@ -87,6 +90,7 @@
 
   let item = $derived(items[index]);
   let isVideo = $derived(item?.kind === 'video');
+  let isPixel = $derived(!!item && isPixelPath(item.path));
   let heavyVideo = $derived(!!item && isHeavyVideo(item));
   let awaitingHeavyProbe = $derived(
     isVideo &&
@@ -100,7 +104,7 @@
   let useExternalHeavyView = $derived(
     isVideo && config.auto_open_heavy_videos_in_mpv && !forceInlineHeavy && heavyVideo,
   );
-  let isRasterEditable = $derived(!!item && item.kind === 'image' && item.ext !== 'svg');
+  let isRasterEditable = $derived(!!item && item.kind === 'image' && item.ext !== 'svg' && !isPixel);
   let stamp = $derived(item ? formatLightboxDate(item.modified_at) : { date: '', time: '' });
   let playerLabel = $derived(
     config.preferred_video_player === 'vlc'
@@ -443,9 +447,15 @@
         <button class="tb-btn" onclick={() => onCast(item.path)} title="Cast to Android TV (C)">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6" /><path d="M2 20h.01M2 16a4 4 0 0 1 4 4M2 12a8 8 0 0 1 8 8" /></svg>
         </button>
-        <button class="tb-btn danger" onclick={() => onTrash(item.path)} title="Move to Trash (Del)">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6" /><path d="M19 6l-1 14H6L5 6m5 0V4h4v2" /></svg>
-        </button>
+        {#if isPixel && onSaveToPc}
+          <button class="pill-btn primary open-ext-btn" onclick={() => onSaveToPc(item.path)} title="Save copy to Pictures/Ecosystem/Pixel">
+            Save to PC
+          </button>
+        {:else}
+          <button class="tb-btn danger" onclick={() => onTrash(item.path)} title="Move to Trash (Del)">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6" /><path d="M19 6l-1 14H6L5 6m5 0V4h4v2" /></svg>
+          </button>
+        {/if}
       </div>
     </header>
 

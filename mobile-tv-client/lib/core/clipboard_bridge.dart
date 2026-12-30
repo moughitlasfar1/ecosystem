@@ -339,15 +339,34 @@ class PlatformBridge {
     }
   }
 
-  Future<bool> startContinuityCamera({String facing = 'back'}) async {
+  Future<bool> startContinuityCamera({
+    String facing = 'back',
+    int width = 1280,
+    int height = 720,
+    int fps = 30,
+  }) async {
     try {
       return await _channel.invokeMethod<bool>(
             'startContinuityCamera',
-            {'facing': facing},
+            {
+              'facing': facing,
+              'width': width,
+              'height': height,
+              'fps': fps,
+            },
           ) ??
           false;
     } catch (_) {
       return false;
+    }
+  }
+
+  Future<Map<String, dynamic>?> getContinuityCameraStatus() async {
+    try {
+      final raw = await _channel.invokeMethod<Map>('getContinuityCameraStatus');
+      return raw == null ? null : Map<String, dynamic>.from(raw);
+    } catch (_) {
+      return null;
     }
   }
 
@@ -382,6 +401,15 @@ class PlatformBridge {
       return await _channel.invokeMethod<bool>('startContinuityMic') ?? false;
     } catch (_) {
       return false;
+    }
+  }
+
+  Future<Map<String, dynamic>?> getContinuityMicStatus() async {
+    try {
+      final raw = await _channel.invokeMethod<Map>('getContinuityMicStatus');
+      return raw == null ? null : Map<String, dynamic>.from(raw);
+    } catch (_) {
+      return null;
     }
   }
 
@@ -576,6 +604,48 @@ class PlatformBridge {
         'folder': folder,
         'relPath': relPath,
       });
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<bool> isAllFilesAccessGranted() async {
+    try {
+      return await _channel.invokeMethod<bool>('isAllFilesAccessGranted') ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> requestAllFilesAccess() async {
+    try {
+      await _channel.invokeMethod('requestAllFilesAccess');
+    } catch (_) {}
+  }
+
+  Future<Map<String, dynamic>?> startPhoneFileShare() async {
+    try {
+      final raw = await _channel.invokeMethod<Map>('startPhoneFileShare');
+      return raw == null ? null : Map<String, dynamic>.from(raw);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<Map<String, dynamic>?> stopPhoneFileShare() async {
+    try {
+      final raw = await _channel.invokeMethod<Map>('stopPhoneFileShare');
+      return raw == null ? null : Map<String, dynamic>.from(raw);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<Map<String, dynamic>?> getPhoneFileShareStatus() async {
+    try {
+      final raw = await _channel.invokeMethod<Map>('getPhoneFileShareStatus');
+      return raw == null ? null : Map<String, dynamic>.from(raw);
     } catch (_) {
       return null;
     }

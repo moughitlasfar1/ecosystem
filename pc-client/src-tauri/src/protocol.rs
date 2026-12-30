@@ -484,6 +484,33 @@ pub enum EcosystemEvent {
         error: Option<String>,
     },
 
+    #[serde(rename = "storage_mount_control")]
+    StorageMountControl {
+        action: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        protocol: Option<String>,
+    },
+
+    #[serde(rename = "storage_mount_status")]
+    StorageMountStatus {
+        active: bool,
+        protocol: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        roots: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        all_files_granted: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+
     #[serde(rename = "trust_circle_sync")]
     TrustCircleSync {
         circle_id: String,

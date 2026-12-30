@@ -473,20 +473,137 @@ class EcosystemClipboardService : Service() {
             instance?.stopAudioStream()
         }
 
-        fun startCameraStream(facing: String = "back"): Boolean {
-            return instance?.startContinuityCamera(1280, 720, 25, facing) ?: false
+        fun startCameraStream(
+            facing: String = "back",
+            width: Int = 1280,
+            height: Int = 720,
+            fps: Int = 30,
+        ): Boolean {
+            return instance?.startContinuityCamera(
+                width.coerceIn(640, 1920),
+                height.coerceIn(480, 1080),
+                fps.coerceIn(10, 30),
+                if (facing == "front") "front" else "back",
+            ) ?: false
+        }
+
+        @Volatile private var pendingPreviewSurface: android.view.Surface? = null
+
+        fun attachWebcamPreviewSurface(surface: android.view.Surface?) {
+            pendingPreviewSurface = surface
+            instance?.cameraStreamer?.attachPreviewSurface(surface)
+        }
+
+        fun getCameraStreamStatusMap(): Map<String, Any?> {
+            val svc = instance ?: return mapOf(
+                "active" to false,
+                "facing" to "back",
+                "width" to 1280,
+                "height" to 720,
+                "fps" to 30,
+                "framesSent" to 0L,
+                "status" to "idle",
+                "lastError" to null,
+            )
+            val streamer = svc.cameraStreamer
+            return mapOf(
+                "active" to (streamer?.isRunning() == true),
+                "facing" to (streamer?.getFacing() ?: svc.cameraFacing),
+                "width" to (streamer?.getResolution()?.first ?: svc.cameraWidth),
+                "height" to (streamer?.getResolution()?.second ?: svc.cameraHeight),
+                "fps" to svc.cameraFps,
+                "framesSent" to (streamer?.getSentFrames() ?: 0L),
+                "status" to (streamer?.statusText ?: "idle"),
+                "lastError" to streamer?.lastError,
+            )
         }
 
         fun stopCameraStream() {
             instance?.stopContinuityCamera()
         }
 
+        fun isAllFilesAccessGranted(): Boolean {
+            return Build.VERSION.SDK_INT < Build.VERSION_CODES.R ||
+                android.os.Environment.isExternalStorageManager()
+        }
+
+        private fun buildWebDavStatusMap(
+            snap: WebDavStorageServer.StatusSnapshot,
+        ): Map<String, Any?> = mapOf(
+            "active" to snap.active,
+            "protocol" to "webdav",
+            "port" to snap.port,
+            "roots" to snap.roots,
+            "allFilesGranted" to isAllFilesAccessGranted(),
+            "error" to snap.error,
+        )
+
+        fun startWebDavShare(context: Context, allowedPeerIp: String? = null): Map<String, Any?> {
+            val svc = instance ?: return mapOf(
+                "active" to false,
+                "protocol" to "webdav",
+                "port" to 0,
+                "roots" to emptyList<String>(),
+                "allFilesGranted" to isAllFilesAccessGranted(),
+                "error" to "Background service is not running",
+            )
+            val pcIp = allowedPeerIp ?: svc.peers["pc"]?.currentUrl?.let {
+                try { java.net.URI(it).host } catch (_: Exception) { null }
+            }
+            val snap = svc.webDavServer.start(bindPort = 0, allowedPeerIp = pcIp)
+            svc.sendWebDavStatusToPc(snap)
+            svc.refreshStatusNotification()
+            return buildWebDavStatusMap(snap)
+        }
+
+        fun stopWebDavShare(context: Context): Map<String, Any?> {
+            val svc = instance ?: return mapOf(
+                "active" to false,
+                "protocol" to "webdav",
+                "port" to 0,
+                "roots" to emptyList<String>(),
+                "allFilesGranted" to isAllFilesAccessGranted(),
+                "error" to null,
+            )
+            svc.webDavServer.stop()
+            val snap = svc.webDavServer.statusSnapshot(includeToken = false)
+            svc.sendWebDavStatusToPc(snap)
+            svc.refreshStatusNotification()
+            return buildWebDavStatusMap(snap)
+        }
+
+        fun getWebDavShareStatusMap(context: Context): Map<String, Any?> {
+            val svc = instance ?: return mapOf(
+                "active" to false,
+                "protocol" to "webdav",
+                "port" to 0,
+                "roots" to emptyList<String>(),
+                "allFilesGranted" to isAllFilesAccessGranted(),
+                "error" to null,
+            )
+            return buildWebDavStatusMap(svc.webDavServer.statusSnapshot(includeToken = false))
+        }
+
         fun switchCameraLens() {
-            instance?.cameraStreamer?.switchLens()
+            val svc = instance ?: return
+            svc.cameraFacing = if (svc.cameraFacing == "front") "back" else "front"
+            svc.cameraStreamer?.switchLens()
+            svc.refreshStatusNotification()
         }
 
         fun startMicStream(): Boolean {
             return instance?.startContinuityMic(48000, 1) ?: false
+        }
+
+        fun getMicStreamStatusMap(): Map<String, Any?> {
+            val streamer = instance?.micStreamer
+            return mapOf(
+                "active" to (streamer?.isRunning() == true),
+                "status" to (streamer?.statusText ?: "idle"),
+                "chunksSent" to (streamer?.getSentChunks() ?: 0L),
+                "levelPct" to (streamer?.getLevelPct() ?: 0),
+                "lastError" to streamer?.lastError,
+            )
         }
 
         fun stopMicStream() {
@@ -814,7 +931,12 @@ class EcosystemClipboardService : Service() {
     private var fastClipPollerThread: Thread? = null
     private var audioPlayer: AudioStreamPlayer? = null
     private var cameraStreamer: ContinuityCameraStreamer? = null
+    @Volatile private var cameraFacing: String = "back"
+    @Volatile private var cameraWidth: Int = 1280
+    @Volatile private var cameraHeight: Int = 720
+    @Volatile private var cameraFps: Int = 30
     private var micStreamer: ContinuityMicStreamer? = null
+    private val webDavServer = WebDavStorageServer()
     private var multicastLock: WifiManager.MulticastLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -1073,6 +1195,7 @@ class EcosystemClipboardService : Service() {
         stopAudioStream()
         stopContinuityCamera()
         stopContinuityMic()
+        webDavServer.stop()
         localServer?.stop()
         localServer = null
         fastClipPollerThread?.interrupt()
@@ -1218,6 +1341,10 @@ class EcosystemClipboardService : Service() {
                 state.connecting = false
                 state.authenticated = false
                 state.channel = null
+                if (role == "pc") {
+                    webDavServer.stop()
+                    stopContinuityCamera()
+                }
                 Log.w("EcosystemBg", "WS failure role=$role: ${t.message}")
                 EcosystemAccessibilityService.instance?.hideCursor()
                 EcosystemMediaSessionService.onTargetDisconnected(this@EcosystemClipboardService, role)
@@ -1232,6 +1359,10 @@ class EcosystemClipboardService : Service() {
                 state.connecting = false
                 state.authenticated = false
                 state.channel = null
+                if (role == "pc") {
+                    webDavServer.stop()
+                    stopContinuityCamera()
+                }
                 Log.i("EcosystemBg", "WS closed role=$role code=$code reason=$reason")
                 EcosystemAccessibilityService.instance?.hideCursor()
                 EcosystemMediaSessionService.onTargetDisconnected(this@EcosystemClipboardService, role)
@@ -1276,6 +1407,16 @@ class EcosystemClipboardService : Service() {
                 val ssid = getCurrentWifiSsid(this) ?: "untrusted"
                 "Paused on untrusted Wi-Fi ($ssid)"
             }
+            cameraStreamer?.isRunning() == true && micStreamer?.isRunning() == true -> {
+                "PC Webcam + Pixel Mic live"
+            }
+            cameraStreamer?.isRunning() == true -> {
+                val res = if (cameraHeight >= 1080) "1080p" else "720p"
+                val lens = if (cameraFacing == "front") "Front" else "Back"
+                "PC Webcam live (${res}${cameraFps} · $lens)"
+            }
+            micStreamer?.isRunning() == true -> "Pixel Mic live (48 kHz mono)"
+            webDavServer.isRunning() -> "Files shared for Dolphin (WebDAV :${webDavServer.getPort()})"
             activeNames.isNotEmpty() -> "Encrypted link: ${activeNames.joinToString(" • ")}"
             isRunningOnTv() && securityStore.policy.isPairingOpen() ->
                 "TV Pairing Open (PIN: ${securityStore.policy.currentPinOrNull() ?: ""})"
@@ -1822,11 +1963,15 @@ class EcosystemClipboardService : Service() {
                         "start" -> {
                             val w = obj.optInt("width", 1280)
                             val h = obj.optInt("height", 720)
-                            val fps = obj.optInt("fps", 25)
+                            val fps = obj.optInt("fps", 30)
                             val face = obj.optString("facing", "back")
                             startContinuityCamera(w, h, fps, face)
                         }
-                        "switch_lens" -> cameraStreamer?.switchLens()
+                        "switch_lens" -> {
+                            cameraFacing = if (cameraFacing == "front") "back" else "front"
+                            cameraStreamer?.switchLens()
+                            refreshStatusNotification()
+                        }
                         "stop" -> stopContinuityCamera()
                     }
                 }
@@ -2079,6 +2224,31 @@ class EcosystemClipboardService : Service() {
                     }
                 }
 
+                "storage_mount_control" -> {
+                    if (!state.authenticated || isRunningOnTv()) return
+                    val act = obj.optString("action", "status")
+                    val peerIp = state.currentUrl?.let {
+                        try { java.net.URI(it).host } catch (_: Exception) { null }
+                    }
+                    when (act) {
+                        "start" -> {
+                            val snap = webDavServer.start(bindPort = 0, allowedPeerIp = peerIp)
+                            sendWebDavStatusToPeer(ws, state, snap)
+                            refreshStatusNotification()
+                        }
+                        "stop" -> {
+                            webDavServer.stop()
+                            val snap = webDavServer.statusSnapshot(includeToken = false)
+                            sendWebDavStatusToPeer(ws, state, snap)
+                            refreshStatusNotification()
+                        }
+                        else -> {
+                            val snap = webDavServer.statusSnapshot(includeToken = true)
+                            sendWebDavStatusToPeer(ws, state, snap)
+                        }
+                    }
+                }
+
                 "trust_circle_sync" -> {
                     if (!state.authenticated) return
                     handleTrustCircleSync(obj)
@@ -2258,15 +2428,25 @@ class EcosystemClipboardService : Service() {
         )
         val ok = streamer.start()
         if (ok) {
+            pendingPreviewSurface?.let { streamer.attachPreviewSurface(it) }
             cameraStreamer = streamer
+            cameraWidth = width
+            cameraHeight = height
+            cameraFps = fps
+            cameraFacing = if (facing == "front") "front" else "back"
+            refreshStatusNotification()
         }
         return ok
     }
 
     @Synchronized
     private fun stopContinuityCamera() {
+        val wasRunning = cameraStreamer != null
         cameraStreamer?.stop()
         cameraStreamer = null
+        if (wasRunning) {
+            refreshStatusNotification()
+        }
     }
 
     @Synchronized
@@ -2569,5 +2749,47 @@ class EcosystemClipboardService : Service() {
             )
         }
         return builder.build()
+    }
+
+    private fun buildWebDavStatusEnvelope(snap: WebDavStorageServer.StatusSnapshot): String {
+        val rootsArr = JSONArray()
+        for (r in snap.roots) rootsArr.put(r)
+        val obj = JSONObject()
+            .put("type", "storage_mount_status")
+            .put("device_id", currentDeviceId(this))
+            .put("timestamp", System.currentTimeMillis())
+            .put("active", snap.active)
+            .put("protocol", "webdav")
+            .put("roots", rootsArr)
+            .put("all_files_granted", isAllFilesAccessGranted())
+        if (snap.active && snap.port > 0) {
+            obj.put("port", snap.port)
+            obj.put("username", snap.username)
+            if (!snap.token.isNullOrEmpty()) {
+                obj.put("token", snap.token)
+            }
+        }
+        if (!snap.error.isNullOrEmpty()) {
+            obj.put("error", snap.error)
+        }
+        return obj.toString()
+    }
+
+    private fun sendWebDavStatusToPeer(
+        ws: WebSocket,
+        state: PeerSocketState,
+        snap: WebDavStorageServer.StatusSnapshot,
+    ) {
+        val ch = state.channel ?: return
+        if (!state.connected || !state.authenticated) return
+        sendEncrypted(ws, ch, buildWebDavStatusEnvelope(snap))
+    }
+
+    private fun sendWebDavStatusToPc(snap: WebDavStorageServer.StatusSnapshot) {
+        val pc = peers["pc"] ?: return
+        val ws = pc.socket ?: return
+        val ch = pc.channel ?: return
+        if (!pc.connected || !pc.authenticated) return
+        sendEncrypted(ws, ch, buildWebDavStatusEnvelope(snap))
     }
 }

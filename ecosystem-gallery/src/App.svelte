@@ -18,6 +18,7 @@
     type MediaItem,
     type MemoryHighlight,
     type PixelDropPayload,
+    type PixelSyncResult,
     type ScanResult,
     type SidebarSection,
     type ThemeMode,
@@ -47,6 +48,11 @@
 
   let config = $state<GalleryConfig | null>(null);
   let libraryItems = $state<MediaItem[]>([]);
+  let pixelItems = $state<MediaItem[]>([]);
+  let pixelOnline = $state(false);
+  let pixelDetail = $state('Pixel offline — connect Pixel in Ecosystem Hub');
+  let pixelLoading = $state(false);
+  let pixelLoaded = $state(false);
   let driveItems = $state<MediaItem[]>([]);
   let folders = $state<FolderSummary[]>([]);
   let drives = $state<DriveInfo[]>([]);
@@ -106,7 +112,13 @@
     toastTimer = setTimeout(() => (toast = ''), durationMs);
   }
 
-  let activeItems = $derived(section === 'drive' ? driveItems : libraryItems);
+  let activeItems = $derived(
+    section === 'pixel'
+      ? pixelItems
+      : section === 'drive'
+        ? driveItems
+        : libraryItems,
+  );
 
   let activeMemorySet = $derived(activeMemory ? new Set(activeMemory.paths) : null);
 
@@ -168,6 +180,7 @@
   let pageTitle = $derived.by(() => {
     if (activeMemory) return activeMemory.title;
     if (section === 'library') return 'Library';
+    if (section === 'pixel') return 'Pixel';
     if (section === 'favorites') return 'Favorites';
     if (section === 'recents') return 'Recents';
     if (section === 'videos') return 'Videos';
@@ -198,6 +211,8 @@
     pushNav({ section: next, view, folder, drivePath });
     if (next === 'duplicates') {
       runDuplicateScan();
+    } else if (next === 'pixel') {
+      void refreshPixelMedia();
     } else if (next === 'drive' && drivePath) {
       loadDrive(drivePath);
     }
@@ -229,6 +244,34 @@
     selectedIndex = -1;
     if (e.section === 'duplicates') runDuplicateScan();
     else if (e.section === 'drive' && e.drivePath) loadDrive(e.drivePath);
+  }
+
+  async function refreshPixelMedia() {
+    pixelLoading = true;
+    try {
+      const res = await invoke<PixelSyncResult>('sync_pixel_media');
+      pixelItems = res.items;
+      pixelOnline = res.online;
+      pixelDetail = res.detail;
+      pixelLoaded = true;
+    } catch (err) {
+      pixelOnline = false;
+      pixelDetail = 'Pixel offline — showing cached thumbnails';
+      showToast(`Pixel sync error: ${err}`, 5000);
+    } finally {
+      pixelLoading = false;
+    }
+  }
+
+  async function savePixelToPc(path: string) {
+    try {
+      const savedPath = await invoke<string>('save_pixel_media_to_pc', { path });
+      const file = savedPath.split('/').pop() ?? savedPath;
+      showToast(`Saved to Pictures/Ecosystem/Pixel/${file}`);
+      void refreshLibrary();
+    } catch (err) {
+      showToast(`Save error: ${err}`, 5000);
+    }
   }
 
   async function refreshLibrary() {
@@ -647,15 +690,22 @@
 
     (async () => {
       try {
-        const [loaded, streamBase] = await Promise.all([
+        const [loaded, streamBase, initialSec] = await Promise.all([
           invoke<GalleryConfig>('get_config'),
           invoke<string>('get_media_server_url'),
+          invoke<string>('get_initial_section').catch(() => 'library'),
         ]);
         if (disposed) return;
         if (streamBase) setMediaServerBase(streamBase);
         config = loaded;
         view = loaded.default_view ?? 'grid';
         applyTheme(loaded.theme_mode, loaded.accent_id, loaded.match_system_theme ?? false, autoAccentHex);
+        if (initialSec === 'pixel') {
+          section = 'pixel';
+          history = [{ section: 'pixel', view, folder: null, drivePath: null }];
+          historyIdx = 0;
+          void refreshPixelMedia();
+        }
 
         if (loaded.sync_theme_with_pc) {
           const pcTheme = await invoke<{ mode: string; seed?: number; preset_id?: string | null } | null>('fetch_pc_theme');
@@ -694,10 +744,13 @@
         const u4 = await listen<PixelDropPayload>('gallery:pixel-drop', (ev) => {
           showPixelDropToast(ev.payload);
         });
+        const u5 = await listen('gallery:open-pixel-tab', () => {
+          openSection('pixel');
+        });
         if (disposed) {
-          u1(); u2(); u3(); u4();
+          u1(); u2(); u3(); u4(); u5();
         } else {
-          unlisteners.push(u1, u2, u3, u4);
+          unlisteners.push(u1, u2, u3, u4, u5);
         }
       } catch (err) {
         if (!disposed) showToast(`Startup error: ${err}`, 6000);
@@ -723,6 +776,16 @@
         <button class={section === 'library' ? 'sb-item active' : 'sb-item'} onclick={() => openSection('library')}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="16" rx="3" /><circle cx="9" cy="10" r="1.4" /><path d="M21 16l-5-5-4 4-3-3-6 6" /></svg>
           <span>Library</span>
+        </button>
+        <button class={section === 'pixel' ? 'sb-item active' : 'sb-item'} onclick={() => openSection('pixel')}>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="6" y="2" width="12" height="20" rx="2.5" /><line x1="10" y1="18.5" x2="14" y2="18.5" /></svg>
+          <span>Pixel</span>
+          {#if pixelLoaded}
+            <span class={pixelOnline ? 'dot live' : 'dot paused'} title={pixelDetail}></span>
+          {/if}
+          {#if pixelItems.length > 0}
+            <span class="sb-meta">{pixelItems.length}</span>
+          {/if}
         </button>
         <button class={section === 'favorites' ? 'sb-item active' : 'sb-item'} onclick={() => openSection('favorites')}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78L12 21.23l8.84-8.84a5.5 5.5 0 0 0 0-7.78z" /></svg>
@@ -898,7 +961,12 @@
         {/if}
 
         {#if config?.toolbar.show_refresh !== false}
-          <button class="circle-btn" onclick={refreshLibrary} disabled={loading} title="Refresh">↻</button>
+          <button
+            class="circle-btn"
+            onclick={() => (section === 'pixel' ? void refreshPixelMedia() : void refreshLibrary())}
+            disabled={loading || pixelLoading}
+            title="Refresh"
+          >↻</button>
         {/if}
 
         {#if selectedPaths.size >= 2 && section !== 'duplicates'}
@@ -961,6 +1029,17 @@
           }}
           onDismiss={() => (memoryDismissed = true)}
         />
+      {/if}
+      {#if section === 'pixel' && (!pixelOnline || pixelLoading)}
+        <div class="mem-banner">
+          <span>
+            <span class={pixelOnline ? 'dot live' : 'dot paused'} style="display:inline-block;margin-right:6px;vertical-align:middle;"></span>
+            <strong>{pixelLoading ? 'Syncing Pixel media…' : pixelDetail}</strong>
+          </span>
+          <button class="pill-btn" onclick={() => void refreshPixelMedia()} disabled={pixelLoading}>
+            {pixelLoading ? 'Syncing…' : 'Reconnect'}
+          </button>
+        </div>
       {/if}
       {#if activeMemory}
         <div class="mem-banner">
@@ -1053,6 +1132,7 @@
     onTrash={(p) => trashPaths([p])}
     onOpenExternal={openExternal}
     onProbeVideo={probeVideo}
+    onSaveToPc={savePixelToPc}
     onNotify={(msg) => showToast(msg, 4200)}
     onImageEdited={() => refreshLibrary()}
   />

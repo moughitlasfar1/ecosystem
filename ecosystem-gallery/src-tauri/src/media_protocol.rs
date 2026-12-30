@@ -8,6 +8,7 @@ use std::thread;
 use std::time::Duration;
 use url::Url;
 
+use crate::pixel_media::{is_pixel_path, parse_pixel_path, PixelMediaManager};
 use crate::scanner;
 use crate::thumbnails::mime_for_path;
 
@@ -101,7 +102,62 @@ fn read_http_head(stream: &mut TcpStream) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
-fn handle_client(mut stream: TcpStream, expected_token: &str) {
+fn proxy_pixel_stream(
+    client: &mut TcpStream,
+    method: &str,
+    id: &str,
+    range_header: Option<&str>,
+    host: &str,
+    port: u16,
+    pixel_token: &str,
+) {
+    let addr = format!("{}:{}", host, port);
+    let Ok(mut upstream) = TcpStream::connect_timeout(
+        &match addr.parse() {
+            Ok(sa) => sa,
+            Err(_) => {
+                send_empty_status(client, "502 Bad Gateway", "");
+                return;
+            }
+        },
+        Duration::from_secs(4),
+    ) else {
+        send_empty_status(client, "502 Bad Gateway", "");
+        return;
+    };
+    let _ = upstream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = upstream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let mut req = format!(
+        "{} /api/media/file/{} HTTP/1.1\r\nHost: {}:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n",
+        method, id, host, port, pixel_token
+    );
+    if let Some(r) = range_header {
+        req.push_str(&format!("Range: {}\r\n", r));
+    }
+    req.push_str("\r\n");
+    if upstream.write_all(req.as_bytes()).is_err() {
+        send_empty_status(client, "502 Bad Gateway", "");
+        return;
+    }
+    let _ = upstream.flush();
+
+    let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
+    loop {
+        match upstream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if client.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = client.flush();
+}
+
+fn handle_client(mut stream: TcpStream, expected_token: &str, pixel: &PixelMediaManager) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
@@ -170,11 +226,38 @@ fn handle_client(mut stream: TcpStream, expected_token: &str) {
         send_empty_status(&mut stream, "400 Bad Request", "");
         return;
     };
-    let p = PathBuf::from(&path_str);
-    if !p.is_file() || !scanner::is_supported_media(&p) {
-        send_empty_status(&mut stream, "404 Not Found", "");
-        return;
-    }
+
+    let p = if is_pixel_path(&path_str) {
+        let Some((id, name)) = parse_pixel_path(&path_str) else {
+            send_empty_status(&mut stream, "400 Bad Request", "");
+            return;
+        };
+        if let Some(cached) = pixel.cached_file_path(&id, &name) {
+            cached
+        } else {
+            let Some((host, port, pixel_token)) = pixel.stream_endpoint() else {
+                send_empty_status(&mut stream, "503 Service Unavailable", "");
+                return;
+            };
+            proxy_pixel_stream(
+                &mut stream,
+                &method.to_ascii_uppercase(),
+                &id,
+                range_header.as_deref(),
+                &host,
+                port,
+                &pixel_token,
+            );
+            return;
+        }
+    } else {
+        let local = PathBuf::from(&path_str);
+        if !local.is_file() || !scanner::is_supported_media(&local) {
+            send_empty_status(&mut stream, "404 Not Found", "");
+            return;
+        }
+        local
+    };
 
     let Ok(meta) = std::fs::metadata(&p) else {
         send_empty_status(&mut stream, "404 Not Found", "");
@@ -272,7 +355,7 @@ pub struct MediaHttpServer {
 }
 
 impl MediaHttpServer {
-    pub fn start() -> std::io::Result<Self> {
+    pub fn start(pixel: Arc<PixelMediaManager>) -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
 
@@ -290,9 +373,10 @@ impl MediaHttpServer {
                     };
                     let _ = stream.set_nodelay(true);
                     let tok = Arc::clone(&token_arc);
+                    let px = Arc::clone(&pixel);
                     let _ = thread::Builder::new()
                         .name("gallery-media-conn".to_string())
-                        .spawn(move || handle_client(stream, &tok));
+                        .spawn(move || handle_client(stream, &tok, &px));
                 }
             })?;
 
@@ -363,7 +447,7 @@ mod tests {
         let txt = dir.join("secret.txt");
         std::fs::write(&txt, b"nope").unwrap();
 
-        let srv = MediaHttpServer::start().unwrap();
+        let srv = MediaHttpServer::start(Arc::new(PixelMediaManager::new(&dir.join("cache")))).unwrap();
         let port = srv.port();
         let enc_vid = url::form_urlencoded::byte_serialize(vid.to_string_lossy().as_bytes())
             .collect::<String>();

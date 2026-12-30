@@ -22,6 +22,7 @@ import 'files_screen.dart';
 import 'remote_screen.dart';
 import 'sidecar_screen.dart';
 import 'touchpad_screen.dart';
+import 'webcam_preview_screen.dart';
 import 'widgets/ecosystem_mesh_sheet.dart';
 import 'widgets/one_handed_home_sheet.dart';
 import 'widgets/setup_checklist_card.dart';
@@ -92,6 +93,8 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   String? _pendingTvPin;
   bool _notifAccessEnabled = false;
   bool _cameraStreaming = false;
+  String _cameraFacing = 'back';
+  String _cameraResolution = '720p';
   bool _micStreaming = false;
   bool _audioReceiving = false;
   bool _findRinging = false;
@@ -118,6 +121,9 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
   bool _phoneStateGranted = false;
   bool _ignoringBatteryOptimizations = true;
   bool _postNotifGranted = true;
+  bool _phoneFileSharing = false;
+  int _phoneFileSharePort = 0;
+  bool _allFilesAccessGranted = true;
   bool _setupChecklistDismissed = false;
   static const _setupDismissedPrefKey = 'ecosystem_phone_setup_dismissed_v1';
   bool _nativePcConnected = false;
@@ -236,6 +242,8 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
         await widget.platformBridge.isIgnoringBatteryOptimizations();
     final postNotifOk =
         await widget.platformBridge.isPostNotificationsGranted();
+    final allFilesOk = await widget.platformBridge.isAllFilesAccessGranted();
+    final shareStatus = await widget.platformBridge.getPhoneFileShareStatus();
     if (mounted) {
       setState(() {
         _notifAccessEnabled = enabled;
@@ -244,6 +252,11 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
         _phoneStateGranted = phoneStateOk;
         _ignoringBatteryOptimizations = batteryOk;
         _postNotifGranted = postNotifOk;
+        _allFilesAccessGranted = allFilesOk;
+        if (shareStatus != null) {
+          _phoneFileSharing = shareStatus['active'] == true;
+          _phoneFileSharePort = (shareStatus['port'] as num?)?.toInt() ?? 0;
+        }
       });
     }
     await widget.platformBridge.ensureNativePeersConnected();
@@ -1885,9 +1898,17 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
         accessibilityEnabled: _accessibilityEnabled,
         notifAccessEnabled: _notifAccessEnabled,
         cameraStreaming: _cameraStreaming,
+        cameraFacing: _cameraFacing,
+        cameraResolution: _cameraResolution,
+        onChangeCameraResolution: (res) {
+          if (mounted) setState(() => _cameraResolution = res);
+        },
         micStreaming: _micStreaming,
         audioReceiving: _audioReceiving,
         phoneStateGranted: _phoneStateGranted,
+        phoneFileSharing: _phoneFileSharing,
+        phoneFileSharePort: _phoneFileSharePort,
+        allFilesAccessGranted: _allFilesAccessGranted,
         onPairManual: _showManualConnectDialog,
         onRescanMdns: _rescanMdns,
         onConnectAndPairPeer: _connectAndPair,
@@ -1961,18 +1982,60 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
           if (_cameraStreaming) {
             await widget.platformBridge.stopContinuityCamera();
             if (mounted) setState(() => _cameraStreaming = false);
-            _showToast('Continuity Camera stopped');
+            _showToast('PC Webcam stopped');
           } else {
-            final ok = await widget.platformBridge.startContinuityCamera();
+            final is1080 = _cameraResolution == '1080p';
+            final ok = await widget.platformBridge.startContinuityCamera(
+              facing: _cameraFacing,
+              width: is1080 ? 1920 : 1280,
+              height: is1080 ? 1080 : 720,
+              fps: 30,
+            );
             if (ok) {
               if (mounted) setState(() => _cameraStreaming = true);
-              _showToast('Streaming camera to PC webcam');
+              _showToast('Streaming ${_cameraResolution}30 to PC webcam');
             } else {
               _showToast('Grant Camera permission & tap again');
             }
           }
         },
+        onOpenWebcamScreen: () {
+          Navigator.of(context).push(
+            MaterialPageRoute<void>(
+              builder: (_) => WebcamPreviewScreen(
+                platformBridge: widget.platformBridge,
+                initialStreaming: _cameraStreaming,
+                initialMicStreaming: _micStreaming,
+                initialFacing: _cameraFacing,
+                initialResolution: _cameraResolution,
+                onStateChanged: ({
+                  required bool streaming,
+                  required String facing,
+                  required String resolution,
+                }) {
+                  if (!mounted) return;
+                  if (_cameraStreaming != streaming ||
+                      _cameraFacing != facing ||
+                      _cameraResolution != resolution) {
+                    setState(() {
+                      _cameraStreaming = streaming;
+                      _cameraFacing = facing;
+                      _cameraResolution = resolution;
+                    });
+                  }
+                },
+                onMicStateChanged: (active) {
+                  if (!mounted || _micStreaming == active) return;
+                  setState(() => _micStreaming = active);
+                },
+              ),
+            ),
+          );
+        },
         onFlipCameraLens: () {
+          setState(() {
+            _cameraFacing = _cameraFacing == 'front' ? 'back' : 'front';
+          });
           widget.platformBridge.switchCameraLens();
         },
         onToggleMic: () async {
@@ -2004,6 +2067,41 @@ class _MobileHomeScreenState extends State<MobileHomeScreen>
               _showToast('Connect to PC first');
             }
           }
+        },
+        onTogglePhoneFileShare: () async {
+          if (_phoneFileSharing) {
+            final st = await widget.platformBridge.stopPhoneFileShare();
+            if (mounted) {
+              setState(() {
+                _phoneFileSharing = st?['active'] == true;
+                _phoneFileSharePort = (st?['port'] as num?)?.toInt() ?? 0;
+              });
+            }
+            _showToast('Phone file share stopped');
+          } else {
+            final allOk =
+                await widget.platformBridge.isAllFilesAccessGranted();
+            final st = await widget.platformBridge.startPhoneFileShare();
+            final active = st?['active'] == true;
+            if (mounted) {
+              setState(() {
+                _allFilesAccessGranted = allOk;
+                _phoneFileSharing = active;
+                _phoneFileSharePort = (st?['port'] as num?)?.toInt() ?? 0;
+              });
+            }
+            _showToast(
+              active
+                  ? (allOk
+                      ? 'Ready for Dolphin — click Mount in Dolphin on PC'
+                      : 'Shared public folders — grant All Files Access for full browsing')
+                  : (st?['error'] as String?) ??
+                      'Failed to start phone file share',
+            );
+          }
+        },
+        onRequestAllFilesAccess: () {
+          unawaited(widget.platformBridge.requestAllFilesAccess());
         },
         onOpenSidecar: () {
           if (_pcPeer == null) return;

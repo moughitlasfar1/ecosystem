@@ -5,6 +5,8 @@ pub mod desk_companion;
 pub mod desktop_notify;
 pub mod discovery;
 pub mod doctor;
+pub mod dynamic_lock;
+pub mod files_mount;
 pub mod global_shortcut;
 pub mod guest_remote;
 pub mod input_engine;
@@ -39,6 +41,8 @@ use crate::audio_bridge::AudioSinkStatus;
 use crate::camera_bridge::CameraStatus;
 use crate::clipboard_watcher::ClipboardHistorySummary;
 use crate::discovery::DiscoveryAdvertiser;
+use crate::dynamic_lock::{BtPairedDevice, DynamicLockConfig, DynamicLockManager, DynamicLockStatus};
+use crate::files_mount::{PhoneMountStatus, PixelMediaEndpoint};
 use crate::guest_remote::{GuestRemoteManager, GuestRemoteStatus, DEFAULT_GUEST_TTL_SECS};
 use crate::media_server::{MediaRegistry, SharedFileEntry};
 use crate::mic_bridge::MicStatus;
@@ -74,6 +78,7 @@ pub struct AppContext {
     pub service_state: Arc<ServiceState>,
     pub media_registry: MediaRegistry,
     pub guest_remote: Arc<GuestRemoteManager>,
+    pub dynamic_lock: Arc<DynamicLockManager>,
     pub outbound_tx: broadcast::Sender<String>,
     pub advertiser: std::sync::Mutex<Option<DiscoveryAdvertiser>>,
 }
@@ -1158,6 +1163,7 @@ fn start_continuity_mic(
     ctx.service_state
         .session_grants
         .grant(SessionCapability::Mic, &peer_id);
+    ctx.service_state.mic.mark_waiting_for_phone();
     let env = WireEnvelope::new(
         ctx.device_id.clone(),
         EcosystemEvent::MicStreamControl {
@@ -1174,11 +1180,22 @@ fn start_continuity_mic(
 }
 
 #[tauri::command]
+fn get_mic_status(ctx: State<'_, AppContext>) -> MicStatus {
+    ctx.service_state.mic.status()
+}
+
+#[tauri::command]
+fn set_mic_muted(ctx: State<'_, AppContext>, muted: bool) -> MicStatus {
+    ctx.service_state.mic.set_muted(muted)
+}
+
+#[tauri::command]
 fn stop_continuity_mic(ctx: State<'_, AppContext>) -> MicStatus {
     ctx.service_state
         .session_grants
         .revoke(SessionCapability::Mic);
     ctx.service_state.mic.end_incoming_stream();
+    ctx.service_state.mic.mark_waiting_for_phone();
     let env = WireEnvelope::new(
         ctx.device_id.clone(),
         EcosystemEvent::MicStreamControl {
@@ -1198,6 +1215,9 @@ fn stop_continuity_mic(ctx: State<'_, AppContext>) -> MicStatus {
 fn start_continuity_camera(
     ctx: State<'_, AppContext>,
     facing: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<u32>,
     target_device_id: Option<String>,
 ) -> Result<CameraStatus, String> {
     let peer_id = ctx
@@ -1207,14 +1227,19 @@ fn start_continuity_camera(
         .session_grants
         .grant(SessionCapability::Camera, &peer_id);
     let face = facing.unwrap_or_else(|| ctx.service_state.camera.current_facing());
+    let w = width.unwrap_or(1280).clamp(640, 1920);
+    let h = height.unwrap_or(720).clamp(480, 1080);
+    let target_fps = fps.unwrap_or(30).clamp(10, 30);
     ctx.service_state.camera.set_facing(face.clone());
+    ctx.service_state.camera.set_profile(w, h, target_fps);
+    ctx.service_state.camera.mark_waiting_for_phone();
     let env = WireEnvelope::new(
         ctx.device_id.clone(),
         EcosystemEvent::CameraStreamControl {
             action: "start".to_string(),
-            width: 1280,
-            height: 720,
-            fps: 30,
+            width: w,
+            height: h,
+            fps: target_fps,
             facing: face,
             encoding: "mjpeg".to_string(),
         },
@@ -1223,6 +1248,11 @@ fn start_continuity_camera(
         let _ = ctx.outbound_tx.send(json);
     }
     Ok(ctx.service_state.camera.status())
+}
+
+#[tauri::command]
+fn get_webcam_status(ctx: State<'_, AppContext>) -> CameraStatus {
+    ctx.service_state.camera.status()
 }
 
 #[tauri::command]
@@ -1276,6 +1306,17 @@ fn switch_camera_lens(ctx: State<'_, AppContext>) -> CameraStatus {
 #[tauri::command]
 fn get_camera_preview(ctx: State<'_, AppContext>) -> Option<String> {
     ctx.service_state.camera.latest_preview_data_url()
+}
+
+#[tauri::command]
+fn open_webcam_test_preview(ctx: State<'_, AppContext>) -> Result<String, String> {
+    ctx.service_state.camera.launch_test_preview()
+}
+
+#[tauri::command]
+fn close_webcam_test_preview(ctx: State<'_, AppContext>) -> CameraStatus {
+    ctx.service_state.camera.close_test_preview();
+    ctx.service_state.camera.status()
 }
 
 #[tauri::command]
@@ -2426,11 +2467,44 @@ fn revoke_guest_remote(ctx: State<'_, AppContext>) -> GuestRemoteStatus {
     GuestRemoteStatus::default()
 }
 
+#[cfg(target_os = "linux")]
+fn install_linux_hicolor_icons(home: &str) -> Result<bool, String> {
+    let hicolor_root = PathBuf::from(home).join(".local/share/icons/hicolor");
+    let entries: [(&str, &[u8]); 4] = [
+        ("32x32/apps", include_bytes!("../icons/32x32.png")),
+        ("128x128/apps", include_bytes!("../icons/128x128.png")),
+        ("256x256/apps", include_bytes!("../icons/128x128@2x.png")),
+        ("512x512/apps", include_bytes!("../icons/icon.png")),
+    ];
+    let mut updated = false;
+    for (subdir, bytes) in entries {
+        let dir = hicolor_root.join(subdir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let dest = dir.join("ecosystem-pc.png");
+        let matches = std::fs::read(&dest)
+            .map(|existing| existing.as_slice() == bytes)
+            .unwrap_or(false);
+        if !matches {
+            std::fs::write(&dest, bytes).map_err(|e| e.to_string())?;
+            updated = true;
+        }
+    }
+    if updated {
+        let _ = std::process::Command::new("gtk-update-icon-cache")
+            .args(["-f", "-t", "--ignore-theme-index"])
+            .arg(&hicolor_root)
+            .status();
+        let _ = std::process::Command::new("kbuildsycoca6").status();
+    }
+    Ok(updated)
+}
+
 #[tauri::command]
 fn install_kde_launcher() -> Result<String, String> {
     #[cfg(target_os = "linux")]
     {
         let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
+        let _ = install_linux_hicolor_icons(&home);
         let apps_dir = PathBuf::from(&home).join(".local/share/applications");
         std::fs::create_dir_all(&apps_dir).map_err(|e| e.to_string())?;
         let exe = std::env::current_exe()
@@ -2443,7 +2517,7 @@ fn install_kde_launcher() -> Result<String, String> {
             .to_string();
         let desktop_path = apps_dir.join("ecosystem-pc.desktop");
         let content = format!(
-            "[Desktop Entry]\nType=Application\nName=Ecosystem PC Hub\nGenericName=Cross-Device Continuity Hub\nComment=Encrypted LAN Continuity for Linux, Android Phone & Android TV\nExec={0}\nIcon=network-wireless\nTerminal=false\nCategories=Utility;Network;\nKeywords=airdrop;continuity;phone;tv;clipboard;webcam;krunner;\nActions=SendToPhone;SendToTV;ControlTvMouse;ToggleWidget;OpenHub;\nStartupNotify=true\n\n[Desktop Action SendToPhone]\nName=Send File to Phone\nIcon=phone\nExec={1} --target phone --pick\n\n[Desktop Action SendToTV]\nName=Send File to Android TV\nIcon=video-television\nExec={1} --target tv --pick\n\n[Desktop Action ControlTvMouse]\nName=Control Android TV Mouse (Ctrl+Shift+M)\nIcon=input-mouse\nExec={0} --toggle-tv-mouse\n\n[Desktop Action ToggleWidget]\nName=Desktop Widget (Ctrl+Shift+E)\nIcon=network-wireless\nExec={0} --toggle-widget\n\n[Desktop Action OpenHub]\nName=Open Ecosystem Hub\nIcon=network-wireless\nExec={0}\n",
+            "[Desktop Entry]\nType=Application\nName=Ecosystem PC Hub\nGenericName=Cross-Device Continuity Hub\nComment=Encrypted LAN Continuity for Linux, Android Phone & Android TV\nExec={0}\nIcon=ecosystem-pc\nStartupWMClass=ecosystem-pc\nTerminal=false\nCategories=Utility;Network;\nKeywords=airdrop;continuity;phone;tv;clipboard;webcam;krunner;\nActions=SendToPhone;SendToTV;ControlTvMouse;ToggleWidget;OpenHub;\nStartupNotify=true\n\n[Desktop Action SendToPhone]\nName=Send File to Phone\nIcon=phone\nExec={1} --target phone --pick\n\n[Desktop Action SendToTV]\nName=Send File to Android TV\nIcon=video-television\nExec={1} --target tv --pick\n\n[Desktop Action ControlTvMouse]\nName=Control Android TV Mouse (Ctrl+Shift+M)\nIcon=input-mouse\nExec={0} --toggle-tv-mouse\n\n[Desktop Action ToggleWidget]\nName=Desktop Widget (Ctrl+Shift+E)\nIcon=ecosystem-pc\nExec={0} --toggle-widget\n\n[Desktop Action OpenHub]\nName=Open Ecosystem Hub\nIcon=ecosystem-pc\nExec={0}\n",
             exe, send_bin
         );
         std::fs::write(&desktop_path, content).map_err(|e| e.to_string())?;
@@ -2465,6 +2539,7 @@ fn install_kde_launcher() -> Result<String, String> {
         let _ = std::process::Command::new("update-desktop-database")
             .arg(&apps_dir)
             .status();
+        let _ = std::process::Command::new("kbuildsycoca6").status();
 
         Ok(desktop_path.to_string_lossy().to_string())
     }
@@ -2831,6 +2906,203 @@ fn set_desktop_widget_prefs(
 }
 
 #[tauri::command]
+fn get_dynamic_lock_config(ctx: State<'_, AppContext>) -> DynamicLockConfig {
+    ctx.dynamic_lock.get_config()
+}
+
+#[tauri::command]
+fn set_dynamic_lock_config(
+    ctx: State<'_, AppContext>,
+    config: DynamicLockConfig,
+) -> Result<DynamicLockConfig, String> {
+    ctx.dynamic_lock.set_config(config)
+}
+
+#[tauri::command]
+fn list_paired_bt_devices(ctx: State<'_, AppContext>) -> Vec<BtPairedDevice> {
+    ctx.dynamic_lock.list_paired_devices()
+}
+
+#[tauri::command]
+fn get_dynamic_lock_status(ctx: State<'_, AppContext>) -> DynamicLockStatus {
+    ctx.dynamic_lock.get_status_with_service(&ctx.service_state)
+}
+
+#[tauri::command]
+fn test_dynamic_lock(ctx: State<'_, AppContext>) -> Result<String, String> {
+    ctx.dynamic_lock.trigger_test_lock()
+}
+
+#[tauri::command]
+fn get_phone_mount_status(ctx: State<'_, AppContext>) -> PhoneMountStatus {
+    ctx.service_state.files_mount.status()
+}
+
+pub(crate) async fn ensure_phone_storage_ready(app: &tauri::AppHandle) -> Option<PixelMediaEndpoint> {
+    let ctx = app.state::<AppContext>();
+    if let Some(ep) = ctx.service_state.files_mount.media_endpoint() {
+        return Some(ep);
+    }
+    let peer_id = ctx
+        .service_state
+        .resolve_session_target(None, Some("phone"))
+        .ok()?;
+    ctx.service_state
+        .session_grants
+        .grant(SessionCapability::Storage, &peer_id);
+    let notified = ctx.service_state.files_mount.status_notify.notified();
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::StorageMountControl {
+            action: "start".to_string(),
+            protocol: Some("webdav".to_string()),
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&env) {
+        let _ = ctx.outbound_tx.send(json);
+    }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(4), notified).await;
+    ctx.service_state.files_mount.media_endpoint()
+}
+
+pub(crate) async fn get_pixel_media_endpoint_json_internal(app: &tauri::AppHandle) -> String {
+    match ensure_phone_storage_ready(app).await {
+        Some(ep) => serde_json::to_string(&ep).unwrap_or_else(|_| r#"{"online":false}"#.to_string()),
+        None => r#"{"online":false}"#.to_string(),
+    }
+}
+
+#[cfg(unix)]
+fn send_gallery_open_pixel_ipc() -> bool {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let path = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|d| d.join("ecosystem-gallery.sock"))
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .join(".config/ecosystem-gallery/gallery.sock")
+        });
+    if !path.exists() {
+        return false;
+    }
+    let Ok(mut stream) = UnixStream::connect(&path) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(1)));
+    if stream.write_all(b"open_pixel_tab\n").is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() {
+        return false;
+    }
+    line.contains("\"ok\":true")
+}
+
+#[cfg(not(unix))]
+fn send_gallery_open_pixel_ipc() -> bool {
+    false
+}
+
+#[tauri::command]
+async fn open_pixel_photos_in_gallery(app: tauri::AppHandle) -> Result<String, String> {
+    let _ = ensure_phone_storage_ready(&app).await;
+    if send_gallery_open_pixel_ipc() {
+        return Ok("Opened Pixel Photos in Ecosystem Gallery".to_string());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            candidates.push(home.join(".local/bin/ecosystem-gallery"));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join("ecosystem-gallery"));
+            }
+        }
+        candidates.push(PathBuf::from("ecosystem-gallery"));
+
+        for bin in candidates {
+            let exists = bin.as_os_str() == "ecosystem-gallery" || bin.exists();
+            if !exists {
+                continue;
+            }
+            if std::process::Command::new(&bin)
+                .arg("--pixel")
+                .spawn()
+                .is_ok()
+            {
+                return Ok("Launched Ecosystem Gallery (Pixel tab)".to_string());
+            }
+        }
+        Err("ecosystem-gallery not found (install to ~/.local/bin/ecosystem-gallery)".to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("Ecosystem Gallery is Linux-only".to_string())
+    }
+}
+
+#[tauri::command]
+async fn mount_phone_files_in_dolphin(
+    ctx: State<'_, AppContext>,
+    subpath: Option<String>,
+) -> Result<PhoneMountStatus, String> {
+    let peer_id = ctx
+        .service_state
+        .resolve_session_target(None, Some("phone"))?;
+    ctx.service_state
+        .session_grants
+        .grant(SessionCapability::Storage, &peer_id);
+
+    if !ctx.service_state.files_mount.is_ready_to_open() {
+        let notified = ctx.service_state.files_mount.status_notify.notified();
+        let env = WireEnvelope::new(
+            ctx.device_id.clone(),
+            EcosystemEvent::StorageMountControl {
+                action: "start".to_string(),
+                protocol: Some("webdav".to_string()),
+            },
+        );
+        if let Ok(json) = serde_json::to_string(&env) {
+            let _ = ctx.outbound_tx.send(json);
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), notified).await;
+    }
+
+    ctx.service_state
+        .files_mount
+        .open_in_dolphin_subpath(subpath.as_deref())
+}
+
+#[tauri::command]
+fn unmount_phone_files(ctx: State<'_, AppContext>) -> PhoneMountStatus {
+    let env = WireEnvelope::new(
+        ctx.device_id.clone(),
+        EcosystemEvent::StorageMountControl {
+            action: "stop".to_string(),
+            protocol: Some("webdav".to_string()),
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&env) {
+        let _ = ctx.outbound_tx.send(json);
+    }
+    ctx.service_state
+        .session_grants
+        .revoke(SessionCapability::Storage);
+    ctx.service_state.files_mount.unmount_local();
+    ctx.service_state.files_mount.status()
+}
+
+#[tauri::command]
 fn toggle_tv_mouse_overlay(app: tauri::AppHandle) -> bool {
     toggle_tv_mouse_overlay_internal(&app)
 }
@@ -2904,6 +3176,10 @@ pub fn run() {
         outbound_tx.clone(),
     ));
 
+    let dynamic_lock = Arc::new(DynamicLockManager::new());
+    let dynamic_lock_for_setup = Arc::clone(&dynamic_lock);
+    let service_state_for_dynlock = Arc::clone(&service_state);
+
     let app_ctx = AppContext {
         device_id: device_id.clone(),
         device_name,
@@ -2914,6 +3190,7 @@ pub fn run() {
         service_state: Arc::clone(&service_state),
         media_registry: media_registry.clone(),
         guest_remote: Arc::new(GuestRemoteManager::new()),
+        dynamic_lock,
         outbound_tx: outbound_tx.clone(),
         advertiser: std::sync::Mutex::new(advertiser),
     };
@@ -2972,10 +3249,15 @@ pub fn run() {
             stop_audio_sink,
             start_continuity_mic,
             stop_continuity_mic,
+            get_mic_status,
+            set_mic_muted,
             start_continuity_camera,
             stop_continuity_camera,
             switch_camera_lens,
             get_camera_preview,
+            open_webcam_test_preview,
+            close_webcam_test_preview,
+            get_webcam_status,
             start_display_stream,
             stop_display_stream,
             set_universal_control,
@@ -3035,10 +3317,27 @@ pub fn run() {
             toggle_desktop_widget,
             open_main_hub,
             get_desktop_widget_prefs,
-            set_desktop_widget_prefs
+            set_desktop_widget_prefs,
+            get_dynamic_lock_config,
+            set_dynamic_lock_config,
+            list_paired_bt_devices,
+            get_dynamic_lock_status,
+            test_dynamic_lock,
+            get_phone_mount_status,
+            open_pixel_photos_in_gallery,
+            mount_phone_files_in_dolphin,
+            unmount_phone_files
         ])
         .setup(move |app| {
+            #[cfg(target_os = "linux")]
+            if let Ok(home) = std::env::var("HOME") {
+                let _ = install_linux_hicolor_icons(&home);
+            }
             let _ = tray::setup_tray(app);
+            DynamicLockManager::start_watcher(
+                Arc::clone(&dynamic_lock_for_setup),
+                service_state_for_dynlock,
+            );
             global_shortcut::start_ipc_listener(app.handle().clone());
             global_shortcut::start_global_shortcut_listener(app.handle().clone());
 
@@ -3161,6 +3460,8 @@ pub fn run() {
                 let _ = service_state_for_exit
                     .desk_companion
                     .stop_recording_graceful();
+                service_state_for_exit.camera.end_incoming_stream();
+                service_state_for_exit.files_mount.cleanup_all();
             }
         });
 }

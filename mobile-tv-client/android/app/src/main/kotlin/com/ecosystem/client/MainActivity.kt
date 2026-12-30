@@ -79,6 +79,9 @@ class MainActivity : FlutterActivity() {
     private var pendingPickResult: MethodChannel.Result? = null
     private var pendingCameraResult: MethodChannel.Result? = null
     private var pendingCameraFacing: String = "back"
+    private var pendingCameraWidth: Int = 1280
+    private var pendingCameraHeight: Int = 720
+    private var pendingCameraFps: Int = 30
     private var pendingMicResult: MethodChannel.Result? = null
     private var pendingVoiceResult: MethodChannel.Result? = null
     private var pendingPostNotifResult: MethodChannel.Result? = null
@@ -96,6 +99,10 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        flutterEngine.platformViewsController.registry.registerViewFactory(
+            "com.ecosystem.client/webcam_preview",
+            WebcamPreviewViewFactory()
+        )
         val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
         platformChannel = channel
 
@@ -358,6 +365,9 @@ class MainActivity : FlutterActivity() {
 
                 "startContinuityCamera" -> {
                     val facing = call.argument<String>("facing") ?: "back"
+                    val width = (call.argument<Int>("width") ?: 1280).coerceIn(640, 1920)
+                    val height = (call.argument<Int>("height") ?: 720).coerceIn(480, 1080)
+                    val fps = (call.argument<Int>("fps") ?: 30).coerceIn(10, 30)
                     val granted = ContextCompat.checkSelfPermission(
                         this,
                         Manifest.permission.CAMERA
@@ -366,14 +376,21 @@ class MainActivity : FlutterActivity() {
                         pendingCameraResult?.success(false)
                         pendingCameraResult = result
                         pendingCameraFacing = facing
+                        pendingCameraWidth = width
+                        pendingCameraHeight = height
+                        pendingCameraFps = fps
                         ActivityCompat.requestPermissions(
                             this,
                             arrayOf(Manifest.permission.CAMERA),
                             8902
                         )
                     } else {
-                        result.success(EcosystemClipboardService.startCameraStream(facing))
+                        result.success(EcosystemClipboardService.startCameraStream(facing, width, height, fps))
                     }
+                }
+
+                "getContinuityCameraStatus" -> {
+                    result.success(EcosystemClipboardService.getCameraStreamStatusMap())
                 }
 
                 "stopContinuityCamera" -> {
@@ -411,6 +428,10 @@ class MainActivity : FlutterActivity() {
                     } else {
                         result.success(EcosystemClipboardService.startMicStream())
                     }
+                }
+
+                "getContinuityMicStatus" -> {
+                    result.success(EcosystemClipboardService.getMicStreamStatusMap())
                 }
 
                 "stopContinuityMic" -> {
@@ -661,6 +682,47 @@ class MainActivity : FlutterActivity() {
                     result.success(staged)
                 }
 
+                "isAllFilesAccessGranted" -> {
+                    result.success(EcosystemClipboardService.isAllFilesAccessGranted())
+                }
+
+                "requestAllFilesAccess" -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        try {
+                            startActivity(
+                                Intent(
+                                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                    Uri.parse("package:$packageName")
+                                ).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                            )
+                        } catch (_: Exception) {
+                            try {
+                                startActivity(
+                                    Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION).apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                )
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                    result.success(EcosystemClipboardService.isAllFilesAccessGranted())
+                }
+
+                "startPhoneFileShare" -> {
+                    result.success(EcosystemClipboardService.startWebDavShare(this))
+                }
+
+                "stopPhoneFileShare" -> {
+                    result.success(EcosystemClipboardService.stopWebDavShare(this))
+                }
+
+                "getPhoneFileShareStatus" -> {
+                    result.success(EcosystemClipboardService.getWebDavShareStatusMap(this))
+                }
+
                 "consumePendingLaunchAction" -> {
                     val act = pendingLaunchAction
                     pendingLaunchAction = null
@@ -892,7 +954,12 @@ class MainActivity : FlutterActivity() {
             val granted = grantResults.isNotEmpty() &&
                 grantResults[0] == PackageManager.PERMISSION_GRANTED
             if (granted) {
-                val ok = EcosystemClipboardService.startCameraStream(pendingCameraFacing)
+                val ok = EcosystemClipboardService.startCameraStream(
+                    pendingCameraFacing,
+                    pendingCameraWidth,
+                    pendingCameraHeight,
+                    pendingCameraFps
+                )
                 cb?.success(ok)
             } else {
                 cb?.success(false)

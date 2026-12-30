@@ -18,6 +18,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
 import android.util.Size
+import android.view.Surface
 import androidx.core.content.ContextCompat
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -280,23 +281,50 @@ class ContinuityCameraStreamer(
     @Volatile private var cameraDevice: CameraDevice? = null
     @Volatile private var captureSession: CameraCaptureSession? = null
     @Volatile private var imageReader: ImageReader? = null
+    @Volatile private var previewSurface: Surface? = null
+    @Volatile var statusText: String = "idle"
+        private set
+    @Volatile var lastError: String? = null
+        private set
     private var bgThread: HandlerThread? = null
     private var bgHandler: Handler? = null
     private var lastFrameMs: Long = 0L
-    private var sentFrames: Long = 0L
+    @Volatile private var sentFrames: Long = 0L
 
     fun isRunning(): Boolean = running.get()
+
+    fun getSentFrames(): Long = sentFrames
+
+    fun getFacing(): String = facing
+
+    fun getResolution(): Pair<Int, Int> = Pair(chosenWidth, chosenHeight)
+
+    fun attachPreviewSurface(surface: Surface?) {
+        val validSurface = if (surface != null && surface.isValid) surface else null
+        previewSurface = validSurface
+        if (running.get() && streamReady.get()) {
+            bgHandler?.post {
+                val cam = cameraDevice ?: return@post
+                val reader = imageReader ?: return@post
+                configureCaptureSession(cam, reader, validSurface)
+            }
+        }
+    }
 
     fun start(): Boolean {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA)
             != PackageManager.PERMISSION_GRANTED
         ) {
+            lastError = "Camera permission not granted"
+            statusText = "error"
             Log.w(TAG, "Cannot start Continuity Camera: CAMERA permission not granted")
             return false
         }
         if (!running.compareAndSet(false, true)) return true
 
         sentFrames = 0L
+        lastError = null
+        statusText = "connecting"
         val thread = HandlerThread("ecosystem-continuity-camera").apply { start() }
         bgThread = thread
         bgHandler = Handler(thread.looper)
@@ -309,6 +337,8 @@ class ContinuityCameraStreamer(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                lastError = t.message ?: "WebSocket connection failed"
+                statusText = "error"
                 Log.e(TAG, "Camera WebSocket failure: ${t.message}", t)
                 stop()
             }
@@ -448,6 +478,8 @@ class ContinuityCameraStreamer(
                                 .toString()
                         )
                     } else {
+                        lastError = "Auth rejected: ${inner.optString("reason")}"
+                        statusText = "error"
                         Log.e(TAG, "Camera auth rejected: ${inner.optString("reason")}")
                         stop()
                     }
@@ -460,6 +492,8 @@ class ContinuityCameraStreamer(
                 }
             }
         } catch (e: Exception) {
+            lastError = e.message ?: "Camera control error"
+            statusText = "error"
             Log.e(TAG, "Camera control error: ${e.message}", e)
             stop()
         }
@@ -500,6 +534,78 @@ class ContinuityCameraStreamer(
         }
     }
 
+    private fun configureCaptureSession(
+        camera: CameraDevice,
+        reader: ImageReader,
+        extraPreviewSurface: Surface?
+    ) {
+        if (!running.get()) return
+        try {
+            captureSession?.close()
+        } catch (_: Exception) {}
+        captureSession = null
+
+        val targets = mutableListOf<Surface>(reader.surface)
+        if (extraPreviewSurface != null && extraPreviewSurface.isValid) {
+            targets.add(extraPreviewSurface)
+        }
+        try {
+            @Suppress("DEPRECATION")
+            camera.createCaptureSession(
+                targets,
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(session: CameraCaptureSession) {
+                        if (!running.get()) {
+                            try { session.close() } catch (_: Exception) {}
+                            return
+                        }
+                        captureSession = session
+                        try {
+                            val reqBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                            reqBuilder.addTarget(reader.surface)
+                            if (extraPreviewSurface != null && extraPreviewSurface.isValid) {
+                                reqBuilder.addTarget(extraPreviewSurface)
+                            }
+                            reqBuilder.set(
+                                CaptureRequest.CONTROL_AF_MODE,
+                                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                            )
+                            session.setRepeatingRequest(reqBuilder.build(), null, bgHandler)
+                            statusText = "streaming"
+                            lastError = null
+                            Log.i(
+                                TAG,
+                                "Continuity Camera capture session ACTIVE (preview=${extraPreviewSurface != null})"
+                            )
+                        } catch (e: Exception) {
+                            lastError = e.message ?: "setRepeatingRequest failed"
+                            statusText = "error"
+                            Log.e(TAG, "setRepeatingRequest failed: ${e.message}", e)
+                        }
+                    }
+
+                    override fun onConfigureFailed(session: CameraCaptureSession) {
+                        if (extraPreviewSurface != null) {
+                            Log.w(TAG, "Capture session failed with preview surface; retrying stream-only")
+                            configureCaptureSession(camera, reader, null)
+                        } else {
+                            lastError = "Camera capture session configure failed"
+                            statusText = "error"
+                            Log.e(TAG, "Camera capture session configure failed")
+                            stop()
+                        }
+                    }
+                },
+                bgHandler
+            )
+        } catch (e: Exception) {
+            lastError = e.message ?: "createCaptureSession failed"
+            statusText = "error"
+            Log.e(TAG, "createCaptureSession failed: ${e.message}", e)
+            stop()
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private fun openCamera() {
         if (!running.get()) return
@@ -519,6 +625,8 @@ class ContinuityCameraStreamer(
                 }
             }
             val camId = chosenId ?: manager.cameraIdList.firstOrNull() ?: run {
+                lastError = "No camera found on device"
+                statusText = "error"
                 Log.e(TAG, "No camera found on device")
                 return
             }
@@ -547,54 +655,28 @@ class ContinuityCameraStreamer(
                     }
                     Log.i(TAG, "Camera2 device opened; configuring capture session")
                     cameraDevice = camera
-                    try {
-                        @Suppress("DEPRECATION")
-                        camera.createCaptureSession(
-                            listOf(reader.surface),
-                            object : CameraCaptureSession.StateCallback() {
-                                override fun onConfigured(session: CameraCaptureSession) {
-                                    if (!running.get()) return
-                                    captureSession = session
-                                    try {
-                                        val reqBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
-                                        reqBuilder.addTarget(reader.surface)
-                                        reqBuilder.set(
-                                            CaptureRequest.CONTROL_AF_MODE,
-                                            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
-                                        )
-                                        session.setRepeatingRequest(reqBuilder.build(), null, bgHandler)
-                                        Log.i(TAG, "Continuity Camera capture session ACTIVE")
-                                    } catch (e: Exception) {
-                                        Log.e(TAG, "setRepeatingRequest failed: ${e.message}", e)
-                                    }
-                                }
-
-                                override fun onConfigureFailed(session: CameraCaptureSession) {
-                                    Log.e(TAG, "Camera capture session configure failed")
-                                    stop()
-                                }
-                            },
-                            bgHandler
-                        )
-                    } catch (e: Exception) {
-                        Log.e(TAG, "createCaptureSession failed: ${e.message}", e)
-                        stop()
-                    }
+                    configureCaptureSession(camera, reader, previewSurface)
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
+                    lastError = "Camera disconnected"
+                    statusText = "error"
                     Log.w(TAG, "Camera2 disconnected")
                     camera.close()
                     stop()
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
+                    lastError = "Camera error code=$error"
+                    statusText = "error"
                     Log.e(TAG, "Camera2 error code=$error")
                     camera.close()
                     stop()
                 }
             }, bgHandler)
         } catch (e: Exception) {
+            lastError = e.message ?: "openCamera failed"
+            statusText = "error"
             Log.e(TAG, "openCamera failed: ${e.message}", e)
             stop()
         }
@@ -714,6 +796,9 @@ class ContinuityCameraStreamer(
     fun stop() {
         if (!running.compareAndSet(true, false)) return
         streamReady.set(false)
+        if (statusText != "error") {
+            statusText = "stopped"
+        }
         closeCameraOnly()
         try { socket?.close(1000, "Camera stopped") } catch (_: Exception) {}
         socket = null

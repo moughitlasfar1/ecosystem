@@ -8,6 +8,7 @@ export type ClipboardCopyMode = 'smart' | 'image' | 'uri';
 
 export type SidebarSection =
   | 'library'
+  | 'pixel'
   | 'favorites'
   | 'recents'
   | 'videos'
@@ -150,6 +151,17 @@ export interface PixelDropPayload {
   path: string;
   name: string;
   kind: MediaKind;
+}
+
+export interface PixelSyncResult {
+  online: boolean;
+  items: MediaItem[];
+  cached_count: number;
+  detail: string;
+}
+
+export function isPixelPath(path: string): boolean {
+  return path.startsWith('pixel://');
 }
 
 export type CropPreset = 'free' | '1:1' | '16:9' | '9:16';

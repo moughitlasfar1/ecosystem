@@ -20,9 +20,10 @@ import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.sqrt
 
 /**
- * Continuity Microphone streamer (Android VOICE_COMMUNICATION AudioRecord -> AEAD binary PCM -> Linux PipeWire Ecosystem_Mic).
+ * Continuity Microphone streamer (Android VOICE_COMMUNICATION AudioRecord -> AEAD binary PCM -> Linux PipeWire Pixel_Mic).
  */
 class ContinuityMicStreamer(
     private val context: Context,
@@ -36,6 +37,23 @@ class ContinuityMicStreamer(
         private const val TAG = "EcosystemMic"
         // 20 ms of 48 kHz mono 16-bit PCM = 960 samples * 2 bytes = 1,920 bytes
         private const val FRAME_BYTES = 1920
+
+        fun computeRmsLevelPct(pcm: ByteArray, length: Int): Int {
+            val usable = length.coerceAtMost(pcm.size)
+            val samples = usable / 2
+            if (samples <= 0) return 0
+            var sumSq = 0.0
+            var i = 0
+            while (i + 1 < usable) {
+                val lo = pcm[i].toInt() and 0xFF
+                val hi = pcm[i + 1].toInt()
+                val s = ((hi shl 8) or lo).toShort().toDouble() / 32768.0
+                sumSq += s * s
+                i += 2
+            }
+            val rms = sqrt(sumSq / samples.toDouble())
+            return (rms * 260.0).toInt().coerceIn(0, 100)
+        }
     }
 
     private val running = AtomicBoolean(false)
@@ -47,18 +65,35 @@ class ContinuityMicStreamer(
     @Volatile private var socket: WebSocket? = null
     @Volatile private var channel: SecureChannelKt? = null
     @Volatile private var recorder: AudioRecord? = null
+    @Volatile var statusText: String = "idle"
+        private set
+    @Volatile var lastError: String? = null
+        private set
+    @Volatile private var sentChunks: Long = 0L
+    @Volatile private var levelPct: Int = 0
     private var captureThread: Thread? = null
 
     fun isRunning(): Boolean = running.get()
+
+    fun getSentChunks(): Long = sentChunks
+
+    fun getLevelPct(): Int = if (running.get()) levelPct else 0
 
     fun start(): Boolean {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
         ) {
+            lastError = "Microphone permission not granted"
+            statusText = "error"
             Log.w(TAG, "Cannot start Continuity Mic: RECORD_AUDIO permission not granted")
             return false
         }
         if (!running.compareAndSet(false, true)) return true
+
+        sentChunks = 0L
+        levelPct = 0
+        lastError = null
+        statusText = "connecting"
 
         val req = Request.Builder().url(wsUrl).build()
         socket = client.newWebSocket(req, object : WebSocketListener() {
@@ -67,6 +102,8 @@ class ContinuityMicStreamer(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                lastError = t.message ?: "Mic WebSocket connection failed"
+                statusText = "error"
                 Log.e(TAG, "Mic WebSocket failure: ${t.message}")
                 stop()
             }
@@ -91,6 +128,8 @@ class ContinuityMicStreamer(
                 val srvSig = outer.optString("server_signature", "")
 
                 if (securityStore.trustCircle.isRevoked(serverId)) {
+                    lastError = "PC identity revoked"
+                    statusText = "error"
                     ws.close(4003, "Revoked server")
                     return
                 }
@@ -102,6 +141,8 @@ class ContinuityMicStreamer(
                     outer.optJSONObject("device_cert")
                 )
                 if (!trustedByPin && !trustedByCircle) {
+                    lastError = "PC identity not trusted"
+                    statusText = "error"
                     ws.close(4003, "Unpinned server")
                     return
                 }
@@ -118,6 +159,8 @@ class ContinuityMicStreamer(
 
                 val transcript = CryptoPrimitives.serverHandshakeTranscript(serverId, srvNonce, srvEph, srvHelloHash)
                 if (!CryptoPrimitives.ed25519Verify(srvPubB64, transcript, srvSig)) {
+                    lastError = "Bad PC signature"
+                    statusText = "error"
                     ws.close(4003, "Bad signature")
                     return
                 }
@@ -138,7 +181,7 @@ class ContinuityMicStreamer(
                         .put("client_nonce", CryptoPrimitives.encodeBase64(cliNonce))
                         .put("proto", JSONObject().put("major", 1).put("minor", 1))
                         .put("caps", JSONArray(myCaps))
-                        .put("app_version", "0.8.0")
+                        .put("app_version", "2.0.0")
                         .toString()
                 )
 
@@ -187,6 +230,8 @@ class ContinuityMicStreamer(
                                 .toString()
                         )
                     } else {
+                        lastError = "Mic auth rejected: ${inner.optString("reason")}"
+                        statusText = "error"
                         stop()
                     }
                 }
@@ -197,6 +242,8 @@ class ContinuityMicStreamer(
                 }
             }
         } catch (e: Exception) {
+            lastError = e.message ?: "Mic stream error"
+            statusText = "error"
             Log.e(TAG, "Mic stream error: ${e.message}", e)
             stop()
         }
@@ -223,6 +270,8 @@ class ContinuityMicStreamer(
             minBuf
         )
         if (rec.state != AudioRecord.STATE_INITIALIZED) {
+            lastError = "AudioRecord failed to initialize"
+            statusText = "error"
             Log.e(TAG, "AudioRecord failed to initialize")
             rec.release()
             stop()
@@ -230,6 +279,8 @@ class ContinuityMicStreamer(
         }
         recorder = rec
         rec.startRecording()
+        statusText = "streaming"
+        lastError = null
 
         captureThread = Thread({
             val buf = ByteArray(FRAME_BYTES)
@@ -237,6 +288,7 @@ class ContinuityMicStreamer(
             while (running.get() && streamReady.get()) {
                 val read = rec.read(buf, 0, buf.size)
                 if (read <= 0) continue
+                levelPct = computeRmsLevelPct(buf, read)
                 val ws = socket ?: break
                 val ch = channel ?: break
                 if (ws.queueSize() > 128 * 1024L) continue
@@ -247,6 +299,7 @@ class ContinuityMicStreamer(
                     out.putInt(counter.toInt())
                     out.put(ct)
                     ws.send(ByteString.of(*out.array()))
+                    sentChunks += 1
                 } catch (_: Exception) {
                     break
                 }
@@ -271,6 +324,10 @@ class ContinuityMicStreamer(
     fun stop() {
         if (!running.compareAndSet(true, false)) return
         streamReady.set(false)
+        levelPct = 0
+        if (statusText != "error") {
+            statusText = "stopped"
+        }
         try {
             recorder?.stop()
             recorder?.release()
@@ -280,6 +337,6 @@ class ContinuityMicStreamer(
         socket = null
         channel = null
         captureThread = null
-        Log.i(TAG, "Continuity Mic stopped")
+        Log.i(TAG, "Continuity Mic stopped (chunks=$sentChunks)")
     }
 }

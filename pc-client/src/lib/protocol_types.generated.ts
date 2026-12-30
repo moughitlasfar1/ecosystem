@@ -38,6 +38,8 @@ export type EcosystemEventType =
   | "device_quick_action" |
   | "storage_list_request" |
   | "storage_list_response" |
+  | "storage_mount_control" |
+  | "storage_mount_status" |
   | "trust_circle_sync" |
   | "audio_stream_control" |
   | "mic_stream_control" |
@@ -95,6 +97,8 @@ export const ECOSYSTEM_EVENT_TYPES: readonly EcosystemEventType[] = [
   "device_quick_action",
   "storage_list_request",
   "storage_list_response",
+  "storage_mount_control",
+  "storage_mount_status",
   "trust_circle_sync",
   "audio_stream_control",
   "mic_stream_control",
@@ -170,6 +174,8 @@ export const ECOSYSTEM_REQUIRED_FIELDS: Record<EcosystemEventType, readonly stri
   "device_quick_action": ["action", "target"],
   "storage_list_request": ["request_id", "folder"],
   "storage_list_response": ["request_id", "folder", "entries"],
+  "storage_mount_control": ["action"],
+  "storage_mount_status": ["active", "protocol"],
   "trust_circle_sync": ["circle_id", "circle_pubkey", "certificates", "crl_version", "revoked_device_ids", "crl_signature"],
   "audio_stream_control": ["action"],
   "mic_stream_control": ["action"],

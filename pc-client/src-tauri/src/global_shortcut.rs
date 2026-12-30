@@ -22,6 +22,7 @@ pub enum IpcCommand {
     CastStop,
     CopyImage(String),
     GetTheme,
+    GetPixelMediaEndpoint,
     TvStatus,
     TvWake,
 }
@@ -81,7 +82,7 @@ const KDE_SHORTCUTS: [KdeShortcutSpec; 3] = [
         name: POPOVER_COMPONENT_FRIENDLY,
         comment: "Toggle the Ecosystem Control Center popover (Super+E or Super+Shift+E)",
         cli_flag: "--toggle-popover",
-        icon: "preferences-system-network",
+        icon: "ecosystem-pc",
         qt_key: META_E_QT_KEY,
         shortcut_label: "Super+E",
         fallback_qt_key: Some(META_SHIFT_E_QT_KEY),
@@ -103,7 +104,7 @@ const KDE_SHORTCUTS: [KdeShortcutSpec; 3] = [
         name: WIDGET_COMPONENT_FRIENDLY,
         comment: "Toggle the Ecosystem Desktop Companion Widget (Ctrl+Shift+E)",
         cli_flag: "--toggle-widget",
-        icon: "network-wireless",
+        icon: "ecosystem-pc",
         qt_key: CTRL_SHIFT_E_QT_KEY,
         shortcut_label: "Ctrl+Shift+E",
         fallback_qt_key: None,
@@ -155,6 +156,7 @@ pub fn parse_ipc_command(line: &str) -> Option<IpcCommand> {
         "toggle_widget" => Some(IpcCommand::ToggleWidget),
         "show_main" => Some(IpcCommand::ShowMain),
         "get_theme" => Some(IpcCommand::GetTheme),
+        "get_pixel_media_endpoint" => Some(IpcCommand::GetPixelMediaEndpoint),
         "tv_status" => Some(IpcCommand::TvStatus),
         "tv_wake" => Some(IpcCommand::TvWake),
         "cast_stop" => Some(IpcCommand::CastStop),
@@ -349,6 +351,9 @@ pub fn start_ipc_listener(app: tauri::AppHandle) {
                     }
                     Some(IpcCommand::GetTheme) => {
                         format!("{}\n", crate::get_theme_json_internal(&app_clone))
+                    }
+                    Some(IpcCommand::GetPixelMediaEndpoint) => {
+                        format!("{}\n", crate::get_pixel_media_endpoint_json_internal(&app_clone).await)
                     }
                     Some(IpcCommand::TvStatus) => {
                         format!("{{\"tv_connected\":{}}}\n", crate::has_tv_connected_internal(&app_clone))

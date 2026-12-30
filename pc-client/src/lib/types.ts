@@ -132,19 +132,42 @@ export interface AudioSinkStatus {
 export interface CameraStatus {
   active: boolean;
   facing: string;
+  width?: number;
+  height?: number;
+  target_fps?: number;
+  fps_actual?: number;
+  encoding?: string;
   rotation?: number;
   mirror?: boolean;
   v4l2_device?: string | null;
+  v4l2_card_label?: string | null;
   v4l2_ready: boolean;
+  v4l2_exclusive_caps?: boolean;
+  v4l2_module_installed?: boolean;
+  pipewire_camera_visible?: boolean;
+  ffmpeg_available?: boolean;
+  ffplay_available?: boolean;
+  preview_running?: boolean;
+  lan_port_reachable?: boolean;
+  stream_state?: 'off' | 'waiting_for_phone' | 'receiving' | 'error' | string;
+  last_error?: string | null;
+  setup_hint?: string | null;
+  persist_hint?: string | null;
   frames_received: number;
 }
 
 export interface MicStatus {
   active: boolean;
+  muted?: boolean;
+  state?: 'off' | 'waiting_for_phone' | 'streaming' | 'muted' | 'error' | string;
   source_name: string;
+  source_label?: string;
+  source_visible?: boolean;
+  level_pct?: number;
   sample_rate: number;
   channels: number;
   chunks_received: number;
+  last_error?: string | null;
 }
 
 export interface DisplayStreamStatus {
@@ -332,4 +355,62 @@ export interface HubStatus {
   active_transfers?: TransferSummary[];
   pending_transfers?: PendingTransferPrompt[];
   theme_state?: ThemeSyncState | null;
+}
+
+export type DynamicLockMode = 'bluetooth' | 'lan_heartbeat' | 'hybrid';
+
+export interface DynamicLockConfig {
+  enabled: boolean;
+  target_mac: string | null;
+  rssi_threshold_dbm: number;
+  grace_period_secs: number;
+  detection_mode: DynamicLockMode;
+}
+
+export interface BtPairedDevice {
+  mac: string;
+  name: string;
+  connected: boolean;
+  rssi_dbm?: number | null;
+}
+
+export interface DynamicLockStatus {
+  enabled: boolean;
+  detection_mode: DynamicLockMode;
+  target_mac: string | null;
+  target_name?: string | null;
+  state: 'disabled' | 'no_target' | 'waiting_for_device' | 'armed' | 'countdown' | 'locked' | 'unsupported' | string;
+  connected: boolean;
+  rssi_dbm?: number | null;
+  lan_alive: boolean;
+  lan_peer_name?: string | null;
+  bt_service_active: boolean;
+  bt_adapter_powered: boolean;
+  bt_paired: boolean;
+  bt_trusted: boolean;
+  bt_seen: boolean;
+  last_seen_ms?: number | null;
+  diagnostic_note: string;
+  rssi_threshold_dbm: number;
+  grace_period_secs: number;
+  grace_remaining_secs?: number | null;
+  last_locked_at_ms?: number | null;
+  bt_available: boolean;
+  detail: string;
+}
+
+export interface PhoneMountStatus {
+  phone_sharing: boolean;
+  mounted: boolean;
+  backend: 'dolphin_kio' | 'rclone_fuse' | 'none' | string;
+  protocol: string;
+  endpoint_display?: string | null;
+  mount_point?: string | null;
+  roots: string[];
+  all_files_granted?: boolean | null;
+  dolphin_available: boolean;
+  kioclient_available: boolean;
+  rclone_available: boolean;
+  error?: string | null;
+  detail: string;
 }

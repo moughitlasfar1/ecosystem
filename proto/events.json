@@ -70,6 +70,8 @@
         "device_quick_action",
         "storage_list_request",
         "storage_list_response",
+        "storage_mount_control",
+        "storage_mount_status",
         "trust_circle_sync",
         "audio_stream_control",
         "mic_stream_control",
@@ -527,6 +529,29 @@
         "error": { "type": "string" }
       },
       "required": ["request_id", "folder", "entries"]
+    },
+    {
+      "properties": {
+        "type": { "const": "storage_mount_control" },
+        "action": { "type": "string", "enum": ["start", "stop", "status"] },
+        "protocol": { "type": "string", "enum": ["webdav"] }
+      },
+      "required": ["action"]
+    },
+    {
+      "properties": {
+        "type": { "const": "storage_mount_status" },
+        "active": { "type": "boolean" },
+        "protocol": { "type": "string", "enum": ["webdav"] },
+        "host": { "type": "string" },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "username": { "type": "string" },
+        "token": { "type": "string" },
+        "roots": { "type": "array", "items": { "type": "string" } },
+        "all_files_granted": { "type": "boolean" },
+        "error": { "type": "string" }
+      },
+      "required": ["active", "protocol"]
     },
     {
       "properties": {
